@@ -93,15 +93,19 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
         # 固定真值核验只需数分钟，并入 interop job，少占一个 macOS 执行机。
         suite: [diff-3.0.3, diff-2.6.18, interop]
+        # 时限按 0020 第 6 条取各平台历史最长成功耗时的 2–3 倍：Linux 最长约 18 分钟，macOS 约 30 分钟。
         include:
           - os: ubuntu-24.04
             shards: 4
+            timeout: 45
           - os: ubuntu-24.04-arm
             shards: 4
+            timeout: 45
           - os: macos-15
             shards: 3
+            timeout: 75
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
