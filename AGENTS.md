@@ -134,7 +134,8 @@ pymilvus ──server_manager──▶ adapter/grpc ──▶ db（多 collectio
 | 独立 CLI server | `.venv/bin/milvus-lite server --data-dir <data_dir> --host 127.0.0.1 --port 19530 --max-workers 10`；也可 `python -m milvus_lite server ...`，合同见 0012 |
 | 构建 wheel / sdist | `.venv/bin/maturin build --release -m crates/py/Cargo.toml` / `.venv/bin/maturin sdist -m crates/py/Cargo.toml` |
 | 发行物与安装验收（本地诊断，候选以发行工作流为准；工作目录在仓库外） | `.venv/bin/python tests/packaging/run_acceptance.py --work-dir <work_dir> --constraints <constraints.txt> --suite --suite-expect 767`；约束文件与完整步骤见 [打包验收](tests/packaging/README.md) |
-| 工具自检：发行物与平台脚本 / CI 脚本 / 发行工具 / 分片 / 基准脚本 | `.venv/bin/python -m pytest tests/packaging tests/platform`；`tests/ci`；`tests/release`；`tests/sharding`（用法见 [分片 README](tests/sharding/README.md)，合同见 0019）；`tests/benchmarks` |
+| 工具自检：发行物与平台脚本 / CI 脚本 / 发行工具 / 分片 / 基准脚本 / 升级矩阵 | `.venv/bin/python -m pytest tests/packaging tests/platform`；`tests/ci`；`tests/release`；`tests/sharding`（用法见 [分片 README](tests/sharding/README.md)，合同见 0019）；`tests/benchmarks`；`tests/upgrade` |
+| 升级矩阵：各已发布版本写出的数据目录由新版本打开、核对并继续使用（0043 采纳前事项 1；本地执行，工作目录在仓库外） | `python tests/upgrade/upgrade_matrix.py prepare` / `run` / `container`，用法与判据见 [升级矩阵 README](tests/upgrade/README.md) |
 | 平台验收：Linux PID 1 与命名卷 LOCK、容器 LOCK 与 strace、已安装产物联合冒烟、Windows 准备检查 | [tests/platform/README.md](tests/platform/README.md) |
 | 兼容性调查与参照真值（固定样本统计、schema 真值、分区与 Query iterator、partition key；离线显式执行，不进入默认测试） | [tests/compatibility_audit/README.md](tests/compatibility_audit/README.md) |
 | 发行工作流的演练与正式运行、台账、发布准备、公开核验与签发前保全 | [docs/README.md「发行」](docs/README.md#发行) |
