@@ -8,9 +8,15 @@
 
 本包提供与官方发行包 `milvus-lite` 同名的 `milvus_lite` 模块和 `milvus-lite` 命令，两者不能同时安装（原因见 README「安装」）。绑定层在导入时检测已安装的官方发行包并明确报错；官方包后装、覆盖本包文件的情况无法检测。pymilvus 导入失败时的提示可能把用户引向官方包，按 README 的步骤卸载二者后只重新安装本包即可。
 
+### 安装来源
+
+自 `0.9.0rc2` 起，每个版本在 GitHub Release 发布并通过公开下载核验后，再由上传工作流把同一组 wheel 与 sdist 上传 PyPI（[0042](decisions/0042-pypi-prerelease.md)）；两处的文件逐字节相同，README 的两条安装命令装到的是同一个文件。`0.9.0rc1` 及更早的版本只在 GitHub Release 上（TestPyPI 上用于演练的文件不是发行渠道）。某个版本是否已在 PyPI 上，以该版本的验收记录为准。
+
+从 PyPI 安装时，命令中的 `--only-binary` 只作用于本包：不受支持的平台上没有对应的 wheel，安装直接失败，不会下载 sdist 在本机构建。PyPI 上只有预发布版本时，不写版本号的按名安装会取到最新的 rc，README 因此始终写明版本号。
+
 ### 校验下载文件
 
-README 给出的 `shasum -a 256 -c --ignore-missing SHA256SUMS` 在核对失败时不会执行后面的安装；Linux 上也可以用 `sha256sum -c --ignore-missing SHA256SUMS` 代替。
+README 给出的 `shasum -a 256 -c --ignore-missing SHA256SUMS` 在核对失败时不会执行后面的安装；从 PyPI 下载的文件与 Release 附件相同，可以用同一份 `SHA256SUMS` 与来源证明核对；Linux 上也可以用 `sha256sum -c --ignore-missing SHA256SUMS` 代替。
 
 ### Release 附件
 

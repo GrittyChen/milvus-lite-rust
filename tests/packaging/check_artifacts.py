@@ -14,7 +14,7 @@ import tempfile
 import zipfile
 from urllib.parse import urlsplit
 
-VERSION = "0.9.0rc1"
+VERSION = "0.9.0rc2"
 # 已确认的公开仓库（0013 候选阶段决策 4）；按路径段匹配，同前缀的其它仓库不放行。
 PROJECT = "https://github.com/GrittyChen/milvus-lite-rust"
 PROJECT_URLS = {"Repository, " + PROJECT, "Issues, " + PROJECT + "/issues"}
@@ -89,11 +89,12 @@ def names_this_package(text):
 def check_install_commands(body, version):
     # 名称可能被他人在 PyPI 注册（0013 候选阶段决策 6）。检查器防的是按常规写法误写的按名
     # 安装，不解析 shell 或 Markdown：除标题外，引用本包名的行只能是固定的 Release 安装
-    # 命令或来源证明校验命令。`$` 与花括号是最常见的拼接手段且 README 用不到，一律拒绝；其余运行时计算
+    # 命令、来源证明校验命令或 PyPI 安装命令。`$` 与花括号是最常见的拼接手段且 README 用不到，一律拒绝；其余运行时计算
     # 不在范围，由 README 评审把关。
     installs, verifies = release_install_commands(version), release_verify_commands(version)
-    # PyPI 命令此时只放行、不要求：首个 PyPI 候选的版本切换提交在 README 中加入它，并在这里改为必需。
-    commands = installs | verifies | {pypi_install_command(version)}
+    # 0.9.0rc2 起 PyPI 命令必需：上传工作流与公开核验以冻结 README 含这一行判断该版本已纳入 PyPI（0042 决策 6）。
+    pypi = {pypi_install_command(version)}
+    commands = installs | verifies | pypi
     seen = set()
     for line in re.sub(r"\\\n", "", body).splitlines():
         line = line.strip()
@@ -107,6 +108,7 @@ def check_install_commands(body, version):
                 require(not names_this_package(text), "install command check: names this package outside the release commands")
     require(installs <= seen, "install command check: missing release install command")
     require(verifies <= seen, "install command check: missing release verify command")
+    require(pypi <= seen, "install command check: missing PyPI install command")
 
 
 def check_description(body, expected, version=VERSION):

@@ -23,7 +23,7 @@
 | [0010](decisions/0010-compaction-and-tombstone-gc.md) | 首发 compaction、正常关闭排空、tombstone GC | [合并验收](testing/compaction-correctness.md) |
 | [0011](decisions/0011-committed-delete-state.md) | 独立的已提交删除状态 | 同上 |
 | [0012](decisions/0012-cli-server.md) | CLI server 的参数、工作者、信号与停服错误 | [CLI 验收](testing/cli-correctness.md) |
-| [0013](decisions/0013-first-release-platform-and-packaging.md) | 首发平台、PID 1、发行物验收；候选阶段决策（RC 只发 GitHub Release、公开地址；候选执行见 0021，Intel Mac 为标准层） | [首发准备验收](testing/first-release-acceptance.md) |
+| [0013](decisions/0013-first-release-platform-and-packaging.md) | 首发平台、PID 1、发行物验收；候选阶段决策（发布渠道依 0042 修订为 GitHub Release 加 PyPI、公开地址；候选执行见 0021，Intel Mac 为标准层） | [首发准备验收](testing/first-release-acceptance.md) |
 | [0014](decisions/0014-index-definitions-and-filter-expressions.md) | 索引定义、DropIndex 与过滤表达式；删除意图与实施验收矩阵 | [索引定义](testing/index-definitions-acceptance.md)、[过滤表达式](testing/filter-tree-acceptance.md)、[收口](testing/0014-compatibility-closure.md) |
 | [0015](decisions/0015-nullable-defaults-and-array.md) | 标量 nullable、默认值与 ARRAY；向量 nullable 延后；真值矩阵与前后兼容 | [调查](testing/0015-schema-investigation.md)、[A 验收](testing/0015-scalar-nullable-acceptance.md)、[A 修复](testing/0015-scalar-nullable-review-fixes.md)、[JSON 写入回归](testing/0015-json-write-regression.md)、[B 验收](testing/0015-array-acceptance.md)、[与 0016 的跨平台验收（含 SDK 临时端口复用的缓存隔离）](testing/0015-0016-cross-platform-acceptance.md) |
 | [0016](decisions/0016-query-iteration-and-range-search.md) | Query iterator 与 range search；分区调查结论及冻结边界 | [iterator 验收](testing/0016-query-iterator-acceptance.md)、[range 验收](testing/0016-range-search-acceptance.md)、[分区调查](testing/0016-partition-investigation.md) |

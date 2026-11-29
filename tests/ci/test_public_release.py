@@ -202,6 +202,18 @@ def test_repository_readme_and_checker_yield_exactly_one_install_command():
     assert pr.install_argv(command, "/venv/bin/python", "/r.json")[:4] == ["/venv/bin/python", "-m", "pip", "install"]
 
 
+def test_repository_readme_yields_one_command_per_published_source():
+    # 0.9.0rc2 起冻结 README 同时含 Release 与 PyPI 命令：两路各取一条且互不混用，PyPI 命令即检查器导出的那一条。
+    root = Path(__file__).resolve().parents[2]
+    checker = pr.load_module(root / "tests" / "packaging" / "check_artifacts.py", "repository_check_artifacts_pypi")
+    version = checker.VERSION
+    github = pr.install_command("github", root, version)
+    pypi = pr.install_command("pypi", root, version)
+    assert "--find-links" in github and "--no-index" in github
+    assert pypi == checker.pypi_install_command(version) != github
+    assert pr.install_argv(pypi, "/venv/bin/python", "/r.json")[:4] == ["/venv/bin/python", "-m", "pip", "install"]
+
+
 @pytest.mark.parametrize("command", ["pip install x", "python -m pip download x", "sh -c 'python -m pip install x'"])
 def test_install_argv_rejects_other_commands(command):
     with pytest.raises(pr.PublicCheckError, match="unexpected install command"):
