@@ -11,7 +11,7 @@ description = "Unofficial Rust implementation of milvus-lite; not affiliated wit
 requires-python = ">=3.10"
 license = "Apache-2.0"
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

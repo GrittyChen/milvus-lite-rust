@@ -14,7 +14,7 @@
 
 重构基线已定：**以 3.x 为基础，不以 2.5.1（C++）为基础**。3.x 的性能损失主要来自 Python 实现，架构内只有一处需要修正的设计；2.5.1 反而有冷启动全量重放、索引不落盘等架构级瓶颈；决策、数据与由此得出的实现约束见 [0001-重构基线选择](docs/decisions/0001-refactor-baseline.md)。
 
-仓库结构：README / LICENSE（Apache-2.0）、文档（[docs/](docs/)：设计决策、验收与调查记录、发行文档，入口为 [docs/README.md](docs/README.md)）、代码（[crates/](crates/)）、测试（[tests/](tests/)）与基准（[benchmarks/](benchmarks/)）。各切片的进展以对应决策文档开头的「状态」与验收记录为准，各版本以[版本台账](docs/releases/consumed-versions.json)与候选及发布验收记录为准，本文不记录进展。已发布的版本都是预发布，从 GitHub Release 分发；自 0.9.0rc2 起同时上传 PyPI（[0042](docs/decisions/0042-pypi-prerelease.md)），各版本是否已上传以该版本的验收记录为准；未声明生产可用。新增设计决策时在 [docs/README.md](docs/README.md) 的索引加一行；新增 module、依赖或常用命令时同步更新本文的[架构地图](#架构地图跨文件心智)、[技术栈](#技术栈)与[常用命令](#常用命令)；专项命令写进所在目录的 README。
+仓库结构：README / LICENSE（Apache-2.0）、文档（[docs/](docs/)：设计决策、验收与调查记录、发行文档，入口为 [docs/README.md](docs/README.md)）、代码（[crates/](crates/)）、测试（[tests/](tests/)）与基准（[benchmarks/](benchmarks/)）。各切片的进展以对应决策文档开头的「状态」与验收记录为准，各版本以[版本台账](docs/releases/consumed-versions.json)与候选及发布验收记录为准，本文不记录进展。版本从 GitHub Release 分发，自 0.9.0rc2 起同时上传 PyPI（[0042](docs/decisions/0042-pypi-prerelease.md)），各版本是否已上传以该版本的验收记录为准；1.0.0 是第一个正式版本，此前的版本都是预发布。自 1.0.0 起按 [0043 版本与兼容承诺](docs/decisions/0043-version-and-compatibility-commitments.md)执行。新增设计决策时在 [docs/README.md](docs/README.md) 的索引加一行；新增 module、依赖或常用命令时同步更新本文的[架构地图](#架构地图跨文件心智)、[技术栈](#技术栈)与[常用命令](#常用命令)；专项命令写进所在目录的 README。
 
 ## 核心业务术语
 

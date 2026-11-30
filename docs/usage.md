@@ -12,7 +12,7 @@
 
 自 `0.9.0rc2` 起，每个版本在 GitHub Release 发布并通过公开下载核验后，再由上传工作流把同一组 wheel 与 sdist 上传 PyPI（[0042](decisions/0042-pypi-prerelease.md)）；两处的文件逐字节相同，README 的两条安装命令装到的是同一个文件。`0.9.0rc1` 及更早的版本只在 GitHub Release 上（TestPyPI 上用于演练的文件不是发行渠道）。某个版本是否已在 PyPI 上，以该版本的验收记录为准。
 
-从 PyPI 安装时，命令中的 `--only-binary` 只作用于本包：不受支持的平台上没有对应的 wheel，安装直接失败，不会下载 sdist 在本机构建。PyPI 上只有预发布版本时，不写版本号的按名安装会取到最新的 rc，README 因此始终写明版本号。
+从 PyPI 安装时，命令中的 `--only-binary` 只作用于本包：不受支持的平台上没有对应的 wheel，安装直接失败，不会下载 sdist 在本机构建。不写版本号的按名安装取到 PyPI 上最新的正式版本（自 `1.0.0` 起），README 仍始终写明版本号。
 
 ### 校验下载文件
 

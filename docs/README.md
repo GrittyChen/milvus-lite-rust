@@ -5,7 +5,7 @@
 - 用户文档：[使用说明](usage.md)（安装细节、平台与验收范围、命令行与导出、停止与恢复、后台维护与内存、性能）与[兼容性说明](compatibility.md)（支持范围、与官方 3.x 的差异、索引、未实现清单、已知限制、降级）。项目入口是根目录的 [README](../README.md)。
 - [decisions/](decisions/)：设计决策，按编号 `NNNN-主题.md`，新决策取下一个编号并在下表加一行。
 - [testing/](testing/)：验收与调查记录。证据的分类、谁能复核与记录的写法见 [testing/README.md](testing/README.md)。
-- [releases/](releases/)：各预发布版本的发行说明与候选方案，以及[版本台账](releases/consumed-versions.json)。
+- [releases/](releases/)：各版本的发行说明与候选方案，以及[版本台账](releases/consumed-versions.json)。
 
 ## 设计决策
 
