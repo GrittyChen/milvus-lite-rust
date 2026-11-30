@@ -2,7 +2,7 @@
 
 发行集合本身（证明、候选结果与哈希）由冻结 tag 中的 release_set.py 核对，本工具不重复实现。分工如下：
 - check-version：任何 API 调用、tag 拼接或 checkout 之前，以候选版本正则校验输入；
-- fetch：用 token 读取 Release 元数据，要求已发布、预发布且不可变，附件名与公开地址合法，记录 API digest；
+- fetch：用 token 读取 Release 元数据，要求已发布且不可变、预发布标记与版本号一致（带 a / b / rc 的版本须为预发布，正式版须不是），附件名与公开地址合法，记录 API digest；
 - download：不带任何认证，从公开地址下载附件，大小与 SHA256 须与 API 记录一致；
 - tag-commit：release_set 通过后，tag 解引用的提交须等于候选结果的冻结提交；
 - install：干净环境中从公开地址安装，pip report 须指向本平台的公开 wheel 及核验过的哈希。来源（0042 决策 5）：
@@ -76,7 +76,10 @@ def check_release(data, repo, version):
     tag = f"v{version}"
     require(data.get("tag_name") == tag, f"release tag is {data.get('tag_name')!r}, not {tag}")
     require(data.get("draft") is False, "release is a draft")
-    require(data.get("prerelease") is True, "release is not a prerelease")
+    # 预发布标记跟随版本号：正式版误标为预发布不会被当作最新版本，预发布误标为正式版则会被当作最新版本。
+    prerelease = re.fullmatch(r"\d+\.\d+\.\d+", version) is None
+    require(data.get("prerelease") is prerelease,
+            f"release prerelease flag is {data.get('prerelease')!r}, expected {prerelease} for version {version}")
     require(data.get("immutable") is True, "release is not immutable")
     assets, names = [], set()
     for asset in data.get("assets", []):

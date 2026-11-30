@@ -1,4 +1,4 @@
-"""公开下载核验工具的反证（0021 第 20 条）：版本先于一切校验；Release 须已发布、预发布且不可变；附件名与公开地址
+"""公开下载核验工具的反证（0021 第 20 条）：版本先于一切校验；Release 须已发布且不可变，预发布标记与版本号一致；附件名与公开地址
 合法；下载不带认证且与 API digest 一致；tag 须指向候选冻结提交；安装命令不经 shell；pip report 与冒烟输出须
 指向预期的公开 wheel、版本与 SDK。"""
 
@@ -70,7 +70,8 @@ def test_sentinel_release_passes_attribute_checks():
 
 @pytest.mark.parametrize("changes, message", [
     ({"draft": True}, "draft"),
-    ({"prerelease": False}, "not a prerelease"),
+    ({"prerelease": False}, "prerelease flag is False, expected True"),
+    ({"prerelease": None}, "prerelease flag is None, expected True"),
     ({"immutable": False}, "not immutable"),
     ({"immutable": None}, "not immutable"),
     ({"tag_name": "v0.0.1rc902"}, "release tag"),
@@ -78,6 +79,33 @@ def test_sentinel_release_passes_attribute_checks():
 def test_release_attributes(changes, message):
     with pytest.raises(pr.PublicCheckError, match=message):
         pr.check_release(release(**changes), REPO, VERSION)
+
+
+def final_release(**changes):
+    final = "1.0.0"
+    data = release(tag_name=f"v{final}", prerelease=False, assets=[])
+    data.update(changes)
+    return final, data
+
+
+def test_final_release_is_not_a_prerelease():
+    final, data = final_release()
+    assert pr.check_release(data, REPO, final) == []
+
+
+@pytest.mark.parametrize("flag", [True, None])
+def test_final_release_marked_prerelease_rejected(flag):
+    final, data = final_release(prerelease=flag)
+    with pytest.raises(pr.PublicCheckError, match=f"prerelease flag is {flag!r}, expected False for version 1.0.0"):
+        pr.check_release(data, REPO, final)
+
+
+@pytest.mark.parametrize("version", ["1.0.0a1", "1.0.0b2", "1.0.0rc1"])
+def test_pre_versions_require_prerelease(version):
+    data = release(tag_name=f"v{version}", prerelease=False, assets=[])
+    with pytest.raises(pr.PublicCheckError, match=f"prerelease flag is False, expected True for version {version}"):
+        pr.check_release(data, REPO, version)
+    assert pr.check_release(dict(data, prerelease=True), REPO, version) == []
 
 
 @pytest.mark.parametrize("bad, message", [
