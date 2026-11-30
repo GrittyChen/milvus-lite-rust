@@ -149,8 +149,8 @@ def test_missing_tool_counts_as_a_change(repo):
 
 
 @pytest.mark.parametrize("old, new, message", [
-    ("  PREVIOUS_VERSION: 0", "  PREVIOUS_VERSION: |\n    0", "single-line"),
-    ("  PREVIOUS_VERSION: 0", "  PREVIOUS_VERSION:\n    0", "single-line"),
+    ("  PREVIOUS_VERSION: ", "  PREVIOUS_VERSION: |\n    ", "single-line"),
+    ("  PREVIOUS_VERSION: ", "  PREVIOUS_VERSION:\n    ", "single-line"),
     ("\n  attest:\n", "\n  later:\n    runs-on: x\n  attest:\n", "last jobs"),
 ])
 def test_workflow_structure_is_enforced(repo, old, new, message):
