@@ -1,6 +1,6 @@
 # 升级矩阵
 
-为 [0043](../../docs/decisions/0043-version-and-compatibility-commitments.md)「采纳前须完成的事项」第 1 条提供证据：每个已发布的 0.x 产品版本写出数据目录，由新版本（1.0 候选）打开、核对并继续使用。结论回填 0043 第 3 条「1.0 与 0.x」。矩阵在本地执行，不进入发行工作流；预跑以 main 的构建作为新版本，1.0 候选上须重跑。
+为 [0043](../../docs/decisions/0043-version-and-compatibility-commitments.md)「采纳前须完成的事项」第 1 条提供证据：每个已发布的产品版本写出数据目录，由新版本（候选）打开、核对并继续使用，结论见 0043 第 3 条「1.0 与 0.x」。矩阵在本地执行，不进入发行工作流；预跑以 main 的构建作为新版本，结论只以候选上签发的 wheel 的正式执行为准。
 
 只覆盖升级（旧写新读）。降级由[兼容性说明](../../docs/compatibility.md#降级到旧版本)的降级表与发行工作流的 [previous_reader.py](../release/previous_reader.py) 覆盖；改名、清空与索引删除的意图文件只能由故障注入产生，正式 wheel 不含注入入口，它们的跨版本恢复由 [test_management_crashes.py](../storage_interop/test_management_crashes.py) 等故障注入测试覆盖；合并输出超过 10 万行的切分（[0010](../../docs/decisions/0010-compaction-and-tombstone-gc.md)）不是旧版本特有的布局，不单列。
 

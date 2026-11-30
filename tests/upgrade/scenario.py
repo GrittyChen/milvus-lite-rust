@@ -17,7 +17,8 @@ import sys
 import time
 
 VERSIONS = ("0.1.0rc1", "0.1.0rc2", "0.1.0rc3", "0.2.0rc1", "0.3.0rc1", "0.3.0rc2", "0.3.0rc3", "0.4.0rc1",
-            "0.5.0rc1", "0.6.0rc1", "0.7.0rc1", "0.8.0rc1", "0.9.0rc1", "0.9.0rc2")
+            "0.5.0rc1", "0.6.0rc1", "0.7.0rc1", "0.8.0rc1", "0.9.0rc1", "0.9.0rc2",
+            "1.0.0rc1")
 STATES = ("compacted", "flushed", "wal")
 # 读取探针的能力边界（各版本实测：更早的版本返回 UNIMPLEMENTED）。
 CAPS = {"list_partitions": "0.3.0rc1", "databases": "0.4.0rc1", "aliases": "0.4.0rc1"}
