@@ -1272,6 +1272,60 @@ def test_upsert_field_ops_is_explicitly_unsupported(env):
     assert "field_ops" in unimplemented(call, raw)
 
 
+def test_upsert_write_condition_is_explicitly_unsupported(env):
+    """条件写入（UpsertRequest 第 14 字段）：3.x 忽略条件、无条件写入；本实现拒绝，数据不变。
+
+    2.6 线与 3.0.3 及以前的生成类没有 write_condition，因此按线格式拼出，任何客户端版本都执行；客户端
+    支持该参数时（pymilvus 3.0.4 起）再经公开入口核对。"""
+    client, _, channel = env
+    schema = client.create_schema(auto_id=False)
+    schema.add_field("id", DataType.INT64, is_primary=True)
+    schema.add_field("ver", DataType.INT64)
+    schema.add_field("v", DataType.FLOAT_VECTOR, dim=2)
+    index = client.prepare_index_params()
+    index.add_index("v", index_type="FLAT", metric_type="L2")
+    client.create_collection("q", schema=schema, index_params=index)
+    client.insert("q", [{"id": 1, "ver": 5, "v": [0.0, 0.0]}])
+
+    def rows():
+        return client.query("q", filter="id >= 0", output_fields=["ver", "v"])
+
+    before = rows()
+    request = milvus_pb2.UpsertRequest(collection_name="q", num_rows=1)
+    request.fields_data.extend([
+        schema_pb2.FieldData(field_name="id", type=DataType.INT64,
+                             scalars=schema_pb2.ScalarField(long_data=schema_pb2.LongArray(data=[1]))),
+        schema_pb2.FieldData(field_name="ver", type=DataType.INT64,
+                             scalars=schema_pb2.ScalarField(long_data=schema_pb2.LongArray(data=[3]))),
+        schema_pb2.FieldData(field_name="v", type=DataType.FLOAT_VECTOR, vectors=schema_pb2.VectorField(
+            dim=2, float_vector=schema_pb2.FloatArray(data=[1.0, 1.0]))),
+    ])
+    call = channel.unary_unary(
+        "/milvus.proto.milvus.MilvusService/Upsert",
+        request_serializer=lambda value: value,
+        response_deserializer=milvus_pb2.MutationResult.FromString,
+    )
+    # WriteCondition{field: "ver", op: GT, on_missing: SKIP_IF_MISSING}，以及客户端可能发出的空消息。
+    for condition in (b"\x0a\x03ver\x10\x01\x18\x01", b""):
+        raw = request.SerializeToString() + bytes([0x72, len(condition)]) + condition
+        assert "write_condition" in unimplemented(call, raw)
+        assert rows() == before
+    # 不带条件的同一请求照常写入：上面的拒绝来自条件本身，而不是数据。
+    assert call(request.SerializeToString()).upsert_cnt == 1
+    assert [row["ver"] for row in rows()] == [3]
+
+    if hasattr(milvus_pb2, "WriteCondition"):
+        client.upsert("q", [{"id": 1, "ver": 5, "v": [0.0, 0.0]}])
+        before = rows()
+        # 与其他入口一样，客户端不得吞掉 UNIMPLEMENTED（pymilvus 原样抛出 RpcError）。
+        with pytest.raises(grpc.RpcError) as info:
+            client.upsert("q", [{"id": 1, "ver": 4, "v": [1.0, 1.0]}],
+                          write_condition={"field": "ver", "op": "gt", "on_missing": "skip"})
+        assert info.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        assert "write_condition" in info.value.details()
+        assert rows() == before
+
+
 def test_pymilvus_entry_points_remaining_unsupported(env):
     """当前范围外的功能各取 pymilvus 的一个入口：客户端不得吞掉 UNIMPLEMENTED。"""
     from pymilvus import Function, FunctionType

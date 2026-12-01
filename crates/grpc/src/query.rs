@@ -176,6 +176,7 @@ fn count_result(name: &str, count: usize) -> svc::QueryResults {
                 data: Some(scalar_field::Data::LongData(pb::LongArray {
                     data: vec![count],
                 })),
+                ..Default::default()
             })),
             ..Default::default()
         }],

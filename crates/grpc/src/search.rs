@@ -295,6 +295,7 @@ fn blank_null_pks(fields: &mut [pb::FieldData], pk: &str, nulls: &[bool]) {
     };
     if let Some(pb::field_data::Field::Scalars(pb::ScalarField {
         data: Some(pb::scalar_field::Data::StringData(strings)),
+        ..
     })) = &mut field.field
     {
         for (value, null) in strings.data.iter_mut().zip(nulls) {

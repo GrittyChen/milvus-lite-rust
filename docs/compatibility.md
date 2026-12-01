@@ -96,6 +96,7 @@
 - `ARRAY<TIMESTAMPTZ>`、`ARRAY<GEOMETRY>`；
 - 向量默认值、在向量字段上过滤（如 `vec is null`），与 3.x 相同；
 - 跨数据库改名；
+- 条件写入（pymilvus 3.0.4 起 `upsert` 的 `write_condition`）：3.x 忽略条件、无条件写入，本实现明确拒绝（[0006](decisions/0006-m2-scope.md)）；
 - Search iterator V2（按上文回退 V1，不报错）。
 
 ## 已知限制

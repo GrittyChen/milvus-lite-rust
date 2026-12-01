@@ -628,6 +628,11 @@ impl Service for MilvusService {
             if !req.field_ops.is_empty() {
                 return Err(schema::unsupported("field_ops"));
             }
+            // 条件写入（pymilvus 3.0.4 起）：3.x 忽略条件、无条件写入，会让旧版本覆盖新版本；本实现无法兑现任何
+            // 条件，只要客户端发送了它（含空消息）即拒绝，不推进序号、不写 WAL（不变量 15，差异见 0006）。
+            if req.write_condition.is_some() {
+                return Err(schema::unsupported("write_condition"));
+            }
             let database_timezone = || db.database_timezone(&database);
             let (timestamptz_fields, vector_dims, timezone) =
                 insert::write_context(&handle, &database_timezone);

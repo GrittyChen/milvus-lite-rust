@@ -621,6 +621,7 @@ mod tests {
                     r#type: 5,
                     field: Some(field_data::Field::Scalars(ScalarField {
                         data: Some(scalar_field::Data::LongData(LongArray { data: vec![id] })),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },
@@ -632,6 +633,7 @@ mod tests {
                         data: Some(vector_field::Data::FloatVector(FloatArray {
                             data: vec![1.0, 0.0],
                         })),
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },

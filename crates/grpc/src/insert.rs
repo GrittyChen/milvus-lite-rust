@@ -535,6 +535,7 @@ mod tests {
                 data: Some(vector_field::Data::SparseFloatVector(
                     pb::SparseFloatArray { contents, dim: 0 },
                 )),
+                ..Default::default()
             })),
             ..Default::default()
         }
@@ -578,6 +579,7 @@ mod tests {
         empty.field = Some(field_data::Field::Vectors(pb::VectorField {
             dim: 0,
             data: None,
+            ..Default::default()
         }));
         assert_eq!(
             decode_one(empty, 1).unwrap_err().to_string(),
@@ -593,6 +595,7 @@ mod tests {
             field: Some(field_data::Field::Vectors(pb::VectorField {
                 dim,
                 data: data.map(|data| vector_field::Data::FloatVector(pb::FloatArray { data })),
+                ..Default::default()
             })),
             ..Default::default()
         }

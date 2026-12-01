@@ -91,7 +91,7 @@ pymilvus ──server_manager──▶ adapter/grpc ──▶ db（多 collectio
 方向已定，具体依赖的版本在首次引入时补在这里，并说明理由；确切版本以 [Cargo.toml](Cargo.toml) 与 [Cargo.lock](Cargo.lock) 为准。
 
 - **依赖边界：不引入 C++、CMake 或系统库依赖**（不绑定 FAISS 等），允许经 `cc` crate 编译、不需要额外安装任何东西的纯 C 代码，优先选纯 Rust。官方 3.x 删除了整套 C++ 构建（见 [0001](docs/decisions/0001-refactor-baseline.md)），本项目同样避免这类构建与分发负担：wheel 与 sdist 必须能在各目标平台只靠 cargo 构建。引入依赖时用 `cargo tree --workspace -e all` 核对完整依赖图（`-e build` 只列出根 crate 的直接构建依赖，看不到依赖自身的构建脚本）。
-- **gRPC / protobuf**：用 tonic + prost。prost-build 默认依赖系统 `protoc`（C++ 程序），因此改用纯 Rust 的 protox 解析 proto，再经 `compile_fds` 交给 prost / tonic 生成代码。proto 源取与 pymilvus 3.0.2 对应的 milvus-proto commit（3.0 的 `MilvusService` 是 2.6 的超集，2.6 的消息与字段在 3.0 中都保留；3.0.3 / 2.6.18 的新增未跟进，理由见 proto README），随仓库固定（离线构建与 sdist 都需要），来源与许可见 [crates/grpc/proto/README.md](crates/grpc/proto/README.md)；生成物不入库。3.0 客户端的 `add_collection_field` 会先调 `AlterCollectionSchema`，失败再回退旧 RPC。
+- **gRPC / protobuf**：用 tonic + prost。prost-build 默认依赖系统 `protoc`（C++ 程序），因此改用纯 Rust 的 protox 解析 proto，再经 `compile_fds` 交给 prost / tonic 生成代码。proto 源取与 pymilvus 3.0.4 对应的 milvus-proto commit（3.0 的 `MilvusService` 是 2.6 的超集，2.6 的消息与字段在 3.0 中都保留；新增的 RPC 与字段哪些读取、哪些拒绝见 proto README），随仓库固定（离线构建与 sdist 都需要），来源与许可见 [crates/grpc/proto/README.md](crates/grpc/proto/README.md)；生成物不入库。3.0 客户端的 `add_collection_field` 会先调 `AlterCollectionSchema`，失败再回退旧 RPC。
 - **支持的 pymilvus 版本**：2.6.x 与 3.0.x 两条线都支持，兼容测试各跑一个最新版。
 - **Python 打包**：PyO3 + maturin 产出 abi3 wheel（`abi3-py310`，与 3.x 的下限一致；不能在 free-threaded CPython 上加载，作为已知限制）。服务以进程内后台线程上的 tokio runtime 运行，形态与 3.x 相同（[0003](docs/decisions/0003-in-process-server-lifecycle.md)）。PyPI 元数据与 README 都要声明非官方、与 Milvus / Zilliz 无隶属关系。首发 Linux / macOS，构建期拒绝 Windows（[0013](docs/decisions/0013-first-release-platform-and-packaging.md)，与 3.x 的差异见 [0008](docs/decisions/0008-first-release-scope.md)）。
 - **持久化格式**：数据文件与 3.x **双向互通**，索引文件各自独立。范围、约束与验证方式见 [0002](docs/decisions/0002-data-dir-compat.md)。
@@ -133,7 +133,7 @@ pymilvus ──server_manager──▶ adapter/grpc ──▶ db（多 collectio
 | 子进程与关闭重开测试的隔离 / 默认并行 30 轮复验 | [进程内测试隔离记录与命令](docs/testing/process-test-isolation.md) |
 | 独立 CLI server | `.venv/bin/milvus-lite server --data-dir <data_dir> --host 127.0.0.1 --port 19530 --max-workers 10`；也可 `python -m milvus_lite server ...`，合同见 0012 |
 | 构建 wheel / sdist | `.venv/bin/maturin build --release -m crates/py/Cargo.toml` / `.venv/bin/maturin sdist -m crates/py/Cargo.toml` |
-| 发行物与安装验收（本地诊断，候选以发行工作流为准；工作目录在仓库外） | `.venv/bin/python tests/packaging/run_acceptance.py --work-dir <work_dir> --constraints <constraints.txt> --suite --suite-expect 767`；约束文件与完整步骤见 [打包验收](tests/packaging/README.md) |
+| 发行物与安装验收（本地诊断，候选以发行工作流为准；工作目录在仓库外） | `.venv/bin/python tests/packaging/run_acceptance.py --work-dir <work_dir> --constraints <constraints.txt> --suite --suite-expect 768`；约束文件与完整步骤见 [打包验收](tests/packaging/README.md) |
 | 工具自检：发行物与平台脚本 / CI 脚本 / 发行工具 / 分片 / 基准脚本 / 升级矩阵 | `.venv/bin/python -m pytest tests/packaging tests/platform`；`tests/ci`；`tests/release`；`tests/sharding`（用法见 [分片 README](tests/sharding/README.md)，合同见 0019）；`tests/benchmarks`；`tests/upgrade` |
 | 升级矩阵：各已发布版本写出的数据目录由新版本打开、核对并继续使用（0043 采纳前事项 1；本地执行，工作目录在仓库外） | `python tests/upgrade/upgrade_matrix.py prepare` / `run` / `container`，用法与判据见 [升级矩阵 README](tests/upgrade/README.md) |
 | 平台验收：Linux PID 1 与命名卷 LOCK、容器 LOCK 与 strace、已安装产物联合冒烟、Windows 准备检查 | [tests/platform/README.md](tests/platform/README.md) |

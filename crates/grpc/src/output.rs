@@ -84,6 +84,7 @@ fn time_fields_data(
                         time_fields.values(micros)?
                     },
                 })),
+                ..Default::default()
             });
         }
     }
@@ -103,6 +104,7 @@ fn time_fields_data(
                 data,
                 element_type: milvus_type(DataType::Int64),
             })),
+            ..Default::default()
         })),
         ..Default::default()
     })
@@ -157,6 +159,7 @@ pub(crate) fn fields_data(
             is_dynamic: true,
             field: Some(field_data::Field::Scalars(pb::ScalarField {
                 data: Some(scalar_field::Data::JsonData(pb::JsonArray { data: json })),
+                ..Default::default()
             })),
             ..Default::default()
         });
@@ -257,7 +260,10 @@ fn field_data(
                     data: pks.iter().map(|p| pk_int(p)).collect(),
                 }),
             };
-            field_data::Field::Scalars(pb::ScalarField { data: Some(data) })
+            field_data::Field::Scalars(pb::ScalarField {
+                data: Some(data),
+                ..Default::default()
+            })
         }
         Column::Data(parts) => {
             if data_type == DataType::FloatVector {
@@ -289,12 +295,14 @@ fn field_data(
                     data: Some(vector_field::Data::FloatVector(pb::FloatArray {
                         data: values,
                     })),
+                    ..Default::default()
                 })
             } else if data_type == DataType::SparseFloatVector {
                 field_data::Field::Vectors(sparse_vectors(parts)?)
             } else {
                 field_data::Field::Scalars(pb::ScalarField {
                     data: Some(scalar(data_type, element_type, parts)?),
+                    ..Default::default()
                 })
             }
         }
@@ -337,6 +345,7 @@ fn sparse_vectors(parts: &[&ColumnData]) -> Result<pb::VectorField, EngineError>
         data: Some(vector_field::Data::SparseFloatVector(
             pb::SparseFloatArray { contents, dim },
         )),
+        ..Default::default()
     })
 }
 
@@ -427,6 +436,7 @@ fn scalar(
                     };
                     data.push(pb::ScalarField {
                         data: Some(row_data),
+                        ..Default::default()
                     });
                 }
             }
