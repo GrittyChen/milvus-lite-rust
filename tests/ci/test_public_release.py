@@ -308,13 +308,13 @@ def test_preinstalled_milvus_lite_rejected(tmp_path, answer):
 
 
 def smoke_output(**changes):
-    identity = {"version": VERSION, "sdk": "3.0.3", "passed": True, "stages": ["active"]}
+    identity = {"version": VERSION, "sdk": "3.0.4", "passed": True, "stages": ["active"]}
     identity.update(changes)
     return "log line\n" + json.dumps(identity) + "\n"
 
 
 def test_smoke_identity():
-    assert pr.check_smoke(smoke_output(), VERSION, "3.0.3")["version"] == VERSION
+    assert pr.check_smoke(smoke_output(), VERSION, "3.0.4")["version"] == VERSION
 
 
 @pytest.mark.parametrize("output, message", [
@@ -326,7 +326,7 @@ def test_smoke_identity():
 ])
 def test_smoke_rejections(output, message):
     with pytest.raises(pr.PublicCheckError, match=message):
-        pr.check_smoke(output, VERSION, "3.0.3")
+        pr.check_smoke(output, VERSION, "3.0.4")
 
 
 def write_lock(tag_dir, text):
