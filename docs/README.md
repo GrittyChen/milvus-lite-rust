@@ -77,6 +77,7 @@
 | 0.9.0rc2 | [说明](releases/0.9.0rc2.md) | [方案](releases/0.9.0rc2-candidate-plan.md) | [验收](testing/0.9.0rc2-acceptance.md) |
 | 1.0.0rc1 | [说明](releases/1.0.0rc1.md) | [方案](releases/1.0.0rc1-candidate-plan.md) | [验收](testing/1.0.0rc1-acceptance.md) |
 | 1.0.0 | [说明](releases/1.0.0.md) | [方案](releases/1.0.0rc1-candidate-plan.md#之后的-100)（沿用 1.0.0rc1） | [验收](testing/1.0.0-acceptance.md) |
+| 1.0.1 | [说明](releases/1.0.1.md) | [方案](releases/1.0.1-candidate-plan.md) | [验收](testing/1.0.1-acceptance.md) |
 
 发行流程的命令（流程与前提以 [0021](decisions/0021-release-build-in-ci.md) 为准）：
 
