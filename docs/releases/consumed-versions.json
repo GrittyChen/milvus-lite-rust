@@ -78,6 +78,12 @@
       "run_id": 46541851145,
       "run_attempt": 1,
       "outcome": "released"
+    },
+    {
+      "version": "1.0.1",
+      "run_id": 46865258439,
+      "run_attempt": 1,
+      "outcome": "candidate"
     }
   ]
 }
