@@ -47,9 +47,9 @@ env:
   VERSION: ${{ inputs.version }}
   REFERENCE_COMMIT: 1320d26ec3d88b23b525e774df6e3c8e7c208f81
   # 兼容探针的上一版本：附件哈希写死，不在运行时取最新版本（0021 第 11 条）。
-  PREVIOUS_VERSION: 1.0.0rc1
-  PREVIOUS_WHEEL: milvus_lite_rust-1.0.0rc1-cp310-abi3-manylinux_2_28_x86_64.whl
-  PREVIOUS_WHEEL_SHA256: f722664d9c3667d4cba3fc2d72f494bed7f65bebf9bd8dbfac1df074400010fb
+  PREVIOUS_VERSION: 1.0.0
+  PREVIOUS_WHEEL: milvus_lite_rust-1.0.0-cp310-abi3-manylinux_2_28_x86_64.whl
+  PREVIOUS_WHEEL_SHA256: 198487e17d7bbb4686fcc1886aa0307d7d49fe5f6647077feb0efa1b47eeafea
   ORJSON_SDIST_URL: https://files.pythonhosted.org/packages/source/o/orjson/orjson-3.13.0.tar.gz
   # 参照环境的 jieba 只有 sdist：固定哈希后在 jieba job 中构建一次（0036 决策 G，哈希在 .github/ci/jieba_wheel.py）。
   JIEBA_SDIST_URL: https://files.pythonhosted.org/packages/source/j/jieba/jieba-0.42.1.tar.gz
