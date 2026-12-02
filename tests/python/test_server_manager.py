@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -26,18 +27,105 @@ HAS_FORK = hasattr(os, "fork")
 needs_fork = pytest.mark.skipif(not HAS_FORK, reason="os.fork 在 Windows 上不存在")
 
 
+# 脚本超时时给挂起留下现场：脚本在独立的进程组中运行，fork 出的子进程与其派生的进程都在组内；经 PYTHONFAULTHANDLER
+# 让组内每个 Python 进程都启用 faulthandler。超时后先列出组内存活的进程及其等待点与信号掩码，再逐个发 SIGABRT：
+# 各 Python 进程把全部线程的 Python 栈写到 stderr，随后按默认动作结束并写出 core（CI 的崩溃报告步骤据此打出原生
+# 调用栈），最后 SIGKILL 兜底。只在超时时发生，不影响通过的路径。
+ABORT_GRACE = 30  # communicate 要等所有持管道的进程退出，写 core 期间不能被 SIGKILL 截断
+PS_TIMEOUT = 10
+DRAIN_TIMEOUT = 10  # 逃出进程组或卡在不可中断状态的后代仍持有管道时，放弃读取剩余输出
+COMMAND_WIDTH = 200
+
+
+def process_group(pgid: int) -> list[str]:
+    """组内进程的 ps 行；ps 不可用时返回说明，不让诊断本身阻断清理。"""
+    try:
+        ps = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,etime=,wchan=,command="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=PS_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return [f"(ps 不可用：{e!r})"]
+    rows = [line[:COMMAND_WIDTH] for line in ps.stdout.splitlines() if len(line.split()) > 2 and line.split()[2] == str(pgid)]
+    return [row + signal_masks(int(row.split()[0])) for row in rows]
+
+
+def signal_masks(pid: int) -> str:
+    # SIGALRM 或 SIGABRT 被屏蔽时，信号只会挂起、留不下栈；Linux 上记下掩码以便区分。其他平台没有 /proc。
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(errors="replace")
+    except OSError:
+        return ""
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    return "".join(f" {k}={fields[k].strip()}" for k in ("SigBlk", "SigPnd", "ShdPnd") if k in fields)
+
+
+def group_pids(rows: list[str]) -> list[int]:
+    return sorted(int(row.split()[0]) for row in rows if row.split()[0].isdigit())
+
+
+def signal_group(pgid: int, sig: int) -> None:
+    # 组内已没有进程时 Linux 返回 ESRCH；只剩僵尸进程时 macOS 返回 EPERM。两者都表示无须再发。
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def abort_process_group(pgid: int, rows: list[str]) -> None:
+    # 逐个进程发送并稍作间隔，各进程的栈不在 stderr 中交错。先启动的先发：先结束下游进程会让等待它的上游进程
+    # 解除阻塞、正常退出，丢掉上游挂起时的栈。最后对整组补发一次。
+    for pid in group_pids(rows):
+        try:
+            os.kill(pid, signal.SIGABRT)
+        except (ProcessLookupError, PermissionError):
+            continue
+        time.sleep(0.5)
+    signal_group(pgid, signal.SIGABRT)
+
+
+def drain(p: subprocess.Popen, timeout: float) -> tuple[str, str]:
+    try:
+        return p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        signal_group(p.pid, signal.SIGKILL)
+    try:
+        return p.communicate(timeout=DRAIN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return "", "(SIGKILL 后仍有进程持有输出管道，放弃读取)"
+
+
 def run_script_process(
     code: str, cwd: Path, timeout: float = 60, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess:
     """在新的 Python 进程里运行脚本，断言其成功退出并返回进程结果。"""
-    proc = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
+    argv = [sys.executable, "-c", textwrap.dedent(code)]
+    env = {**(os.environ if env is None else env), "PYTHONFAULTHANDLER": "1"}
+    with subprocess.Popen(
+        argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True
+    ) as p:
+        try:
+            stdout, stderr = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                rows = process_group(p.pid)
+                listing = "\n".join(rows) or "(进程组内已没有进程)"
+                abort_process_group(p.pid, rows)
+                stdout, stderr = drain(p, ABORT_GRACE)
+            finally:
+                signal_group(p.pid, signal.SIGKILL)  # 主进程已退出时组内残留的子进程；收集现场时被中断也要清理
+            pytest.fail(
+                f"脚本 {timeout} 秒未结束，已向进程组发 SIGABRT。超时时组内的进程：\n{listing}\n"
+                f"--- stdout ---\n{stdout}\n--- stderr（含各进程的 Python 栈）---\n{stderr}"
+            )
+        except BaseException:
+            # 新会话收不到终端的 SIGINT：pytest 被中断时结束整组，不留下持有 LOCK 的进程。
+            signal_group(p.pid, signal.SIGKILL)
+            raise
+    proc = subprocess.CompletedProcess(argv, p.returncode, stdout, stderr)
     assert proc.returncode == 0, proc.stderr
     return proc
 
