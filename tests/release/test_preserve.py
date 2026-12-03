@@ -121,7 +121,7 @@ def make_candidate(tmp_path, mode="release", run=RUN):
         listing[f"{BUILD_DIRS[tag]}/{wheel.name}"] = c.sha256_file(wheel)
     (fi_root / "fi.sha256").write_text(c.sums_text(listing))
     m = dict(meta(mode), run=dict(run))
-    out = c.write(m, identity(), artifacts, fi_root / "fi", stages(), build_env(), base / "release")
+    out = c.write(m, identity(), artifacts, fi_root / "fi", stages(mode), build_env(), base / "release")
     for name in c.formal_names(VERSION):
         shutil.copy2(artifacts / name, out.parent / name)
     return out.parent, fi_root
@@ -891,6 +891,11 @@ class GateGh:
         self.responses = {f"environments/{SIGNING}": env or signing_environment(),
                           f"actions/runs/{RUN['id']}/approvals": approvals}
         self.calls = []
+
+    def items(self, path, key):
+        # 签发环境的部署策略：只有 tag v*（runs.check_signing_environment 另行读取）。
+        assert path == f"environments/{SIGNING}/deployment-branch-policies?per_page=100" and key == "branch_policies"
+        return [{"id": 1, "name": "v*", "type": "tag"}]
 
     def get(self, path):
         self.calls.append(path)

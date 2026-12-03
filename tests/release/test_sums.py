@@ -53,13 +53,13 @@ def test_tested_output_passes_the_candidate_cross_check(tmp_path, capsys):
     sums.write(formal, tmp_path / "formal.sha256")
     sums.write(fi, tmp_path / "fi.sha256")
     for scope in c.SCOPE_TAGS:
-        for part in c.TEST_PARTS:
+        for part in c.TEST_PARTS[scope]:
             name = c.wheel_name(version, scope)
             sums.tested(stages / c.tested_name(scope, part), scope, formal / name, fi / f"build-{scope}" / name, sdist)
     argv = ["tested", "--dir", str(stages), "--formal-sums", str(tmp_path / "formal.sha256"),
             "--fi-sums", str(tmp_path / "fi.sha256"), "--version", version]
     assert c.main(argv) == 0
-    assert "24 files" in capsys.readouterr().out
+    assert "13 files" in capsys.readouterr().out
     # 某个 job 用错平台的 FI wheel：成对核对拒绝。
     scope = "macos-arm64"
     name = c.wheel_name(version, scope)

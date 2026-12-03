@@ -1,27 +1,28 @@
-# 发行工作流：在 CI 中从冻结提交构建并验收发行物。范围、阶段与判据见 docs/decisions/0021-release-build-in-ci.md。
-# 只由 workflow_dispatch 触发；tag 与 Release 仍由负责人人工创建，本工作流没有 contents: write。
+# 发行工作流：从 tag 所指的提交构建并验收发行物，再签发。触发方式与前置检查见 docs/decisions/0044-release-and-iteration-process.md
+# 第 6 条，构建与阶段见 0021；Release 仍由负责人人工创建，本工作流没有 contents: write。
 name: Release
-run-name: ${{ inputs.dry_run && 'dry-run' || 'release' }} v${{ inputs.version }}
+# 运行标题是版本已用判定区分正式运行与演练的键（tests/release/runs.py 的 release_attempts）：tag 推送没有 inputs，
+# 标题从 tag 名生成。
+run-name: ${{ github.event_name == 'push' && format('release {0}', github.ref_name) || format('{0} v{1}', inputs.dry_run && 'dry-run' || 'release', inputs.version) }}
 
 on:
+  # 正式运行：推送 tag v<版本>，或从该 tag 手动重新触发；演练只能从分支手动触发，由前置检查核对。
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       commit:
-        description: 冻结提交的完整 SHA，须是触发分支的最新提交
+        description: 待测提交的完整 SHA，须是触发分支或 tag 所指的提交
         required: true
         type: string
       version:
-        description: 预期版本（Python 形式，如 0.4.0rc1）
+        description: 预期版本（Python 形式，如 0.4.0rc1）；从 tag 触发时须与 tag 名一致
         required: true
         type: string
       dry_run:
-        description: 演练：不检查也不消费版本，不为正式附件签发证明
+        description: 演练（只能从分支触发）：不检查也不消费版本，不为正式附件签发证明
         type: boolean
         default: false
-      pid1_dry_run:
-        description: 正式运行引用的同一提交上含 PID 1 的成功演练，形如 <run-id>.<attempt>；签发路径相对已发布基线未变时可留空（0039）
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -33,7 +34,7 @@ defaults:
 
 concurrency:
   # 同一版本的运行依次执行，不取消进行中的运行（0021 第 3 条）。
-  group: release-${{ inputs.version }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
   cancel-in-progress: false
 
 env:
@@ -43,13 +44,9 @@ env:
   CARGO_TERM_COLOR: never
   PYTHONDONTWRITEBYTECODE: "1"
   UV_VERSION: "0.12.23"
+  # tag 推送没有 inputs，按正式运行处理。版本号由前置检查从 tag 名或输入得出，各 job 经 needs.precheck.outputs 取得。
   MODE: ${{ inputs.dry_run && 'dry-run' || 'release' }}
-  VERSION: ${{ inputs.version }}
   REFERENCE_COMMIT: 1320d26ec3d88b23b525e774df6e3c8e7c208f81
-  # 兼容探针的上一版本：附件哈希写死，不在运行时取最新版本（0021 第 11 条）。
-  PREVIOUS_VERSION: 1.0.0
-  PREVIOUS_WHEEL: milvus_lite_rust-1.0.0-cp310-abi3-manylinux_2_28_x86_64.whl
-  PREVIOUS_WHEEL_SHA256: 198487e17d7bbb4686fcc1886aa0307d7d49fe5f6647077feb0efa1b47eeafea
   ORJSON_SDIST_URL: https://files.pythonhosted.org/packages/source/o/orjson/orjson-3.13.0.tar.gz
   # 参照环境的 jieba 只有 sdist：固定哈希后在 jieba job 中构建一次（0036 决策 G，哈希在 .github/ci/jieba_wheel.py）。
   JIEBA_SDIST_URL: https://files.pythonhosted.org/packages/source/j/jieba/jieba-0.42.1.tar.gz
@@ -57,31 +54,61 @@ env:
 jobs:
   precheck:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
+      attestations: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      previous-version: ${{ steps.previous.outputs.version }}
+      previous-wheel: ${{ steps.previous.outputs.wheel }}
+      previous-sha256: ${{ steps.previous.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: 提交身份
+      - name: 版本与提交
+        id: version
         env:
           INPUT_COMMIT: ${{ inputs.commit }}
-        run: test "$GITHUB_SHA" = "$INPUT_COMMIT"
-      - name: 签发环境、版本、演练引用或签发路径与日常门槛
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            test "$GITHUB_SHA" = "$INPUT_COMMIT"
+            version="$INPUT_VERSION"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: 触发方式、签发环境、版本与日常门槛
         # 正式运行在构建之前核对 release-signing 的保护规则（0022 第 1 节）：环境被删除或写错时 GitHub 会自动建出
-        # 无保护的同名环境。环境名是字面量，不来自输入。未引用演练时，签发路径须与台账中最近的已发布版本相同，
-        # 基线读自本 checkout 的台账与 tag（0039 第 2、3 条）。
+        # 无保护的同名环境。环境名是字面量，不来自输入。失败登记读 main 上的失败记录，提交范围读本 checkout 的历史与 tag。
         env:
           GH_TOKEN: ${{ github.token }}
-          PID1_DRY_RUN: ${{ inputs.pid1_dry_run }}
           OWNER_ID: ${{ github.repository_owner_id }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          python3 tests/release/runs.py --repo "$GITHUB_REPOSITORY" precheck --sha "$GITHUB_SHA" --version "$VERSION" \
-            --mode "$MODE" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --pid1-dry-run "$PID1_DRY_RUN" \
+          python3 tests/release/runs.py --repo "$GITHUB_REPOSITORY" precheck --sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
+            --version "$VERSION" --mode "$MODE" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --signing-environment release-signing --owner-id "$OWNER_ID" --out "$RUNNER_TEMP/meta.json"
+      - name: 上一版本
+        # previous-reader 的输入：最近一个已发布正式 Release 的 Linux x86_64 wheel，按 API 摘要下载并核对来源证明
+        # （0044 第 7 条）；previous-reader 以同一摘要重新下载。只在正式运行中执行，演练不依赖上一正式 Release。
+        id: previous
+        if: env.MODE == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 先赋值再拆分：进程替换中的失败不会使步骤失败。
+          previous=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["previous"]; print(p["version"], p["wheel"], p["sha256"])' "$RUNNER_TEMP/meta.json")
+          read -r version wheel sha256 <<< "$previous"
+          python3 .github/ci/fetch.py file --sha256 "$sha256" --out "$RUNNER_TEMP/previous/$wheel" \
+            --url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$wheel"
+          gh attestation verify "$RUNNER_TEMP/previous/$wheel" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          { echo "version=$version"; echo "wheel=$wheel"; echo "sha256=$sha256"; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: meta
@@ -93,6 +120,8 @@ jobs:
     needs: precheck
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -272,9 +301,11 @@ jobs:
 
   assemble:
     # 装配仍等四个构建；测试 job 不等装配，所用文件由候选结果 job 与这里交出的清单交叉核对（0039 第 8 条）。
-    needs: [build, build-mac-x86_64]
+    needs: [precheck, build, build-mac-x86_64]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -345,26 +376,33 @@ jobs:
   tests:
     # 第 9 条在四个标准层的门槛；Linux 在固定 manylinux_2_28 镜像中以非 root（UID 1001，托管机器工作区属主）运行，
     # 只在 root 下执行的权限用例属源码级门槛，由 CI 快速层在宿主机上以 root 覆盖。
-    needs: [build, orjson, jieba]
+    needs: [precheck, build, orjson, jieba]
     name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
-        # 与两个 macOS 测试 job 用相同的 part 划分（差分两条线与互通各占一个 job），阶段与产物命名一致。
-        part: [diff-3.0, diff-2.6, interop, python, static, fi]
+        # 四个平台共用 python、static、fi；正式字节上的差分只在 Linux x86_64 保留 3.0 一条线（0044 第 7 条），
+        # 由 include 单独加入。part 集合与 candidate.TEST_PARTS 一致（test_release_workflow 核对）。
+        part: [python, static, fi]
         platform:
           - scope: linux-x86_64
             os: ubuntu-24.04
             image: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
             tag: manylinux_2_28_x86_64
             arch: x86_64
-            shards: 4
           - scope: linux-aarch64
             os: ubuntu-24.04-arm
             image: quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6
             tag: manylinux_2_28_aarch64
             arch: aarch64
-            shards: 4
+        include:
+          - part: diff-3.0
+            platform:
+              scope: linux-x86_64
+              os: ubuntu-24.04
+              image: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
+              tag: manylinux_2_28_x86_64
+              arch: x86_64
     runs-on: ${{ matrix.platform.os }}
     container:
       image: ${{ matrix.platform.image }}
@@ -373,6 +411,7 @@ jobs:
         - /var/lib/systemd/coredump:/__coredump:ro
     timeout-minutes: 120
     env:
+      VERSION: ${{ needs.precheck.outputs.version }}
       SCOPE: ${{ matrix.platform.scope }}
       RUNNER_IMAGE: ${{ format('{0} container {1}', matrix.platform.os, matrix.platform.image) }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -386,7 +425,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: 取得参照实现
-        if: startsWith(matrix.part, 'diff-') || matrix.part == 'interop'
+        if: matrix.part == 'diff-3.0'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: milvus-io/milvus-lite
@@ -421,7 +460,7 @@ jobs:
           name: orjson-${{ matrix.platform.arch }}
           path: ${{ runner.temp }}/orjson
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: startsWith(matrix.part, 'diff-') || matrix.part == 'interop'
+        if: matrix.part == 'diff-3.0'
         with:
           name: jieba
           path: ${{ runner.temp }}/jieba
@@ -508,88 +547,44 @@ jobs:
             "$RUNNER_TEMP/smoke-$python/sdk/bin/python" tests/platform/feature_smoke.py --repo . --work-dir "$RUNNER_TEMP/smoke-$python/features"
             record --stage "smoke-$python"
           done
-      - name: 正式 wheel 上的差分与互通
-        if: startsWith(matrix.part, 'diff-') || matrix.part == 'interop'
+      - name: 正式 wheel 上的差分
+        if: matrix.part == 'diff-3.0'
         env:
           MILVUS_LITE_3X_PYTHON: ${{ runner.temp }}/ref25/bin/python
-          MILVUS_LITE_ARROW25_PYTHON: ${{ runner.temp }}/ref25/bin/python
-          MILVUS_LITE_ARROW15_PYTHON: ${{ runner.temp }}/ref15/bin/python
-          MILVUS_LITE_ARROW26_PYTHON: ${{ runner.temp }}/ref26/bin/python
-        # 三个 part 共用一个步骤：崩溃采集的 ulimit 与 record 只在同一个 shell 内有效；参照核对拆成多步后须逐步重复，漏写不会让 job 失败。
+        # 崩溃采集的 ulimit 与 record 只在同一个 shell 内有效；参照核对拆成多步后须逐步重复，漏写不会让 job 失败。
         run: |
           . .github/ci/crash_capture.sh
           record() { "$DEV_PY" tests/release/stage.py --dir "$STAGES" --scope "$SCOPE" "$@"; }
           head=$(git -C references/milvus-lite rev-parse HEAD); test "$head" = "$REFERENCE_COMMIT"
           req=.github/ci/requirements
-          # Arrow 26 只有互通用到：pyarrow 低于 26 读不了含空行的定长列表 Parquet（0038）。
-          arrows=(25 15); if [ "${{ matrix.part }}" = interop ]; then arrows=(26 25 15); fi
-          pythons=()
-          for arrow in "${arrows[@]}"; do
-            uv venv -q -p "$PY312" "$RUNNER_TEMP/ref$arrow"
-            uv pip install -q --python "$RUNNER_TEMP/ref$arrow/bin/python" --no-build -r "$req/ref$arrow.txt"
-            uv pip install -q --python "$RUNNER_TEMP/ref$arrow/bin/python" --no-deps --build-constraint "$req/build.txt" -e references/milvus-lite
-            uv pip install -q --python "$RUNNER_TEMP/ref$arrow/bin/python" --no-deps --no-index "$RUNNER_TEMP/jieba/jieba-0.42.1-py3-none-any.whl"
-            pythons+=("$RUNNER_TEMP/ref$arrow/bin/python")
-          done
+          ref="$RUNNER_TEMP/ref25"
+          uv venv -q -p "$PY312" "$ref"
+          uv pip install -q --python "$ref/bin/python" --no-build -r "$req/ref25.txt"
+          uv pip install -q --python "$ref/bin/python" --no-deps --build-constraint "$req/build.txt" -e references/milvus-lite
+          uv pip install -q --python "$ref/bin/python" --no-deps --no-index "$RUNNER_TEMP/jieba/jieba-0.42.1-py3-none-any.whl"
           "$DEV_PY" .github/ci/jieba_wheel.py check-installed --record "$RUNNER_TEMP/jieba/record.json" \
-            --wheel "$RUNNER_TEMP/jieba/jieba-0.42.1-py3-none-any.whl" --python "${pythons[@]}"
-          case "${{ matrix.part }}" in
-            diff-3.0|interop) sdk=3.0.4 ;;
-            diff-2.6) sdk=2.6.18 ;;
-            *) exit 1 ;;
-          esac
-          # 与对照层相同的两条线，Python 侧改为本运行构建的正式 wheel（候选结果 job 与装配清单交叉核对），并核对实际加载的原生模块；互通用 3.0.4 线的环境，同样核对。
-          if [ "$sdk" = 3.0.4 ]; then
-            uv venv -q -p "$PY312" "$RUNNER_TEMP/w30"
-            uv pip install -q --python "$RUNNER_TEMP/w30/bin/python" --no-build -r "$req/sdk30.txt" && uv pip install -q --python "$RUNNER_TEMP/w30/bin/python" --no-deps "$WHEEL"
-            py="$RUNNER_TEMP/w30/bin/python"
-          else
-            uv venv -q -p "$PY310" "$RUNNER_TEMP/w26"
-            uv pip install -q --python "$RUNNER_TEMP/w26/bin/python" --no-build -r "$req/sdk26.txt" && uv pip install -q --python "$RUNNER_TEMP/w26/bin/python" --no-deps "$WHEEL"
-            py="$RUNNER_TEMP/w26/bin/python"
-          fi
+            --wheel "$RUNNER_TEMP/jieba/jieba-0.42.1-py3-none-any.whl" --python "$ref/bin/python"
+          # 与对照层的 3.0 线相同（分片数同对照层的 Linux），Python 侧改为本运行构建的正式 wheel（候选结果 job 与装配清单交叉核对），并核对实际加载的原生模块。
+          sdk=3.0.4
+          uv venv -q -p "$PY312" "$RUNNER_TEMP/w30"
+          uv pip install -q --python "$RUNNER_TEMP/w30/bin/python" --no-build -r "$req/sdk30.txt" && uv pip install -q --python "$RUNNER_TEMP/w30/bin/python" --no-deps "$WHEEL"
+          py="$RUNNER_TEMP/w30/bin/python"
           mkdir "$RUNNER_TEMP/outside"
           (cd "$RUNNER_TEMP/outside" && "$DEV_PY" "$GITHUB_WORKSPACE/tests/release/native_check.py" --python "$py" --wheel "$WHEEL")
-          if [ "${{ matrix.part }}" != interop ]; then
-            collected=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" "differential-$sdk" collected)
-            group=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" "differential-$sdk" group)
-            "$DEV_PY" tests/sharding/shard.py plan --python "$py" --suite "$PWD/tests/differential" --cwd "$RUNNER_TEMP/outside" \
-              --out "$RUNNER_TEMP/diff-$sdk-plan" --shards ${{ matrix.platform.shards }} \
-              --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect "$collected" --expect-group "$group"
-            "$DEV_PY" tests/sharding/shard.py run --plan "$RUNNER_TEMP/diff-$sdk-plan/plan.json" --out "$RUNNER_TEMP/diff-$sdk-run"
-            record --stage "differential-$sdk" --summary "$RUNNER_TEMP/diff-$sdk-run/summary.json"
-            # dump 差分单独记分（0021 第 12 条：每个计数唯一来源）；两侧都需要 BulkWriter，ref25 的锁已含它。
-            dump_req="$req/dump30.txt"
-            [ "$sdk" = 2.6.18 ] && dump_req="$req/dump26.txt"
-            uv pip install -q --python "$py" --no-build -r "$dump_req"
-            collected=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" "dump-diff-$sdk" collected)
-            "$DEV_PY" tests/sharding/shard.py plan --python "$py" --suite "$PWD/tests/dump/diff" --cwd "$RUNNER_TEMP/outside" \
-              --out "$RUNNER_TEMP/dump-diff-$sdk-plan" --shards 1 --order round-robin --expect "$collected" --expect-group 0
-            "$DEV_PY" tests/sharding/shard.py run --plan "$RUNNER_TEMP/dump-diff-$sdk-plan/plan.json" --out "$RUNNER_TEMP/dump-diff-$sdk-run"
-            record --stage "dump-diff-$sdk" --summary "$RUNNER_TEMP/dump-diff-$sdk-run/summary.json"
-          else
-            # 互通用例另行调用的 Rust 示例与 FI 测试程序从冻结提交构建，属源码级组件（0021 第 9 条）。
-            export PYO3_PYTHON="$PY312"
-            # 先构建并核对 fresh，避免分片同时编译（0019 P0 第 3 条，与对照层相同）。
-            i=0
-            for command in "build -p milvus-lite-core --example storage_interop" \
-                           "test -p milvus-lite-core --features fault-injection --test crash_recovery --no-run" \
-                           "build -p milvus-lite-core --features fault-injection --example index_change_fault" \
-                           "test -p milvus-lite-core --features fault-injection --test truncate --no-run" \
-                           "test -p milvus-lite-core --features fault-injection --test rename --no-run"; do
-              read -ra args <<< "$command"
-              cargo "${args[@]}" --locked
-              cargo "${args[@]}" --locked --message-format=json > "$RUNNER_TEMP/fresh-$i.json"
-              "$DEV_PY" .github/ci/cargo_fresh.py "$RUNNER_TEMP/fresh-$i.json"
-              i=$((i + 1))
-            done
-            expect=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" interop collected)
-            "$DEV_PY" tests/sharding/shard.py plan --python "$RUNNER_TEMP/w30/bin/python" --suite tests/storage_interop \
-              --out "$RUNNER_TEMP/interop-plan" --shards ${{ matrix.platform.shards }} --expect "$expect" --expect-group 0
-            "$DEV_PY" tests/sharding/shard.py run --plan "$RUNNER_TEMP/interop-plan/plan.json" --out "$RUNNER_TEMP/interop-run"
-            record --stage interop --summary "$RUNNER_TEMP/interop-run/summary.json"
-          fi
-          git diff --exit-code -- Cargo.lock
+          collected=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" "differential-$sdk" collected)
+          group=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" "differential-$sdk" group)
+          "$DEV_PY" tests/sharding/shard.py plan --python "$py" --suite "$PWD/tests/differential" --cwd "$RUNNER_TEMP/outside" \
+            --out "$RUNNER_TEMP/diff-$sdk-plan" --shards 4 \
+            --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect "$collected" --expect-group "$group"
+          "$DEV_PY" tests/sharding/shard.py run --plan "$RUNNER_TEMP/diff-$sdk-plan/plan.json" --out "$RUNNER_TEMP/diff-$sdk-run"
+          record --stage "differential-$sdk" --summary "$RUNNER_TEMP/diff-$sdk-run/summary.json"
+          # dump 差分单独记分（0021 第 12 条：每个计数唯一来源）；两侧都需要 BulkWriter，ref25 的锁已含它。
+          uv pip install -q --python "$py" --no-build -r "$req/dump30.txt"
+          collected=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" "dump-diff-$sdk" collected)
+          "$DEV_PY" tests/sharding/shard.py plan --python "$py" --suite "$PWD/tests/dump/diff" --cwd "$RUNNER_TEMP/outside" \
+            --out "$RUNNER_TEMP/dump-diff-$sdk-plan" --shards 1 --order round-robin --expect "$collected" --expect-group 0
+          "$DEV_PY" tests/sharding/shard.py run --plan "$RUNNER_TEMP/dump-diff-$sdk-plan/plan.json" --out "$RUNNER_TEMP/dump-diff-$sdk-run"
+          record --stage "dump-diff-$sdk" --summary "$RUNNER_TEMP/dump-diff-$sdk-run/summary.json"
           dirty=$(git -C references/milvus-lite status --porcelain); test -z "$dirty"
       - name: FI wheel 恢复专项
         if: matrix.part == 'fi'
@@ -636,53 +631,52 @@ jobs:
           if [ -n "${PY314:-}" ]; then "$PY314" .github/ci/crash_report.py; else echo "no test step ran"; fi
 
   tests-mac-x86_64:
-    # 与 tests 相同的步骤。macOS 并发是账户级的 5 个，两个平台各自限流（Intel 4、arm64 3，按实测模拟选定，
-    # 可按实测调整）：arm64 构建后即开始，不等 Intel 构建；part 顺序大致按 Intel 上的时长从长到短，使 Intel 的
-    # python 在第一批放行（0039 第 9 条）。GitHub 文档未写明矩阵内的放行顺序。
-    needs: [build, build-mac-x86_64, orjson, jieba]
-    name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        part: [diff-2.6, diff-3.0, python, interop, static, fi]
-        platform:
-          - scope: macos-x86_64
-            os: macos-15-intel
-            tag: macosx_11_0_x86_64
-            arch: ""
-            shards: 3
-    runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: 120
-    env:
-      SCOPE: ${{ matrix.platform.scope }}
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-    steps: *tests-steps
-
-  tests-mac-arm64:
-    needs: [build, orjson, jieba]
+    # 与 tests 相同的步骤。macOS 并发是账户级的 5 个，两个平台各自限流（Intel 3、arm64 2，合计不超过 5）：arm64
+    # 构建后即开始，不等 Intel 构建；Intel 的三个 part 在其构建完成后一起放行，长杆 python 不必排队（0039 第 9 条）。
+    needs: [precheck, build, build-mac-x86_64, orjson, jieba]
     name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       max-parallel: 3
       matrix:
-        part: [diff-2.6, diff-3.0, python, interop, static, fi]
+        part: [python, static, fi]
+        platform:
+          - scope: macos-x86_64
+            os: macos-15-intel
+            tag: macosx_11_0_x86_64
+            arch: ""
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
+      SCOPE: ${{ matrix.platform.scope }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps: *tests-steps
+
+  tests-mac-arm64:
+    needs: [precheck, build, orjson, jieba]
+    name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        part: [python, static, fi]
         platform:
           - scope: macos-arm64
             os: macos-15
             tag: macosx_11_0_arm64
             arch: ""
-            shards: 3
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 120
     env:
+      VERSION: ${{ needs.precheck.outputs.version }}
       SCOPE: ${{ matrix.platform.scope }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps: *tests-steps
 
   linux-system:
     # LOCK 与 strace（第 9 条）：strace 需要容器的 ptrace 权限。
-    needs: assemble
+    needs: [precheck, assemble]
     name: linux-system (${{ matrix.scope }})
     strategy:
       fail-fast: false
@@ -705,6 +699,7 @@ jobs:
         - /var/lib/systemd/coredump:/__coredump:ro
     timeout-minutes: 60
     env:
+      VERSION: ${{ needs.precheck.outputs.version }}
       SCOPE: ${{ matrix.scope }}
       RUNNER_IMAGE: ${{ format('{0} container {1}', matrix.os, matrix.container) }}
       CRASH_CORE_DIR: /__coredump
@@ -781,8 +776,7 @@ jobs:
           if [ -n "${PY314:-}" ]; then "$PY314" .github/ci/crash_report.py; else echo "no test step ran"; fi
 
   pid1:
-    # job 名称是前置检查核对演练时的固定键（tests/release/runs.py 的 PID1_JOBS），不能改。
-    needs: assemble
+    needs: [precheck, assemble]
     name: pid1 (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -797,6 +791,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
+      VERSION: ${{ needs.precheck.outputs.version }}
       SCOPE: ${{ matrix.scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -858,7 +853,7 @@ jobs:
           retention-days: 14
 
   sdist:
-    needs: [assemble, identity]
+    needs: [precheck, assemble, identity]
     runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
@@ -867,6 +862,7 @@ jobs:
         - /var/lib/systemd/coredump:/__coredump:ro
     timeout-minutes: 60
     env:
+      VERSION: ${{ needs.precheck.outputs.version }}
       RUNNER_IMAGE: ubuntu-24.04 container quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
       CRASH_CORE_DIR: /__coredump
     steps:
@@ -909,7 +905,9 @@ jobs:
           if [ -n "${PY314:-}" ]; then "$PY314" .github/ci/crash_report.py; else echo "no test step ran"; fi
 
   previous-reader:
-    needs: assemble
+    # 只在正式运行中执行（tag 推送没有 inputs，按正式运行处理）；演练中被跳过，候选结果不要求该阶段。
+    if: ${{ !inputs.dry_run }}
+    needs: [precheck, assemble]
     runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
@@ -918,6 +916,11 @@ jobs:
         - /var/lib/systemd/coredump:/__coredump:ro
     timeout-minutes: 30
     env:
+      VERSION: ${{ needs.precheck.outputs.version }}
+      # 上一版本由前置检查从最近的正式 Release 取得并核对来源证明（0044 第 7 条）。
+      PREVIOUS_VERSION: ${{ needs.precheck.outputs.previous-version }}
+      PREVIOUS_WHEEL: ${{ needs.precheck.outputs.previous-wheel }}
+      PREVIOUS_WHEEL_SHA256: ${{ needs.precheck.outputs.previous-sha256 }}
       RUNNER_IMAGE: ubuntu-24.04 container quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
       CRASH_CORE_DIR: /__coredump
     steps:
@@ -972,12 +975,15 @@ jobs:
             linux-system, pid1, sdist, previous-reader]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
     steps:
       - name: 前序 job 全部成功
+        # 演练中只允许 previous-reader 为 skipped（它只在正式运行中执行），其余一律须为 success。
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "$NEEDS" | python3 -c 'import json,sys; r={k: v["result"] for k, v in json.load(sys.stdin).items()}; print(r); sys.exit(0 if r and all(v == "success" for v in r.values()) else 1)'
+          echo "$NEEDS" | python3 -c 'import json,os,sys; r={k: v["result"] for k, v in json.load(sys.stdin).items()}; print(r); ok={"previous-reader": "skipped"} if os.environ["MODE"] == "dry-run" else {}; sys.exit(0 if r and all(v == ok.get(k, "success") for k, v in r.items()) else 1)'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -1027,7 +1033,7 @@ jobs:
           ls -l "$RUNNER_TEMP/candidate"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ env.MODE }}-candidate-v${{ inputs.version }}
+          name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
           path: ${{ runner.temp }}/candidate
           if-no-files-found: error
           retention-days: 30
@@ -1035,9 +1041,13 @@ jobs:
   preserve-digests:
     # 签发前保全（0022 第 3 节）：只读地以本运行的 fi 产物重算四个 FI wheel 的摘要，与候选结果交叉核对后交给 attest，
     # 供「保全回执」独立计算回执；attest 仍只接收待签发的七个文件。
-    needs: candidate
+    # 条件须显式写明：隐式的 success() 连带检查全部上游 job，演练中被跳过的 previous-reader 会使本 job 与 attest 一并跳过。
+    if: ${{ !cancelled() && needs.candidate.result == 'success' }}
+    needs: [precheck, candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
     permissions:
       contents: read
     outputs:
@@ -1048,7 +1058,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ env.MODE }}-candidate-v${{ inputs.version }}
+          name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
           path: ${{ runner.temp }}/candidate
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1067,11 +1077,14 @@ jobs:
     # 最后一个 job：签发前复核，然后一次多主体签发（0021 第 13 条）。job 与步骤名是版本消费判定的固定键
     # （tests/release/runs.py 的 ATTEST_JOB / SIGN_STEP），不能改。
     # 正式运行经 release-signing 审批放行，审批前不分配执行机；演练用不设保护的 dry-run-signing（0022 第 1 节）。
-    needs: [candidate, preserve-digests]
+    if: ${{ !cancelled() && needs.candidate.result == 'success' && needs.preserve-digests.result == 'success' }}
+    needs: [precheck, candidate, preserve-digests]
     name: attest
     environment: ${{ inputs.dry_run && 'dry-run-signing' || 'release-signing' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
     permissions:
       contents: read
       actions: read
@@ -1088,7 +1101,7 @@ jobs:
           path: ${{ runner.temp }}/meta
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ env.MODE }}-candidate-v${{ inputs.version }}
+          name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
           path: ${{ runner.temp }}/candidate
       - name: 签发前复核
         id: subjects
@@ -1152,10 +1165,11 @@ jobs:
               assert {s["name"] for s in statement["subject"]} == names, statement["subject"]
           ' "${names[@]}"
             done
-            # 演练不得为正式附件的摘要留下任何证明：要求接口明确返回 404；暂时性传输错误有限重试，其余错误不算通过。
+            # 演练不得为正式附件的摘要留下证明：该摘要上不得有本运行签发的证明，来源无法判定的证明不算通过；
+            # 暂时性传输错误有限重试。已发布版本的证明可能已在（sdist 可复现，见 runs.py signed_by_run）。
             for file in "$RUNNER_TEMP"/candidate/milvus_lite_rust-*; do
               digest=$(python3 tests/release/sums.py digest "$file")
-              python3 tests/release/runs.py --repo "$GITHUB_REPOSITORY" absent --path "attestations/sha256:$digest" \
-                || { echo "dry run left an attestation for $(basename "$file"), or its absence cannot be confirmed"; exit 1; }
+              python3 tests/release/runs.py --repo "$GITHUB_REPOSITORY" not-signed --digest "$digest" --run-id "$GITHUB_RUN_ID" \
+                || { echo "dry run left an attestation for $(basename "$file"), or its origin cannot be confirmed"; exit 1; }
             done
           fi

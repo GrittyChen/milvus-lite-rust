@@ -21,16 +21,13 @@ def identity():
             "tool_versions": {"git": "git version 2.53.0", "python": "CPython 3.12.3"}}
 
 
-BASIS = {"baseline_version": "1.1.0", "baseline_commit": "c" * 40, "signing_path_sha256": "d" * 64,
-         "paths": list(c.SIGNING_PATHS)}
+PREVIOUS = {"version": "1.1.0", "wheel": "milvus_lite_rust-1.1.0-cp310-abi3-manylinux_2_28_x86_64.whl", "sha256": "d" * 64}
 
 
-def meta(mode="release", basis=False):
-    """正式运行默认引用演练；basis=True 时改为记录签发路径未变的依据（0039）。"""
+def meta(mode="release"):
     return {"mode": mode, "version": VERSION, "commit": COMMIT, "run": dict(RUN),
             "inherited": {"ci": {"id": 1, "attempt": 1}, "compare": {"id": 2, "attempt": 3}},
-            "pid1_dry_run": {"id": 90, "attempt": 1} if mode == "release" and not basis else None,
-            "dry_run_basis": copy.deepcopy(BASIS) if mode == "release" and basis else None}
+            "previous": dict(PREVIOUS) if mode == "release" else None}
 
 
 IMAGE_ID = "sha256:" + "e" * 64
@@ -48,8 +45,8 @@ def pid1_env(scope):
     return lambda d: d["stages"][scope]["pid1"]["environment"]
 
 
-def stages():
-    return {scope: {stage: stage_result(scope, stage) for stage in entries} for scope, entries in scorecard.MATRIX.items()}
+def stages(mode="release"):
+    return {scope: {stage: stage_result(scope, stage) for stage in c.expected_stages(scope, mode)} for scope in scorecard.MATRIX}
 
 
 def build_env():
@@ -72,8 +69,8 @@ def inputs(tmp_path):
     return build_inputs(tmp_path)
 
 
-def written(inputs, tmp_path, mode="release", basis=False):
-    return c.write(meta(mode, basis), identity(), *inputs, stages(), build_env(), tmp_path / f"out-{mode}-{basis}")
+def written(inputs, tmp_path, mode="release"):
+    return c.write(meta(mode), identity(), *inputs, stages(mode), build_env(), tmp_path / f"out-{mode}")
 
 
 def test_matrix_shape():
@@ -81,18 +78,24 @@ def test_matrix_shape():
     for platform in scorecard.PLATFORMS:
         stages_ = scorecard.MATRIX[platform]
         assert stages_["python-3.15-2.6.18"] == {"collected": 768, "executed": 768, "group": 0}
-        assert stages_["differential-3.0.4"] == {"collected": 874, "executed": 874, "group": 405}
         assert stages_["dump-3.10-2.6.18"] == {"collected": 29, "executed": 29, "group": 0}
-        assert stages_["dump-diff-3.0.4"] == {"collected": 20, "executed": 20, "group": 0}
         assert "dump-3.15-3.0.4" not in stages_
         assert ("pid1" in stages_) == platform.startswith("linux-")
-    assert "previous-reader" in scorecard.MATRIX["linux-x86_64"] and "previous-reader" not in scorecard.MATRIX["linux-aarch64"]
-    assert scorecard.MATRIX["linux-x86_64"]["previous-reader"] == {"cases": 7}
+        # 正式字节上的差分只在 Linux x86_64 保留 3.0 一条线，互通与 2.6 线差分不在正式运行中（0044 第 7 条）。
+        diffs = sorted(s for s in stages_ if s.startswith(("differential-", "dump-diff-", "interop")))
+        assert diffs == (["differential-3.0.4", "dump-diff-3.0.4"] if platform == "linux-x86_64" else []), platform
+    x86 = scorecard.MATRIX["linux-x86_64"]
+    assert x86["differential-3.0.4"] == {"collected": 874, "executed": 874, "group": 405}
+    assert x86["dump-diff-3.0.4"] == {"collected": 20, "executed": 20, "group": 0}
+    assert "previous-reader" not in scorecard.MATRIX["linux-aarch64"]
+    assert x86["previous-reader"] == {"cases": 7}
 
 
 def test_scorecard_expect_cli(capsys):
-    scorecard.main(["expect", "macos-x86_64", "interop", "collected"])
-    assert capsys.readouterr().out == "338\n"
+    scorecard.main(["expect", "linux-x86_64", "differential-3.0.4", "group"])
+    assert capsys.readouterr().out == "405\n"
+    with pytest.raises(KeyError):
+        scorecard.main(["expect", "macos-x86_64", "differential-3.0.4", "collected"])
     with pytest.raises(SystemExit):
         scorecard.main(["expect", "linux-x86_64", "rust-default", "passed"])
 
@@ -113,7 +116,26 @@ def test_dry_run_names_are_unique_to_the_run(inputs, tmp_path):
     path = written(inputs, tmp_path, "dry-run")
     assert path.name == "dry-run-candidate-1.2.0rc3-100-2.json"
     assert sorted(p.name for p in path.parent.iterdir()) == ["dry-run-SHA256SUMS-100-2", path.name]
-    assert c.load(path)["mode"] == "dry-run"
+    data = c.load(path)
+    assert data["mode"] == "dry-run" and data["previous"] is None
+    assert "previous-reader" not in data["stages"]["linux-x86_64"]
+
+
+@pytest.mark.parametrize("name, mutate", [
+    ("dry run with previous", lambda d: d.update(previous=dict(PREVIOUS))),
+    ("dry run with previous-reader", lambda d: d["stages"]["linux-x86_64"].update(
+        {"previous-reader": stage_result("linux-x86_64", "previous-reader")})),
+    ("release without previous-reader", None),
+])
+def test_previous_reader_only_in_release_runs(inputs, tmp_path, name, mutate):
+    if mutate is None:
+        data = json.loads(written(inputs, tmp_path).read_text())
+        data["stages"]["linux-x86_64"].pop("previous-reader")
+    else:
+        data = json.loads(written(inputs, tmp_path, "dry-run").read_text())
+        mutate(data)
+    with pytest.raises(c.CandidateError):
+        c.validate(data)
 
 
 def first(d):
@@ -125,7 +147,7 @@ MUTATIONS = {
     "extra key": lambda d: d.update(note="x"),
     "unknown format": lambda d: d.update(format=1),
     "boolean format": lambda d: d.update(format=True),
-    "unknown scorecard": lambda d: d.update(scorecard=2),
+    "unknown scorecard": lambda d: d.update(scorecard=1),
     "unknown mode": lambda d: d.update(mode="test"),
     "short commit": lambda d: d.update(commit="a" * 7),
     "candidate id": lambda d: d.update(candidate_id="x"),
@@ -140,10 +162,14 @@ MUTATIONS = {
     "source git not a version": lambda d: d["source"]["tool_versions"].update(git="unknown"),
     "inherited missing": lambda d: d["inherited"].pop("compare"),
     "inherited string id": lambda d: d["inherited"]["ci"].update(id="1"),
-    "release without pid1 dry run or basis": lambda d: d.update(pid1_dry_run=None),
-    "pid1 ref keys": lambda d: d.update(pid1_dry_run={"id": 1}),
-    "both pid1 dry run and basis": lambda d: d.update(dry_run_basis=copy.deepcopy(BASIS)),
-    "basis missing key": lambda d: d.pop("dry_run_basis"),
+    "previous missing": lambda d: d.pop("previous"),
+    "previous none": lambda d: d.update(previous=None),
+    "previous extra key": lambda d: d["previous"].update(url="x"),
+    "previous bad version": lambda d: d["previous"].update(version="v1.1.0"),
+    "previous other wheel": lambda d: d["previous"].update(wheel="milvus_lite_rust-1.1.0-cp310-abi3-macosx_11_0_arm64.whl"),
+    "previous wheel of other version": lambda d: d["previous"].update(version="1.0.0"),
+    "previous digest": lambda d: d["previous"].update(sha256="Z" * 64),
+    "old pid1 dry run key": lambda d: d.update(pid1_dry_run=None),
     "artifact missing": lambda d: d["artifacts"].pop(first(d["artifacts"])),
     "artifact renamed": lambda d: d["artifacts"].update({"other.whl": d["artifacts"].pop(first(d["artifacts"]))}),
     "artifact digest": lambda d: d["artifacts"].update({first(d["artifacts"]): "Z" * 64}),
@@ -160,17 +186,19 @@ MUTATIONS = {
     "pid1 image on other stage": lambda d: d["stages"]["linux-x86_64"]["lock"]["environment"].update(
         pid1_image=pid1_env("linux-x86_64")(d)["pid1_image"]),
     "extra stage": lambda d: d["stages"]["macos-arm64"].update(pid1=d["stages"]["linux-x86_64"]["pid1"]),
-    "failed stage": lambda d: d["stages"]["linux-x86_64"]["interop"].update(returncode=1),
+    "failed stage": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"].update(returncode=1),
     "count short": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.4"]["counts"].update(executed=472),
-    "group differs": lambda d: d["stages"]["macos-arm64"]["differential-2.6.18"]["counts"].update(group=117),
+    "group differs": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"]["counts"].update(group=117),
+    "differential on another platform": lambda d: d["stages"]["macos-arm64"].update(
+        {"differential-3.0.4": d["stages"]["linux-x86_64"]["differential-3.0.4"]}),
     "positive count zero": lambda d: d["stages"]["linux-x86_64"]["rust-fi"]["counts"].update(passed=0),
     "ignored rust": lambda d: d["stages"]["linux-x86_64"]["rust-default"]["counts"].update(ignored=1),
     "boolean count": lambda d: d["stages"]["linux-x86_64"]["rust-default"]["counts"].update(failed=False),
-    "extra count key": lambda d: d["stages"]["linux-x86_64"]["interop"]["counts"].update(skipped=0),
-    "missing count key": lambda d: d["stages"]["linux-x86_64"]["interop"]["counts"].pop("group"),
-    "stage extra key": lambda d: d["stages"]["linux-x86_64"]["interop"].update(skipped=0),
-    "environment missing key": lambda d: d["stages"]["macos-arm64"]["interop"]["environment"].pop("xcode"),
-    "environment linux key on mac": lambda d: d["stages"]["macos-arm64"]["interop"]["environment"].update(docker="x"),
+    "extra count key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"]["counts"].update(skipped=0),
+    "missing count key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"]["counts"].pop("group"),
+    "stage extra key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"].update(skipped=0),
+    "environment missing key": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.4"]["environment"].pop("xcode"),
+    "environment linux key on mac": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.4"]["environment"].update(docker="x"),
     "environment empty value": lambda d: d["stages"]["sdist"]["inputs"]["environment"].update(rustc=" "),
     "build env platform missing": lambda d: d["build_environment"].pop("macos-x86_64"),
     "build env key missing": lambda d: d["build_environment"]["linux-aarch64"].pop("maturin"),
@@ -179,65 +207,8 @@ MUTATIONS = {
 }
 
 
-BASIS_MUTATIONS = {
-    "basis missing": lambda d: d.update(dry_run_basis=None),
-    "basis with pid1 dry run": lambda d: d.update(pid1_dry_run={"id": 90, "attempt": 1}),
-    "basis extra key": lambda d: d["dry_run_basis"].update(note="x"),
-    "basis missing key": lambda d: d["dry_run_basis"].pop("baseline_commit"),
-    "basis bad version": lambda d: d["dry_run_basis"].update(baseline_version="v1.1.0"),
-    "basis short commit": lambda d: d["dry_run_basis"].update(baseline_commit="c" * 7),
-    "basis digest not hex": lambda d: d["dry_run_basis"].update(signing_path_sha256="Z" * 64),
-    "basis paths shrunk": lambda d: d["dry_run_basis"]["paths"].pop(),
-    "basis paths reordered": lambda d: d["dry_run_basis"]["paths"].reverse(),
-    "basis paths as tuple-like string": lambda d: d["dry_run_basis"].update(paths=" ".join(c.SIGNING_PATHS)),
-}
-
-
-def test_release_with_basis_writes_and_reloads(inputs, tmp_path):
-    data = c.load(written(inputs, tmp_path, basis=True))
-    assert data["pid1_dry_run"] is None and data["dry_run_basis"] == BASIS and data["format"] == 2
-
-
-@pytest.mark.parametrize("name", BASIS_MUTATIONS)
-def test_validate_rejects_basis(inputs, tmp_path, name):
-    data = json.loads(written(inputs, tmp_path, basis=True).read_text())
-    c.validate(copy.deepcopy(data))
-    BASIS_MUTATIONS[name](data)
-    with pytest.raises(c.CandidateError):
-        c.validate(data)
-
-
-def test_dry_run_records_no_basis(inputs, tmp_path):
-    data = json.loads(written(inputs, tmp_path, "dry-run").read_text())
-    data["dry_run_basis"] = copy.deepcopy(BASIS)
-    with pytest.raises(c.CandidateError, match="no dry_run_basis"):
-        c.validate(data)
-
-
-def test_signing_tools_are_the_import_closure_of_the_entries():
-    """签发入口在 tests/release 内的 import 闭包（扣除显式豁免）须等于登记的清单；新增被签发工具导入的模块时，
-    清单与签发路径一起改（0039 第 1 条）。"""
-    import ast
-    root = Path(__file__).parent
-    seen, todo = set(), [Path(entry).name for entry in c.SIGNING_ENTRIES]
-    while todo:
-        name = todo.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        tree = ast.parse((root / name).read_text())
-        for node in ast.walk(tree):
-            modules = [a.name for a in node.names] if isinstance(node, ast.Import) else \
-                [node.module] if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 else []
-            todo += [f"{m}.py" for m in modules if (root / f"{m}.py").is_file()]
-    closure = {f"tests/release/{name}" for name in seen}
-    assert closure - set(c.SIGNING_EXEMPT) == set(c.SIGNING_TOOLS)
-    assert set(c.SIGNING_EXEMPT) <= closure
-    assert c.SIGNING_PATHS == (c.WORKFLOW_HEADER, c.WORKFLOW_SIGNING_JOBS, *sorted(c.SIGNING_TOOLS))
-
-
 def write_manifests(tmp_path, version=VERSION):
-    """装配清单与 24 份正确的已测摘要。"""
+    """装配清单与按 TEST_PARTS 齐全的已测摘要。"""
     formal = {name: f"{i:064x}" for i, name in enumerate(c.formal_names(version), 1)}
     fi = {f"build-{scope}/{c.wheel_name(version, scope)}": f"{i:064x}" for i, scope in enumerate(c.SCOPE_TAGS, 100)}
     tested = tmp_path / "stages"
@@ -246,7 +217,7 @@ def write_manifests(tmp_path, version=VERSION):
         wheel, sdist = c.wheel_name(version, scope), f"milvus_lite_rust-{version}.tar.gz"
         rows = {f"formal/{wheel}": formal[wheel], f"formal/{sdist}": formal[sdist],
                 f"fi/build-{scope}/{wheel}": fi[f"build-{scope}/{wheel}"]}
-        for part in c.TEST_PARTS:
+        for part in c.TEST_PARTS[scope]:
             (tested / c.tested_name(scope, part)).write_text(c.sums_text(rows))
     (tested / "linux-x86_64--pid1.json").write_text("{}")
     return tested, c.sums_text(formal), c.sums_text(fi)
@@ -255,7 +226,9 @@ def write_manifests(tmp_path, version=VERSION):
 def test_tested_digests_match_the_assembled_manifests(tmp_path):
     tested, formal, fi = write_manifests(tmp_path)
     c.check_tested(tested, formal, fi, VERSION)
-    assert len(list(tested.glob("tested-*.sha256"))) == 24
+    assert len(list(tested.glob("tested-*.sha256"))) == 13
+    assert c.TEST_PARTS["linux-x86_64"] == ("diff-3.0", "python", "static", "fi")
+    assert all(c.TEST_PARTS[s] == ("python", "static", "fi") for s in ("linux-aarch64", "macos-arm64", "macos-x86_64"))
 
 
 def swap_fi_scope(tested):
@@ -269,14 +242,16 @@ def swap_fi_scope(tested):
 TESTED_MUTATIONS = {
     "one file missing": lambda t: (t / c.tested_name("linux-aarch64", "fi")).unlink(),
     "extra file": lambda t: (t / "tested-linux-x86_64-extra.sha256").write_text((t / c.tested_name("linux-x86_64", "fi")).read_text()),
-    "digest differs": lambda t: (t / c.tested_name("macos-x86_64", "diff-2.6")).write_text(
-        (t / c.tested_name("macos-x86_64", "diff-2.6")).read_text().replace("0", "f", 1)),
+    "digest differs": lambda t: (t / c.tested_name("linux-x86_64", "diff-3.0")).write_text(
+        (t / c.tested_name("linux-x86_64", "diff-3.0")).read_text().replace("0", "f", 1)),
+    "part removed from the matrix": lambda t: (t / c.tested_name("macos-x86_64", "diff-3.0")).write_text(
+        (t / c.tested_name("macos-x86_64", "python")).read_text()),
     "other platform's wheel": lambda t: (t / c.tested_name("macos-arm64", "static")).write_text(
         (t / c.tested_name("macos-x86_64", "static")).read_text()),
     "fi wheel from another platform's directory": swap_fi_scope,
     "missing line": lambda t: (t / c.tested_name("linux-x86_64", "python")).write_text(
         "".join(f"{line}\n" for line in (t / c.tested_name("linux-x86_64", "python")).read_text().splitlines()[:2])),
-    "malformed line": lambda t: (t / c.tested_name("linux-x86_64", "interop")).write_text("x  formal/a\n"),
+    "malformed line": lambda t: (t / c.tested_name("linux-x86_64", "static")).write_text("x  formal/a\n"),
 }
 
 
@@ -297,17 +272,10 @@ def test_validate_rejects(inputs, tmp_path, name):
         c.validate(data)
 
 
-def test_dry_run_must_not_reference_dry_run(inputs, tmp_path):
-    data = json.loads(written(inputs, tmp_path, "dry-run").read_text())
-    data["pid1_dry_run"] = {"id": 1, "attempt": 1}
-    with pytest.raises(c.CandidateError, match="does not reference"):
-        c.validate(data)
-
-
 def test_load_rejects_name_content_mismatch(inputs, tmp_path):
     path = written(inputs, tmp_path)
     data = json.loads(path.read_text())
-    data["mode"], data["pid1_dry_run"] = "dry-run", None
+    data["mode"] = "dry-run"
     path.write_text(json.dumps(data))
     with pytest.raises(c.CandidateError, match="does not match content"):
         c.load(path)

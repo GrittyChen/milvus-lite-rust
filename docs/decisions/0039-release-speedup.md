@@ -1,6 +1,6 @@
 # 0039：发行提速：签发路径未变时演练改为可选，验收提前开始
 
-- 状态：设计经三轮评审，2026-11-21 由负责人确认定稿；A、B 已实施（工具、工作流与对 0021 的修订），D 的测量与实施期本地检查见[试点记录](../testing/0039-release-speedup-pilot.md)。合入后的失败注入已执行（2026-11-21，运行 44894966124，结果符合预期）；正向演练经负责人决定，并入实施后第一个版本的必需演练，由该版本的验收记录补记。
+- 状态：**决策 A（签发路径判定、可不引用演练与候选结果的 `dry_run_basis`）已由 [0044](0044-release-and-iteration-process.md) 第 8 条取代并删去**；决策 B 保留，测试矩阵随 0044 第 7 条缩减后，macOS 按平台限流改为 Intel 3、arm64 2。以下为原状态：设计经三轮评审，2026-11-21 由负责人确认定稿；A、B 已实施（工具、工作流与对 0021 的修订），D 的测量与实施期本地检查见[试点记录](../testing/0039-release-speedup-pilot.md)。合入后的失败注入已执行（2026-11-21，运行 44894966124，结果符合预期）；正向演练经负责人决定，并入实施后第一个版本的必需演练，由该版本的验收记录补记。
 - 日期：2026-11-21。
 - 依据：[0021 在 CI 中构建与验收发行产物](0021-release-build-in-ci.md)（本文修订内容见「对 0021 的修订」）、[0022 签发前保全门闩](0022-pre-signing-preservation-gate.md)、[0019 分片](0019-test-sharding.md)、[0.7.0rc1 验收记录](../testing/0.7.0rc1-acceptance.md)、[0.6.0rc1 验收记录](../testing/0.6.0rc1-acceptance.md)。
 
@@ -31,7 +31,7 @@
 | 签发前复核（[runs.py](../../tests/release/runs.py) `recheck`） | 核对继承运行未变、版本未被消费 | 只核对继承运行；跳过版本消费判定 |
 | 保全回执（[preserve.py](../../tests/release/preserve.py) `gate`） | 核对审批备注与回执 | 直接通过，不访问审批接口 |
 | `sign` | 七个主体 | 两个演练文件 |
-| 签发结果核对 | [release_set.py](../../tests/release/release_set.py) 核对七主体与证明 | `gh attestation verify` 与证明 404 检查，不运行 `release_set.py` |
+| 签发结果核对 | [release_set.py](../../tests/release/release_set.py) 核对七主体与证明 | `gh attestation verify`，并核对正式附件摘要上没有本运行签发的证明（[0044](0044-release-and-iteration-process.md) 第 8 条），不运行 `release_set.py` |
 
 演练真正与正式运行共用的签发部分，只有以下几项：`attest` job 的依赖与权限、`actions/attest-build-provenance` 在本工作流上的 OIDC 签发、签发前复核中的继承运行快照。只在正式模式运行的分支（审批门闩、环境预检、版本消费判定、`release_set.py` 的签发后核对），演练从来没有覆盖过。它们由工具自检，以及 0021、0022 用测试版本 `0.0.1rc903`、`0.0.1rc904` 做的真实签发试点覆盖。
 

@@ -2,8 +2,8 @@
 
 按 [0044](../decisions/0044-release-and-iteration-process.md) 第 3 条登记：提交进入 `main` 历史的 `CI`、`Compare` 与发行工作流运行中，每个失败的 job 一行。按 job 的 API 字段判定：
 
-- 登记：`conclusion` 为 `failure` 且至少有一个步骤；`conclusion` 为 `cancelled`、至少有一个步骤，且该 job 的注解中有 GitHub 的超时信息（`has exceeded the maximum execution time`）。
-- 不登记：没有步骤的 job（未分配到执行机，或排队中被取消）；没有超时注解的 `cancelled`（被更新的运行顶替、手动取消）；汇总 job `ci-pass` 与 `compare-pass`，它们随上游失败而失败，上游已逐个登记。
+- 登记：`conclusion` 为 `failure` 或 `timed_out` 且至少有一个步骤；`conclusion` 为 `cancelled`、至少有一个步骤，且该 job 的注解中有 GitHub 的超时信息（`has exceeded the maximum execution time`）。
+- 不登记：没有步骤的 job（未分配到执行机，或排队中被取消；签发审批被拒绝的 `attest` 也没有步骤）；没有超时注解的 `cancelled`（被更新的运行顶替、手动取消）；汇总 job `ci-pass`、`compare-pass`，以及发行工作流 `candidate` 在首步「前序 job 全部成功」失败的情形，它们随上游失败而失败，上游已逐个登记（`candidate` 自身的核对失败照常登记）；发行工作流的门槛 job `precheck`，它的失败是确定的拒绝（触发方式、版本已用、未登记的失败、继承的运行未完成等），不是测试结果。
 
 发版前的前置检查经 API 读取 `main` 上的本文件，核对上一个正式版本以来的失败都能按「运行、attempt、job」找到；只核对登记是否存在，处置是否正确由登记者负责。
 

@@ -1,45 +1,68 @@
-"""发行工作流的前置检查与签发前复核（0021 第 2、3、10 条），签发环境的保护规则检查（0022），以及签发路径
-相对已发布基线是否变化的判定（0039）。
+"""发行工作流的前置检查与签发前复核（0044 第 6、10 条），以及签发环境的保护规则检查（0022）。
 
-判定逻辑是纯函数，输入为 GitHub REST API 返回的运行与 job 对象；`Gh` 只负责经 gh api 取数，`Git` 只负责读本地仓库。
+判定逻辑是纯函数，输入为 GitHub REST API 返回的运行与 job 对象；`Gh` 只负责经 gh api 取数，`Git` 只负责读本地仓库，
+PyPI 与 TestPyPI 的查询经可注入的 urlopen。
 """
 
 import argparse
-import hashlib
+import base64
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+import http.client
 import time
+import urllib.error
+import urllib.request
 
 import ledger
-from candidate import (HEX40, RELEASE_WORKFLOW, SIGNING_PATHS, VERSION, WORKFLOW_HEADER, WORKFLOW_SIGNING_JOBS,
-                       CandidateError, require)
+from candidate import HEX40, HEX64, RELEASE_WORKFLOW, VERSION, CandidateError, require
 
 INHERITED = {"ci": (".github/workflows/ci.yml", "ci-pass"), "compare": (".github/workflows/compare.yml", "compare-pass")}
+# 继承只取推送与手动触发的运行：每晚的定时运行与它们并行，不能成为某次推送的「最新」结果（0044 迁移第 2 条）。
+INHERITED_EVENTS = ("push", "workflow_dispatch")
 ATTEST_JOB = "attest"
 SIGN_STEP = "sign"
-PID1_JOBS = ("pid1 (ubuntu-24.04)", "pid1 (ubuntu-24.04-arm)")
 LEDGER = "docs/releases/consumed-versions.json"
-# 签发路径中工作流头部的 env 只保留这两个键：attest 与 preserve-digests 只读它们（0039 第 1 条）。
-SIGNING_ENV_KEYS = ("MODE", "VERSION")
-SIGNING_JOBS = ("preserve-digests", "attest")
+FAILURE_LOG = "docs/testing/failure-log.md"
+# 失败登记核对的工作流（0044 第 6 条）。
+REGISTERED_WORKFLOWS = (*(path for path, _ in INHERITED.values()), RELEASE_WORKFLOW)
+# 随上游失败的汇总 job 与发行工作流的门槛 job 不登记（失败记录的判据）。candidate 只在首步（前序 job 的结论汇总）
+# 失败时算随上游失败；它自己的核对失败照常登记。
+UNREGISTERED_JOBS = {"ci-pass", "compare-pass", "precheck"}
+CANDIDATE_JOB, CANDIDATE_SUMMARY_STEP = "candidate", "前序 job 全部成功"
+TIMEOUT_NOTE = "has exceeded the maximum execution time"
+PACKAGE = "milvus-lite-rust"
+INDEXES = ("https://pypi.org/pypi", "https://test.pypi.org/pypi")
+USER_AGENT = "milvus-lite-rust-release-precheck"
+# 发行流程的测试版本：只能是预发布，可以指向不在 main 上的提交（0044 第 6 条）。
+TEST_VERSION = re.compile(r"0\.0\.\d+(?:a|b|rc)\d+")
+FINAL_VERSION = re.compile(r"\d+\.\d+\.\d+")
+PREVIOUS_TAG = "manylinux_2_28_x86_64"
+# 某摘要上已有的证明只有这两类来源可以判定：本工作流 sign 步骤产生的构建来源证明（invocationId 指向签发它的运行），
+# 与 GitHub 在不可变 Release 发布时自动生成的 Release 证明（本工作流不发布 Release）。
+PROVENANCE = "https://slsa.dev/provenance/v1"
+RELEASE_ATTESTATION = "https://in-toto.io/attestation/release/v0.2"
 
 
 def run_ref(run):
     return {"id": run["id"], "attempt": run["run_attempt"]}
 
 
+def inheritable(runs, sha, path):
+    return [r for r in runs if r["head_sha"] == sha and r["path"] == path and r["event"] in INHERITED_EVENTS]
+
+
 def run_snapshot(runs, sha, path):
-    """同一提交该工作流全部运行的 (ID, 最新 attempt)。重跑会增加 attempt 而不改创建时间，排队中的重跑也已计入。"""
-    return sorted([r["id"], r["run_attempt"]] for r in runs if r["head_sha"] == sha and r["path"] == path)
+    """同一提交该工作流可继承运行的 (ID, 最新 attempt)。重跑会增加 attempt 而不改创建时间，排队中的重跑也已计入。"""
+    return sorted([r["id"], r["run_attempt"]] for r in inheritable(runs, sha, path))
 
 
 def select_latest(runs, sha, path):
-    """同一提交创建时间最新的运行，不区分事件；它本身必须已完成且成功，旧的成功不能替代。"""
-    runs = [r for r in runs if r["head_sha"] == sha and r["path"] == path]
-    require(runs, f"no {path} run for {sha}")
+    """同一提交创建时间最新的推送或手动运行；它本身必须已完成且成功，旧的成功不能替代。"""
+    runs = inheritable(runs, sha, path)
+    require(runs, f"no push or dispatch {path} run for {sha}")
     latest = max(runs, key=lambda r: (r["created_at"], r["id"]))
     require(latest["status"] == "completed" and latest["conclusion"] == "success",
             f"latest {path} run {latest['id']} attempt {latest['run_attempt']} is {latest['status']}/{latest['conclusion']}")
@@ -52,11 +75,12 @@ def check_job(jobs, name):
             f"job {name} is not a single success: {[(j['status'], j['conclusion']) for j in matched]}")
 
 
-def check_full_run(jobs, path):
-    """继承的运行须为全量且每个 job 都成功：纯文档提交的运行会合法地跳过测试 job，汇总 job 仍为 success，
-    只看汇总会继承一次没有执行任何测试的运行（0020 公共约定 9）。"""
-    bad = [(j["name"], j["status"], j["conclusion"]) for j in jobs if (j["status"], j["conclusion"]) != ("completed", "success")]
-    require(jobs and not bad, f"{path} run is not a full run with every job successful (dispatch full CI and Compare runs): {bad}")
+def check_jobs_passed(jobs, path):
+    """继承的运行中每个 job 都已完成且成功或跳过。跳过是否合法由汇总 job 判定（summary.py 的三种形态，0044 第 1 条），
+    这里只防止汇总之外还有失败或未完成的 job。"""
+    bad = [(j["name"], j["status"], j["conclusion"]) for j in jobs
+           if j["status"] != "completed" or j["conclusion"] not in ("success", "skipped")]
+    require(jobs and not bad, f"{path} run has jobs that did not pass: {bad}")
 
 
 def signing_started(jobs):
@@ -86,16 +110,6 @@ def release_attempts(runs, version, current):
         last = current["attempt"] - 1 if run["id"] == current["id"] else run["run_attempt"]
         pairs += [(run["id"], attempt) for attempt in range(1, last + 1)]
     return pairs
-
-
-def check_dry_run(run, jobs, sha, version):
-    require(run["path"] == RELEASE_WORKFLOW and run["display_title"] == f"dry-run v{version}",
-            f"run {run['id']} is not a dry run of {version}")
-    require(run["head_sha"] == sha, f"dry run {run['id']} is for {run['head_sha']}, not {sha}")
-    require(run["status"] == "completed" and run["conclusion"] == "success",
-            f"dry run {run['id']} attempt {run['run_attempt']} is {run['status']}/{run['conclusion']}")
-    for name in PID1_JOBS:
-        check_job(jobs, name)
 
 
 def parse_ref(text):
@@ -206,122 +220,17 @@ class Git:
         require(result.returncode == 0, f"git show {commit}:{path} failed: {result.stderr.decode(errors='replace').strip()}")
         return result.stdout
 
-    def tag_kind(self, name):
-        """refs/tags/<name> 指向的对象类型：附注 tag 为 tag，轻量 tag 为 commit；不存在时为 None。"""
-        if self._run("show-ref", "--verify", "--quiet", f"refs/tags/{name}").returncode != 0:
-            return None
-        result = self._run("cat-file", "-t", f"refs/tags/{name}")
-        require(result.returncode == 0, f"cannot read tag {name}")
-        return result.stdout.decode().strip()
-
-    def tag_commit(self, name):
-        result = self._run("rev-parse", "--verify", f"refs/tags/{name}^{{commit}}")
-        require(result.returncode == 0, f"tag {name} does not resolve to a commit")
-        return result.stdout.decode().strip()
-
-
-def workflow_header(text):
-    """jobs: 之前的全部行，env 块只留 MODE 与 VERSION；env 中每个键都须是单行，注释与空行丢弃。"""
-    lines = text.splitlines(keepends=True)
-    require(lines.count("jobs:\n") == 1, "release workflow must have exactly one top-level jobs: line")
-    out, in_env = [], False
-    for line in lines[:lines.index("jobs:\n")]:
-        if line[:1] not in (" ", "\n", "#", ""):
-            in_env = line == "env:\n"
-            out.append(line)
-        elif in_env:
-            if not line.strip() or line.strip().startswith("#"):
-                continue
-            match = re.fullmatch(r"  ([A-Z][A-Z0-9_]*): ([^|>\s].*)\n", line)
-            require(match is not None, f"release workflow env entries must be single-line KEY: value, got {line!r}")
-            if match.group(1) in SIGNING_ENV_KEYS:
-                out.append(line)
-        else:
-            out.append(line)
-    return "".join(out)
-
-
-def signing_jobs(text):
-    """jobs 中最后两个 job（preserve-digests 与 attest）的全部文本；它们须正是最后两个 job。"""
-    lines = text.splitlines(keepends=True)
-    require(lines.count("jobs:\n") == 1, "release workflow must have exactly one top-level jobs: line")
-    start = lines.index("jobs:\n") + 1
-    keys = [(i, m.group(1)) for i, line in enumerate(lines[start:], start) if (m := re.fullmatch(r"  ([A-Za-z0-9_-]+):\n", line))]
-    require([name for _, name in keys[-len(SIGNING_JOBS):]] == list(SIGNING_JOBS),
-            f"the last jobs of the release workflow must be {list(SIGNING_JOBS)}, got {[name for _, name in keys[-2:]]}")
-    tail = lines[keys[-len(SIGNING_JOBS)][0]:]
-    require(not any(re.match(r"\S", line) for line in tail), "nothing may follow the signing jobs at the top level")
-    return "".join(tail)
-
-
-def signing_items(git, commit):
-    """签发路径各项的内容（bytes）；文件缺失为 None。"""
-    workflow = git.show(commit, RELEASE_WORKFLOW)
-    items = {}
-    for name in SIGNING_PATHS:
-        if name == WORKFLOW_HEADER:
-            items[name] = None if workflow is None else workflow_header(workflow.decode()).encode()
-        elif name == WORKFLOW_SIGNING_JOBS:
-            items[name] = None if workflow is None else signing_jobs(workflow.decode()).encode()
-        else:
-            items[name] = git.show(commit, name)
-    return items
-
-
-def signing_digest(items):
-    """逐项「路径 + 内容」的摘要，缺失的项记为 missing。"""
-    text = "".join(f"{hashlib.sha256(v).hexdigest() if v is not None else 'missing'}  {k}\n" for k, v in sorted(items.items()))
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def version_key(version):
-    """X.Y.Z[(a|b|rc)N] 的顺序：a < b < rc < 无后缀。"""
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:(a|b|rc)(\d+))?", version)
-    require(match is not None, f"bad version {version!r}")
-    major, minor, patch, stage, number = match.groups()
-    return int(major), int(minor), int(patch), ("a", "b", "rc", None).index(stage), int(number or 0)
-
-
-def baseline(gh, git, sha):
-    """冻结提交中的台账里，tag 存在的、版本号最高的 released 条目，返回 (版本, 提交)。
-
-    只跳过 tag 不存在的条目（例如没有公开 tag 的测试版本）；tag 为轻量 tag、指向的提交与台账运行不符或运行记录
-    读取失败，都整体失败而不回退到更低的版本，以免掩盖 tag 被移动或台账有误（0039 第 2 条）。
-    """
-    text = git.show(sha, LEDGER)
-    require(text is not None, f"no baseline: {LEDGER} is missing at {sha}")
-    entries = sorted((e for e in ledger.loads(text.decode()).values() if e["outcome"] == "released"),
-                     key=lambda e: version_key(e["version"]), reverse=True)
-    for entry in entries:
-        tag = f"v{entry['version']}"
-        kind = git.tag_kind(tag)
-        if kind is None:
-            continue
-        require(kind == "tag", f"no baseline: {tag} is a lightweight tag")
-        commit = git.tag_commit(tag)
-        try:
-            run = gh.get(f"actions/runs/{entry['run_id']}/attempts/{entry['run_attempt']}")
-        except CandidateError as error:
-            raise CandidateError(f"no baseline: cannot read run {entry['run_id']}.{entry['run_attempt']} of {tag}: {error}") from error
-        require(run.get("head_sha") == commit,
-                f"no baseline: {tag} points to {commit}, but ledger run {entry['run_id']} built {run.get('head_sha')}")
-        return entry["version"], commit
-    raise CandidateError("no baseline: no released version in the ledger has a tag")
-
-
-def signing_basis(gh, git, sha):
-    """返回 (判定, dry_run_basis 或 None, 变化的路径)。判定为 True 表示签发路径与基线相同，可以不引用演练。"""
-    version, commit = baseline(gh, git, sha)
-    ours, theirs = signing_items(git, sha), signing_items(git, commit)
-    # 任一侧缺失都算变化（0039 第 1 条「文件缺失视为不同」），两侧都缺失也不例外。
-    changed = sorted(k for k in SIGNING_PATHS if ours[k] is None or theirs[k] is None or ours[k] != theirs[k])
-    basis = {"baseline_version": version, "baseline_commit": commit, "signing_path_sha256": signing_digest(ours),
-             "paths": list(SIGNING_PATHS)}
-    return not changed, basis, changed
+    def commits(self, base, head):
+        """base（不含）到 head（含）的提交，即 git rev-list base..head。"""
+        result = self._run("rev-list", f"{base}..{head}")
+        require(result.returncode == 0, f"git rev-list {base}..{head} failed: {result.stderr.decode(errors='replace').strip()}")
+        commits = result.stdout.decode().split()
+        require(all(HEX40.fullmatch(x) for x in commits), f"git rev-list {base}..{head} returned malformed commits")
+        return commits
 
 
 def inherited_runs(gh, sha):
-    """继承的 CI / Compare 运行及同一提交全部运行的快照。快照供签发前复核：较旧的运行被重跑时，按创建时间选出的
+    """继承的 CI / Compare 运行及同一提交可继承运行的快照。快照供签发前复核：较旧的运行被重跑时，按创建时间选出的
     最新运行不变，只有快照能看出 attempt 增加。"""
     refs, snapshot = {}, {}
     for name, (path, summary) in INHERITED.items():
@@ -329,16 +238,61 @@ def inherited_runs(gh, sha):
         latest = select_latest(rows, sha, path)
         jobs = gh.jobs(latest["id"], latest["run_attempt"])
         check_job(jobs, summary)
-        check_full_run(jobs, path)
+        check_jobs_passed(jobs, path)
         refs[name] = run_ref(latest)
         snapshot[name] = run_snapshot(rows, sha, path)
     return refs, snapshot
 
 
-def consumed_versions(gh, version, current):
-    """返回已消费判据中命中的那一项；None 表示未消费。"""
-    if not gh.absent(f"git/ref/tags/v{version}"):
-        return f"tag v{version} exists"
+def tag_target(gh, version):
+    """tag v<版本> 最终指向的提交；tag 不存在时为 None。附注 tag 逐层解引用。"""
+    if gh.absent(f"git/ref/tags/v{version}"):
+        return None
+    obj = gh.get(f"git/ref/tags/v{version}")["object"]
+    for _ in range(5):
+        if obj["type"] == "commit":
+            return obj["sha"]
+        require(obj["type"] == "tag", f"tag v{version} points to a {obj['type']}")
+        obj = gh.get(f"git/tags/{obj['sha']}")["object"]
+    raise CandidateError(f"tag v{version} is nested too deeply")
+
+
+def index_has(url, urlopen, sleep):
+    """True / False 表示索引上有 / 没有（HTTP 404）该版本。5xx 与连接、读取错误按 RETRY_DELAYS 有限重试，用尽后失败；
+    其余 HTTP 状态与无法解析的应答直接失败，不当作不存在。签发前复核在审批之后运行，一次抖动不应要求整体重跑。"""
+    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": USER_AGENT})
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            with urlopen(request, timeout=60) as response:
+                json.loads(response.read())
+            return True
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return False
+            if error.code < 500 or attempt == len(RETRY_DELAYS):
+                raise CandidateError(f"GET {url} returned HTTP {error.code}") from error
+            reason = f"HTTP {error.code}"
+        except ValueError as error:
+            raise CandidateError(f"GET {url} failed: {error}") from error
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == len(RETRY_DELAYS):
+                raise CandidateError(f"GET {url} failed: {error}") from error
+            reason = str(error) or type(error).__name__
+        retry_notice(f"GET {url}", attempt + 1, reason, RETRY_DELAYS[attempt])
+        sleep(RETRY_DELAYS[attempt])
+
+
+def published_on(version, urlopen=urllib.request.urlopen, sleep=time.sleep):
+    """PyPI 与 TestPyPI 中已有该版本的索引；都没有时为 None。只有 HTTP 404 算不存在。"""
+    for index in INDEXES:
+        if index_has(f"{index}/{PACKAGE}/{version}/json", urlopen, sleep):
+            return index
+    return None
+
+
+def consumed_versions(gh, version, current, urlopen=urllib.request.urlopen, sleep=time.sleep):
+    """返回已用判据（0044 第 10 条）中 tag 之外命中的那一项；None 表示未用。tag 一项由 check_release 核对：正式运行
+    由 tag 触发，tag 必须存在且指向本提交，指向其他提交即拒绝。"""
     if any(r["tag_name"] == f"v{version}" or r["name"] == f"v{version}" for r in gh.items("releases?per_page=100", "")):
         return f"release v{version} exists"
     if version in ledger.loads(gh.raw(f"contents/{LEDGER}?ref=main")):
@@ -347,23 +301,154 @@ def consumed_versions(gh, version, current):
     for run_id, attempt in release_attempts(gh.workflow_runs(RELEASE_WORKFLOW), version, current):
         if signing_started(gh.jobs(run_id, attempt)):
             return f"run {run_id} attempt {attempt} started signing {version}"
+    index = published_on(version, urlopen, sleep)
+    if index is not None:
+        return f"version {version} is on {index}"
     return None
 
 
-def check_signing_environment(gh, name, owner_id):
-    """签发环境须恰有一条必需审批人规则：审批人只有仓库所有者、允许自审、管理员不能绕过、部署分支不限。
+def needs_registration(job, annotations):
+    """失败记录的判据：failure 或 timed_out 且有步骤；cancelled、有步骤且带超时注解。汇总与门槛 job 不登记。"""
+    if job["name"] in UNREGISTERED_JOBS or job["status"] != "completed" or not job.get("steps"):
+        return False
+    if job["name"] == CANDIDATE_JOB and any(s.get("name") == CANDIDATE_SUMMARY_STEP and s.get("conclusion") == "failure"
+                                            for s in job["steps"]):
+        return False
+    if job["conclusion"] in ("failure", "timed_out"):
+        return True
+    return job["conclusion"] == "cancelled" and any(TIMEOUT_NOTE in note for note in annotations(job))
 
-    引用不存在的环境时 GitHub 会自动建出无保护的同名环境（0022 第 1 节），因此缺失与任何偏差都拒绝。
-    prevent_self_review 只在 required_reviewers 规则对象内，环境对象顶层没有该字段（门闩探针实测）。
+
+def registered(text):
+    """失败记录表格中的 (运行 ID, attempt, job)。表格行格式不符时拒绝，不静默忽略。"""
+    rows, header = set(), None
+    for line in text.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if header is None:
+            header = cells
+            require(cells == ["日期", "运行", "attempt", "job", "用例", "特征", "处置"], f"failure log header differs: {cells}")
+            continue
+        if set(line) <= set("|- "):
+            continue
+        require(len(cells) == 7 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cells[0]) and cells[1].isdigit()
+                and cells[2].isdigit() and cells[3] and cells[6], f"malformed failure log row {line!r}")
+        rows.add((int(cells[1]), int(cells[2]), cells[3]))
+    require(header is not None, "failure log has no table")
+    return rows
+
+
+def previous_release(gh):
+    """最近一个已发布的正式 Release（API 的 latest 不含预发布与草稿），及其 Linux x86_64 wheel 的 API 摘要。"""
+    data = gh.get("releases/latest")
+    tag = data.get("tag_name")
+    require(isinstance(tag, str) and tag.startswith("v") and FINAL_VERSION.fullmatch(tag[1:]),
+            f"latest release tag {tag!r} is not a final version")
+    version = tag[1:]
+    wheel = f"milvus_lite_rust-{version}-cp310-abi3-{PREVIOUS_TAG}.whl"
+    assets = [a for a in data.get("assets", []) if a.get("name") == wheel]
+    require(len(assets) == 1, f"release {tag} does not have exactly one {wheel}")
+    digest = assets[0].get("digest")
+    require(isinstance(digest, str) and digest.startswith("sha256:") and HEX64.fullmatch(digest[7:]),
+            f"release {tag} asset {wheel} has no sha256 digest")
+    return {"version": version, "wheel": wheel, "sha256": digest[7:]}
+
+
+def unregistered_failures(gh, git, sha, current, base):
+    """上一正式版本的 tag（不含）到本提交（含）每个提交的 CI、Compare 与发行工作流运行，逐个 attempt 找出须登记而
+    未登记的失败 job。登记读自 main 上最新的失败记录：运行中途出现的失败须能在发版前补登，不读 tag 所指提交中的文件。"""
+    rows = registered(gh.raw(f"contents/{FAILURE_LOG}?ref=main"))
+
+    def annotations(job):
+        return [item.get("message", "") for item in gh.items(f"check-runs/{job['id']}/annotations", "")]
+
+    missing = []
+    for commit in git.commits(f"v{base}", sha):
+        for path in REGISTERED_WORKFLOWS:
+            for run in gh.workflow_runs(path, f"&head_sha={commit}"):
+                if run["head_sha"] != commit or run["path"] != path:
+                    continue
+                last = current["attempt"] - 1 if run["id"] == current["id"] else run["run_attempt"]
+                for attempt in range(1, last + 1):
+                    for job in gh.jobs(run["id"], attempt):
+                        if needs_registration(job, annotations) and (run["id"], attempt, job["name"]) not in rows:
+                            missing.append(f"{run['id']}.{attempt} {job['name']}")
+    return missing
+
+
+def check_trigger(ref, mode, version):
+    """正式运行只能由 tag v<版本> 触发（推送或从该 tag 手动触发）；演练只能从分支触发（0044 第 6 条）。"""
+    if mode == "release":
+        require(ref == f"refs/tags/v{version}", f"a release run must be triggered by tag v{version}, not {ref}")
+    else:
+        require(ref.startswith("refs/heads/"), f"a dry run must be triggered from a branch, not {ref}")
+
+
+def check_on_main(gh, version, sha):
+    """提交是 main 的祖先或就是 main 的 HEAD；测试版本例外。"""
+    if TEST_VERSION.fullmatch(version):
+        return
+    status = gh.get(f"compare/{sha}...main").get("status")
+    require(status in ("ahead", "identical"), f"commit {sha} is not on main (compare status {status!r})")
+
+
+def check_release(gh, git, meta, run, urlopen, sleep=time.sleep):
+    """正式运行在前置检查与签发前复核中共同的核对：tag 仍指向本提交、提交在 main 上、版本未用、失败均已登记。"""
+    version, sha = meta["version"], meta["commit"]
+    target = tag_target(gh, version)
+    require(target == sha, f"tag v{version} points to {target}, not {sha}")
+    check_on_main(gh, version, sha)
+    hit = consumed_versions(gh, version, run, urlopen, sleep)
+    require(hit is None, f"version already consumed: {hit}")
+    missing = unregistered_failures(gh, git, sha, run, meta["previous"]["version"])
+    require(not missing, f"failures since v{meta['previous']['version']} are not in {FAILURE_LOG}: {missing}")
+
+
+# release-signing 的部署策略只允许 tag v*（0044「仓库与 PyPI 设置」）：正式运行只能由该 tag 触发并进入签发。
+SIGNING_TAG_POLICY = {"name": "v*", "type": "tag"}
+
+
+def signed_by_run(gh, digest, run_id):
+    """返回该摘要上由运行 run_id（任一 attempt）签发的证明数；来源无法判定的证明一律报错。
+
+    演练不得为正式附件签发证明。不能要求「该摘要没有任何证明」：sdist 可逐字节复现，产品源码自上一个
+    正式版本未变时，分支上的演练与已发布版本的 sdist 摘要相同，其上有正式运行与 Release 的证明（0044 第 6 条）。"""
+    path = f"attestations/sha256:{digest}"
+    if gh.absent(path):
+        return 0
+    prefix = f"https://github.com/{gh.repo}/actions/runs/"
+    count = 0
+    for item in gh.items(f"{path}?per_page=100", "attestations"):
+        try:
+            statement = json.loads(base64.b64decode(item["bundle"]["dsseEnvelope"]["payload"], validate=True))
+            kind = statement["predicateType"]
+            invocation = statement["predicate"]["runDetails"]["metadata"]["invocationId"] if kind == PROVENANCE else None
+        except (KeyError, TypeError, ValueError) as error:
+            raise CandidateError(f"attestation on {digest} cannot be parsed: {error!r}") from None
+        if kind == RELEASE_ATTESTATION:
+            continue
+        match = re.fullmatch(re.escape(prefix) + r"(\d+)/attempts/\d+", invocation or "")
+        require(kind == PROVENANCE and match, f"attestation on {digest} has an unknown origin: {kind} {invocation}")
+        count += int(match.group(1)) == run_id
+    return count
+
+
+def check_signing_environment(gh, name, owner_id):
+    """签发环境须恰有一条必需审批人规则与一条部署策略规则：审批人只有仓库所有者、允许自审、管理员不能绕过；
+    部署策略为自定义且恰为一条 tag v*。
+
+    引用不存在的环境时 GitHub 会自动建出无保护的同名环境（0022 第 1 节），因此缺失与任何偏差都拒绝：不限部署
+    分支、只允许受保护分支、分支策略或其他 tag 策略都不接受。prevent_self_review 只在 required_reviewers 规则对象内，
+    环境对象顶层没有该字段（门闩探针实测）；具体的部署策略不在环境对象中，须另读 deployment-branch-policies。
     """
     env = gh.get(f"environments/{name}")
     require(isinstance(env, dict) and env.get("name") == name, f"environment {name} was not returned")
     rules = env.get("protection_rules")
-    require(isinstance(rules, list) and len(rules) == 1 and isinstance(rules[0], dict)
-            and rules[0].get("type") == "required_reviewers",
-            f"environment {name} must have exactly one required reviewers rule: "
-            f"{[r.get('type') if isinstance(r, dict) else r for r in rules] if isinstance(rules, list) else rules!r}")
-    rule = rules[0]
+    types = sorted(r.get("type") if isinstance(r, dict) else repr(r) for r in rules) if isinstance(rules, list) else rules
+    require(types == ["branch_policy", "required_reviewers"],
+            f"environment {name} must have exactly one required reviewers rule and one deployment policy rule: {types!r}")
+    rule = next(r for r in rules if r["type"] == "required_reviewers")
     require(rule.get("prevent_self_review") is False, f"environment {name} must allow self-review (the owner triggers and approves)")
     reviewers = rule.get("reviewers")
     require(isinstance(reviewers, list) and len(reviewers) == 1 and isinstance(reviewers[0], dict)
@@ -371,42 +456,30 @@ def check_signing_environment(gh, name, owner_id):
             and type(reviewers[0]["reviewer"].get("id")) is int and reviewers[0]["reviewer"]["id"] == owner_id,
             f"environment {name} must have the repository owner as its only reviewer")
     require(env.get("can_admins_bypass") is False, f"environment {name} lets administrators bypass its protection rules")
-    require("deployment_branch_policy" in env and env["deployment_branch_policy"] is None,
-            f"environment {name} must not restrict deployment branches")
+    require(env.get("deployment_branch_policy") == {"protected_branches": False, "custom_branch_policies": True},
+            f"environment {name} must restrict deployments to custom policies: {env.get('deployment_branch_policy')!r}")
+    policies = [{"name": item.get("name"), "type": item.get("type")} if isinstance(item, dict) else item
+                for item in gh.items(f"environments/{name}/deployment-branch-policies?per_page=100", "branch_policies")]
+    require(policies == [SIGNING_TAG_POLICY], f"environment {name} must allow only the tag policy v*: {policies!r}")
 
 
-def precheck(gh, git, args):
-    """顺序：参数 → 签发环境 → 版本消费 → 演练引用或签发路径判定 → 继承的 CI 与 Compare（0039 第 3 条）。
-    判定放在继承运行之前，不满足时在第一分钟内失败，不必先等同一提交的 CI 与 Compare。"""
+def precheck(gh, git, args, urlopen=urllib.request.urlopen, sleep=time.sleep):
+    """顺序：参数与触发方式 → 签发环境 → 上一版本 → 正式运行的核对 → 继承的 CI 与 Compare。
+    继承运行放在最后，不满足前面各项时在第一分钟内失败，不必先等同一提交的 CI 与 Compare。
+    演练只核对触发方式与继承的运行（0044 第 6 条），不读上一正式 Release：previous-reader 只在正式运行中执行。"""
     require(HEX40.fullmatch(args.sha) and VERSION.fullmatch(args.version), "sha and version must be canonical")
-    meta = {"mode": args.mode, "version": args.version, "commit": args.sha,
-            "run": {"id": args.run_id, "attempt": args.run_attempt}, "pid1_dry_run": None, "dry_run_basis": None}
+    check_trigger(args.ref, args.mode, args.version)
+    meta = {"mode": args.mode, "version": args.version, "commit": args.sha, "run": {"id": args.run_id, "attempt": args.run_attempt}}
     if args.mode == "release":
         require(args.signing_environment and args.owner_id, "a release run must name its signing environment and owner")
         check_signing_environment(gh, args.signing_environment, args.owner_id)
-        hit = consumed_versions(gh, args.version, meta["run"])
-        require(hit is None, f"version already consumed: {hit}")
-        if args.pid1_dry_run:
-            # 引用演练时仍按第 10 条核对：同一提交、演练模式、成功且两个 PID 1 job 成功。
-            ref = parse_ref(args.pid1_dry_run)
-            check_dry_run(gh.get(f"actions/runs/{ref['id']}/attempts/{ref['attempt']}"), gh.jobs(ref["id"], ref["attempt"]),
-                          args.sha, args.version)
-            meta["pid1_dry_run"] = ref
-        else:
-            try:
-                same, basis, changed = signing_basis(gh, git, args.sha)
-            except CandidateError as error:
-                raise CandidateError(f"a release run without a dry run needs an unchanged signing path: {error}") from error
-            require(same, f"the signing path changed since v{basis['baseline_version']} ({basis['baseline_commit']}); "
-                          f"reference a dry run of this commit: {changed}")
-            meta["dry_run_basis"] = basis
-    else:
-        require(not args.pid1_dry_run, "a dry run does not reference another dry run")
+        meta["previous"] = previous_release(gh)
+        check_release(gh, git, meta, meta["run"], urlopen, sleep)
     meta["inherited"], meta["inherited_runs"] = inherited_runs(gh, args.sha)
     return meta
 
 
-def recheck(gh, meta, run):
+def recheck(gh, git, meta, run, urlopen=urllib.request.urlopen, sleep=time.sleep):
     # 只重跑失败 job 时前置检查不会重跑，meta 仍是旧 attempt；签发会落在新 attempt，证明与候选结果对不上，因此拒绝。
     require(meta["run"] == run, f"precheck ran in attempt {meta['run']}, signing would run in {run}; re-run all jobs")
     # 前置检查之后，同一提交上任何新运行或任何旧运行的重跑都是新证据，无论其进行中、失败还是成功都拒绝签发。
@@ -414,8 +487,7 @@ def recheck(gh, meta, run):
     require(inherited == meta["inherited"] and snapshot == meta["inherited_runs"],
             f"a newer CI / Compare run or re-run appeared since the precheck: {meta['inherited_runs']} -> {snapshot}")
     if meta["mode"] == "release":
-        hit = consumed_versions(gh, meta["version"], run)
-        require(hit is None, f"version already consumed: {hit}")
+        check_release(gh, git, meta, run, urlopen, sleep)
 
 
 def main(argv=None):
@@ -424,11 +496,11 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("precheck")
     p.add_argument("--sha", required=True)
+    p.add_argument("--ref", required=True, help="GITHUB_REF of the run")
     p.add_argument("--version", required=True)
     p.add_argument("--mode", choices=("release", "dry-run"), required=True)
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--run-attempt", type=int, required=True)
-    p.add_argument("--pid1-dry-run", default="")
     p.add_argument("--signing-environment", default="")
     p.add_argument("--owner-id", type=int, default=0)
     p.add_argument("--out", type=Path, required=True)
@@ -437,28 +509,26 @@ def main(argv=None):
     r.add_argument("--meta", type=Path, required=True)
     r.add_argument("--run-id", type=int, required=True)
     r.add_argument("--run-attempt", type=int, required=True)
-    a = sub.add_parser("absent", help="exit 0 only when the API answers 404 for the path")
-    a.add_argument("--path", required=True)
-    b = sub.add_parser("basis", help="read-only: the baseline and whether the signing path of a commit is unchanged")
-    b.add_argument("--sha", required=True)
-    b.add_argument("--git-dir", type=Path, default=Path("."))
+    r.add_argument("--git-dir", type=Path, default=Path("."))
+    a = sub.add_parser("not-signed", help="exit 0 only when no attestation on the digest came from the run")
+    a.add_argument("--digest", required=True)
+    a.add_argument("--run-id", type=int, required=True)
     args = parser.parse_args(argv)
     gh = Gh(args.repo, retry=True)
     try:
-        if args.command == "basis":
-            same, basis, changed = signing_basis(gh, Git(args.git_dir), args.sha)
-            print(json.dumps({"commit": args.sha, "unchanged": same, "changed": changed, "basis": basis}, sort_keys=True))
-        elif args.command == "absent":
-            if not gh.absent(args.path):
-                print(f"{args.path} exists", file=sys.stderr)
+        if args.command == "not-signed":
+            require(HEX64.fullmatch(args.digest), f"digest {args.digest!r}")
+            count = signed_by_run(gh, args.digest, args.run_id)
+            if count:
+                print(f"sha256:{args.digest} has {count} attestation(s) from run {args.run_id}", file=sys.stderr)
                 return 1
-            print(f"{args.path} is absent")
+            print(f"sha256:{args.digest} has no attestation from run {args.run_id}")
         elif args.command == "precheck":
             meta = precheck(gh, Git(args.git_dir), args)
             args.out.write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n")
             print(json.dumps(meta, sort_keys=True))
         else:
-            recheck(gh, json.loads(args.meta.read_text()), {"id": args.run_id, "attempt": args.run_attempt})
+            recheck(gh, Git(args.git_dir), json.loads(args.meta.read_text()), {"id": args.run_id, "attempt": args.run_attempt})
             print("recheck passed")
     except CandidateError as error:
         print(f"release {args.command} failed: {error}", file=sys.stderr)

@@ -6,7 +6,7 @@
 
 import sys
 
-FORMAT = 1
+FORMAT = 2
 POSITIVE = ">0"
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64")
 SDKS = ("2.6.18", "3.0.4")
@@ -14,12 +14,12 @@ SUITE_PYTHONS = ("3.10", "3.15")
 SMOKE_PYTHONS = ("3.11", "3.12", "3.13", "3.14")
 
 PYTHON_SUITE = 768
+DIFF_SDK = "3.0.4"
 DIFFERENTIAL = (874, 405)
 # tests/dump 依赖 BulkWriter，只在 3.10 上叠装 dump30 / dump26 运行，不进 3.15（0037「测试」）。
 DUMP_PYTHON = "3.10"
 DUMP_E2E = 29
 DUMP_DIFF = 20
-INTEROP = 338
 FI_RECOVERY = 5
 PREVIOUS_READER_CASES = 7
 NOT_USED = "not-used"
@@ -56,8 +56,9 @@ def build_environment_keys(platform):
 
 
 def platform_stages(platform):
-    stages = {"artifacts-formal": {}, "artifacts-fi": {}, "rust-default": RUST, "rust-fi": RUST,
-              "interop": sharded(INTEROP)}
+    """正式运行在真实发行字节上的阶段（0044 第 7 条）：差分只在 Linux x86_64 保留 3.0 一条线（含 dump 差分），
+    2.6 线的差分与互通由 CI、Compare 与夜间运行覆盖。"""
+    stages = {"artifacts-formal": {}, "artifacts-fi": {}, "rust-default": RUST, "rust-fi": RUST}
     for python in SUITE_PYTHONS:
         for sdk in SDKS:
             stages[f"python-{python}-{sdk}"] = sharded(PYTHON_SUITE)
@@ -65,13 +66,12 @@ def platform_stages(platform):
         stages[f"smoke-{python}"] = {}
     for sdk in SDKS:
         stages[f"fi-recovery-{sdk}"] = sharded(FI_RECOVERY)
-        stages[f"differential-{sdk}"] = sharded(*DIFFERENTIAL)
         stages[f"dump-{DUMP_PYTHON}-{sdk}"] = sharded(DUMP_E2E)
-        stages[f"dump-diff-{sdk}"] = sharded(DUMP_DIFF)
     if platform.startswith("linux-"):
         stages.update({"lock": {}, "strace": {"successful_calls": POSITIVE}, "pid1": {}})
     if platform == "linux-x86_64":
-        stages["previous-reader"] = {"cases": PREVIOUS_READER_CASES}
+        stages.update({f"differential-{DIFF_SDK}": sharded(*DIFFERENTIAL), f"dump-diff-{DIFF_SDK}": sharded(DUMP_DIFF),
+                       "previous-reader": {"cases": PREVIOUS_READER_CASES}})
     return stages
 
 

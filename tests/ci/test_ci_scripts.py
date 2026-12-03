@@ -254,6 +254,9 @@ def test_deleted_and_renamed_documents(repo):
 CI_READERS = ["tests/ci", "tests/release", "tests/packaging", "tests/platform", "tests/benchmarks", "tests/upgrade",
               "tests/compatibility_audit", "benchmarks", ".github/ci"]
 QUOTED_MARKDOWN = re.compile(r"[\"']((?:docs/[^\"'{}]*|AGENTS)\.md)[\"']")
+# 发版时经 API 读取 main 上的版本、CI 测试不读仓库中这份文件的 Markdown：失败记录（0044 第 3 条）保持文档类，
+# 登记失败不触发全量 CI；格式不符由前置检查拒绝。
+READ_FROM_MAIN = {"docs/testing/failure-log.md"}
 
 
 def test_markdown_read_by_ci_is_not_documentation():
@@ -267,7 +270,7 @@ def test_markdown_read_by_ci_is_not_documentation():
                 if (root / path).is_file():
                     referenced.add(path)
     assert "docs/compatibility.md" in referenced
-    leaked = sorted(p for p in referenced if changes.DOC_PATH.fullmatch(p) or p in changes.ROOT_DOCS)
+    leaked = sorted(p for p in referenced - READ_FROM_MAIN if changes.DOC_PATH.fullmatch(p) or p in changes.ROOT_DOCS)
     assert not leaked, f"read by CI but classified as documentation: {leaked}"
 
 

@@ -1,6 +1,7 @@
 """只读接口有限重试（0021 第 11 条传输层）的反证：只重试暂时性传输错误与成功响应中的非法 JSON，确定的回答
 原样失败；默认不重试；0022 的保全路径（门闩、save）不重试。"""
 
+import base64
 import json
 import subprocess
 
@@ -97,7 +98,58 @@ def test_absent_keeps_404_as_a_definite_answer():
         Scripted({"x": [fail("HTTP 403")]}, retry=True).absent("x")
 
 
-# 各调用方的实例：前置检查、签发前复核、absent 与发布准备重试；门闩与 save 不重试。
+DIGEST = "a" * 64
+PATH = f"attestations/sha256:{DIGEST}"
+THIS_RUN, OTHER_RUN = 47099405247, 46865258439
+
+
+def attestation(kind, predicate):
+    payload = json.dumps({"predicateType": kind, "predicate": predicate}).encode()
+    return {"bundle": {"dsseEnvelope": {"payload": base64.b64encode(payload).decode()}}}
+
+
+def provenance(run_id, repo="owner/repo"):
+    invocation = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/1"
+    return attestation(runs.PROVENANCE, {"runDetails": {"metadata": {"invocationId": invocation}}})
+
+
+RELEASE = attestation(runs.RELEASE_ATTESTATION, {"tag": "v1.0.1"})
+
+
+def listed(*items):
+    return Scripted({PATH: [ok({})], f"{PATH}?per_page=100": [ok("\n".join(json.dumps(i) for i in items))]}, retry=True)
+
+
+def test_signed_by_run_counts_only_this_runs_provenance():
+    assert runs.signed_by_run(Scripted({PATH: [fail("Not Found (HTTP 404)")]}, retry=True), DIGEST, THIS_RUN) == 0
+    # 已发布版本的 sdist 可复现：正式运行的来源证明与 Release 证明都不是本运行签发的。
+    assert runs.signed_by_run(listed(RELEASE, provenance(OTHER_RUN)), DIGEST, THIS_RUN) == 0
+    assert runs.signed_by_run(listed(RELEASE, provenance(OTHER_RUN), provenance(THIS_RUN)), DIGEST, THIS_RUN) == 1
+
+
+@pytest.mark.parametrize("item", [
+    attestation("https://example.com/custom/v1", {}),
+    attestation(runs.PROVENANCE, {"runDetails": {"metadata": {}}}),
+    attestation(runs.PROVENANCE, {"runDetails": {"metadata": {"invocationId": f"https://github.com/owner/repo/actions/runs/{THIS_RUN}"}}}),
+    provenance(THIS_RUN, repo="other/repo"),
+    {"bundle": {"dsseEnvelope": {"payload": "not base64!"}}},
+    {"bundle": {"dsseEnvelope": {"payload": base64.b64encode(b"[]").decode()}}},
+    {"bundle": {}},
+], ids=["unknown-type", "no-invocation", "no-attempt", "other-repo", "bad-base64", "not-object", "no-envelope"])
+def test_signed_by_run_rejects_attestations_of_unknown_origin(item):
+    with pytest.raises(c.CandidateError):
+        runs.signed_by_run(listed(RELEASE, item), DIGEST, THIS_RUN)
+
+
+def test_signed_by_run_fails_when_the_lookup_fails():
+    with pytest.raises(c.CandidateError, match="HTTP 403"):
+        runs.signed_by_run(Scripted({PATH: [fail("HTTP 403")]}, retry=True), DIGEST, THIS_RUN)
+    gh = Scripted({PATH: [ok({})], f"{PATH}?per_page=100": [fail("HTTP 403")]}, retry=True)
+    with pytest.raises(c.CandidateError, match="HTTP 403"):
+        runs.signed_by_run(gh, DIGEST, THIS_RUN)
+
+
+# 各调用方的实例：前置检查、签发前复核、not-signed 与发布准备重试；门闩与 save 不重试。
 
 
 class Recording(Scripted):
@@ -115,22 +167,26 @@ def recording(monkeypatch):
 
 
 def test_runs_cli_uses_retrying_instances(monkeypatch, recording, tmp_path):
-    # main 为全部子命令构造同一个实例：precheck、recheck 与 absent 都经它取数。
+    # main 为全部子命令构造同一个实例：precheck、recheck 与 not-signed 都经它取数。
     monkeypatch.setattr(runs, "Gh", recording)
     monkeypatch.setattr(recording, "absent", lambda self, path: True)
-    assert runs.main(["--repo", "owner/repo", "absent", "--path", "attestations/sha256:" + "0" * 64]) == 0
+    assert runs.main(["--repo", "owner/repo", "not-signed", "--digest", DIGEST, "--run-id", str(THIS_RUN)]) == 0
     seen = []
-    monkeypatch.setattr(runs, "recheck", lambda gh, meta, ref: seen.append(gh.retry))
+    monkeypatch.setattr(runs, "recheck", lambda gh, git, meta, ref: seen.append(gh.retry))
     meta = tmp_path / "meta.json"
     meta.write_text("{}")
     assert runs.main(["--repo", "owner/repo", "recheck", "--meta", str(meta), "--run-id", "1", "--run-attempt", "1"]) == 0
     assert recording.created == [True, True] and seen == [True]
 
 
-def test_absent_cli_rejects_an_existing_attestation(monkeypatch, recording):
-    monkeypatch.setattr(runs, "Gh", recording)
-    monkeypatch.setattr(recording, "absent", lambda self, path: False)
-    assert runs.main(["--repo", "owner/repo", "absent", "--path", "attestations/sha256:" + "0" * 64]) == 1
+def test_not_signed_cli_rejects_this_runs_attestation(monkeypatch):
+    monkeypatch.setattr(runs, "Gh", lambda repo, retry=False: listed(RELEASE, provenance(OTHER_RUN), provenance(THIS_RUN)))
+    assert runs.main(["--repo", "owner/repo", "not-signed", "--digest", DIGEST, "--run-id", str(THIS_RUN)]) == 1
+    # 运行 ID 按整体比较：本运行 ID 的前缀不算同一运行。
+    assert runs.main(["--repo", "owner/repo", "not-signed", "--digest", DIGEST, "--run-id", str(THIS_RUN)[:-1]]) == 0
+    monkeypatch.setattr(runs, "Gh", lambda repo, retry=False: listed(RELEASE, provenance(OTHER_RUN)))
+    assert runs.main(["--repo", "owner/repo", "not-signed", "--digest", DIGEST, "--run-id", str(THIS_RUN)]) == 0
+    assert runs.main(["--repo", "owner/repo", "not-signed", "--digest", "A" * 64, "--run-id", str(THIS_RUN)]) == 1
 
 
 def test_release_set_prepare_uses_a_retrying_instance(monkeypatch, tmp_path):
@@ -151,6 +207,8 @@ def gate_args(release_dir, fi_text):
 def test_gate_does_not_retry(gate_inputs, monkeypatch, flaky):  # noqa: F811
     release_dir, fi_text = gate_inputs
     responses = {f"environments/{SIGNING}": [ok(signing_environment())],
+                 # items 经 --jq 逐行输出数组元素：只有 tag v* 一条部署策略。
+                 f"environments/{SIGNING}/deployment-branch-policies?per_page=100": [ok({"name": "v*", "type": "tag"})],
                  f"actions/runs/{RUN['id']}/approvals": [ok([approval(comment_for(release_dir, fi_text))])]}
     responses[flaky] = [fail("Server Error (HTTP 502)")] + responses[flaky]
     instances = []
