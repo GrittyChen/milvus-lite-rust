@@ -224,11 +224,11 @@ class Cell:
                 "notes": self.notes, "checked": self.checked}
 
 
-def check_step(cell, name, rc, complete, log, writer=False):
-    """返回是否可以继续使用该步骤的结果。"""
+def check_step(cell, name, rc, complete, log, writer=False, new=False):
+    """返回是否可以继续使用该步骤的结果。new 表示由新版本执行：新版本的停服段错误是再现，停止发版（0044 第 13 条）。"""
     if rc == 0 and complete:
         return True
-    if rc == SIGSEGV and complete:
+    if rc == SIGSEGV and complete and not new:
         # 结果已写出、崩溃发生在关闭服务时：已知的停服段错误
         if writer:
             # 写入步骤缺了关闭时的排空合并与最后一次 flush，目录不是设计的状态
@@ -513,7 +513,7 @@ def run_cell(env, cell, new_version, graph_state):
 
     rc, ok = step(new, ["read", "--caps", version, "--graph", "wait-graph", "--db", str(orig)], d / "b.json",
                   d / "read-new.log")
-    if not check_step(cell, "read-new", rc, ok, d / "read-new.log"):
+    if not check_step(cell, "read-new", rc, ok, d / "read-new.log", new=True):
         return
     b = json.loads((d / "b.json").read_text())
     with_graph = graph_compared(version, graph_state)
@@ -550,16 +550,16 @@ def run_cell(env, cell, new_version, graph_state):
 
     rc, ok = step(new, ["read", "--caps", new_version, "--graph", "wait-graph", "--db", str(orig)],
                   d / "baseline.json", d / "read-baseline.log")
-    check_step(cell, "read-baseline", rc, ok, d / "read-baseline.log")
+    check_step(cell, "read-baseline", rc, ok, d / "read-baseline.log", new=True)
 
     before = {key: data_files(orig, key) for key in expected["collections"]}
     rc, ok = step(new, ["continue", "--version", version, "--db", str(orig), "--present",
                         *expected["collections"]], d / "delta.json", d / "continue.log")
-    if not check_step(cell, "continue", rc, ok, d / "continue.log"):
+    if not check_step(cell, "continue", rc, ok, d / "continue.log", new=True):
         return
     rc, ok = step(new, ["read", "--caps", version, "--graph", "wait-graph", "--db", str(orig)], d / "d.json",
                   d / "read-reopen.log")
-    if not check_step(cell, "read-reopen", rc, ok, d / "read-reopen.log"):
+    if not check_step(cell, "read-reopen", rc, ok, d / "read-reopen.log", new=True):
         return
     check_continued(cell, a, json.loads((d / "delta.json").read_text()), json.loads((d / "d.json").read_text()),
                     orig, before)

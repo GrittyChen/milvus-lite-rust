@@ -34,11 +34,11 @@ env:
 
 jobs:
   changes:
-    # 纯文档分类（0020 公共约定 9）：以待合入的全部差异判定，任何异常都按全量执行。
+    # 按改动范围分类（0044 第 1 条）：以待合入的全部差异判定，任何异常都按全量执行。
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      docs_only: ${{ steps.classify.outputs.docs_only }}
+      skip: ${{ steps.classify.outputs.skip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,13 +52,14 @@ jobs:
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          WORKFLOW: compare
         run: python3 .github/ci/changes.py
 
   jieba:
     # 0036 决策 G：从固定哈希的 sdist 构建 jieba 的 wheel，构建后端由 requirements/build.txt 固定；纯 Python，
     # 三个平台的测试 job 安装同一份。0020 与 0021 第 11 条登记的例外，其余依赖仍只用 wheel。
     needs: changes
-    if: needs.changes.outputs.docs_only == 'false'
+    if: needs.changes.outputs.skip == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -86,26 +87,23 @@ jobs:
     name: ${{ matrix.suite }} (${{ matrix.os }})
     needs: [changes, jieba]
     # 与 'false' 比较而不是与 'true' 比较：分类输出缺失时测试 job 跳过，汇总因形态不符而失败。
-    if: needs.changes.outputs.docs_only == 'false'
+    if: needs.changes.outputs.skip == 'false'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # Intel Mac 只在每晚的定时运行中执行（0044 第 2、7 条）：发行工作流不再重复它的差分与互通，
+        # 推送触发的运行不加它，以免加重 macOS 排队。不用 include 给它设参数：include 中不匹配已有组合的项
+        # 会作为新组合加入每一次运行。
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]') }}
         # 固定真值核验只需数分钟，并入 interop job，少占一个 macOS 执行机。
         suite: [diff-3.0, diff-2.6, interop]
-        # 时限按 0020 第 6 条取各平台历史最长成功耗时的 2–3 倍：Linux 最长约 18 分钟，macOS 约 30 分钟。
-        include:
-          - os: ubuntu-24.04
-            shards: 4
-            timeout: 45
-          - os: ubuntu-24.04-arm
-            shards: 4
-            timeout: 45
-          - os: macos-15
-            shards: 3
-            timeout: 75
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.timeout }}
+    # 时限按 0020 第 6 条取各平台历史最长成功耗时的 2–3 倍：Linux 最长约 18 分钟，macOS arm64 约 30 分钟；
+    # Intel Mac 在对照层还没有历史耗时，先取 120，有数据后按同一规则收紧。
+    timeout-minutes: ${{ startsWith(matrix.os, 'ubuntu') && 45 || (matrix.os == 'macos-15' && 75 || 120) }}
+    env:
+      # 分片数：Linux 4，macOS 3（与发行工作流的 macOS 两个平台一致）。
+      SHARDS: ${{ startsWith(matrix.os, 'ubuntu') && 4 || 3 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,7 +190,7 @@ jobs:
         run: |
           . .github/ci/crash_capture.sh
           .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite tests/differential \
-            --out "$RUNNER_TEMP/plan" --shards ${{ matrix.shards }} \
+            --out "$RUNNER_TEMP/plan" --shards "$SHARDS" \
             --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect 874 --expect-group 405
           .venv/bin/python tests/sharding/shard.py run --plan "$RUNNER_TEMP/plan/plan.json" --out "$RUNNER_TEMP/run"
           .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite tests/dump/diff \
@@ -206,7 +204,7 @@ jobs:
           . .github/ci/crash_capture.sh
           mkdir "$RUNNER_TEMP/outside"
           .venv/bin/python tests/sharding/shard.py plan --python "$RUNNER_TEMP/v26/bin/python" --suite "$PWD/tests/differential" \
-            --cwd "$RUNNER_TEMP/outside" --out "$RUNNER_TEMP/plan" --shards ${{ matrix.shards }} \
+            --cwd "$RUNNER_TEMP/outside" --out "$RUNNER_TEMP/plan" --shards "$SHARDS" \
             --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect 874 --expect-group 405
           .venv/bin/python tests/sharding/shard.py run --plan "$RUNNER_TEMP/plan/plan.json" --out "$RUNNER_TEMP/run"
           .venv/bin/python tests/sharding/shard.py plan --python "$RUNNER_TEMP/v26/bin/python" --suite "$PWD/tests/dump/diff" \
@@ -236,7 +234,7 @@ jobs:
             python3 .github/ci/cargo_fresh.py "$RUNNER_TEMP/fresh-$i.json"
           done
           .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite tests/storage_interop \
-            --out "$RUNNER_TEMP/plan" --shards ${{ matrix.shards }} --expect 338 --expect-group 0
+            --out "$RUNNER_TEMP/plan" --shards "$SHARDS" --expect 338 --expect-group 0
           .venv/bin/python tests/sharding/shard.py run --plan "$RUNNER_TEMP/plan/plan.json" --out "$RUNNER_TEMP/run"
       - name: 固定真值核验
         # 在互通之后串行执行，不与互通的分片同时运行。
@@ -283,7 +281,7 @@ jobs:
         run: python3 .github/ci/crash_report.py
 
   compare-pass:
-    # 与 CI 的汇总 job 相同：总是运行，只接受全量时全部成功、纯文档时测试 job 全部跳过两种形态。
+    # 与 CI 的汇总 job 相同：总是运行，只接受执行时全部成功、分类为跳过时测试 job 全部跳过两种形态。
     if: always()
     needs: [changes, jieba, compare]
     runs-on: ubuntu-24.04

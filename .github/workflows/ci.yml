@@ -5,6 +5,9 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  # main 每晚全量一次（0044 第 2 条）；定时运行不经分类，一律全量。
+  schedule:
+    - cron: "47 18 * * *"
   workflow_dispatch:
 
 permissions:
@@ -16,7 +19,8 @@ defaults:
     shell: bash
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # 按事件分组：同组只保留一个排队中的运行，每晚的定时运行与 main 的推送同组会顶掉排队中的推送运行。
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   # main 上的每个提交都要得到结果，只取消工作分支上被新推送取代的运行。
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -31,11 +35,11 @@ env:
 
 jobs:
   changes:
-    # 纯文档分类（0020 公共约定 9）：以待合入的全部差异判定，任何异常都按全量执行。
+    # 按改动范围分类（0044 第 1 条）：以待合入的全部差异判定，任何异常都按全量执行。
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      docs_only: ${{ steps.classify.outputs.docs_only }}
+      skip: ${{ steps.classify.outputs.skip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +53,7 @@ jobs:
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          WORKFLOW: ci
         run: python3 .github/ci/changes.py
 
   rust:
@@ -56,7 +61,7 @@ jobs:
     name: rust (${{ matrix.os }})
     needs: changes
     # 与 'false' 比较而不是与 'true' 比较：分类输出缺失时测试 job 跳过，汇总因形态不符而失败。
-    if: needs.changes.outputs.docs_only == 'false'
+    if: needs.changes.outputs.skip == 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -116,7 +121,7 @@ jobs:
   python:
     name: python-${{ matrix.sdk }} (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.docs_only == 'false'
+    if: needs.changes.outputs.skip == 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -207,7 +212,7 @@ jobs:
         if: matrix.sdk == '3.0.4'
         run: |
           . .github/ci/crash_capture.sh
-          for suite in packaging:220 platform:15 benchmarks:70 release:560 ci:229 upgrade:68 compatibility_audit/selfcheck.py:22; do
+          for suite in packaging:220 platform:15 benchmarks:70 release:560 ci:281 upgrade:73 compatibility_audit/selfcheck.py:22; do
             name=${suite%%:*}; name=${name%%/*}
             .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite "tests/${suite%:*}" \
               --out "$RUNNER_TEMP/$name-plan" --shards 1 --order round-robin --expect "${suite##*:}" --expect-group 0
@@ -242,7 +247,7 @@ jobs:
   linux-extra:
     name: msrv-windows (ubuntu-24.04)
     needs: changes
-    if: needs.changes.outputs.docs_only == 'false'
+    if: needs.changes.outputs.skip == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -279,7 +284,7 @@ jobs:
 
   ci-pass:
     # 分支保护的检查入口。上游失败时普通依赖会让本 job 变为 skipped，而 skipped 会被分支保护放行，
-    # 因此总是运行；只接受全量时全部成功、纯文档时测试 job 全部跳过两种形态。
+    # 因此总是运行；只接受执行时全部成功、分类为跳过时测试 job 全部跳过两种形态。
     if: always()
     needs: [changes, rust, python, linux-extra]
     runs-on: ubuntu-24.04

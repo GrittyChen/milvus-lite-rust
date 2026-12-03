@@ -1,0 +1,19 @@
+# 失败记录
+
+按 [0044](../decisions/0044-release-and-iteration-process.md) 第 3 条登记：提交进入 `main` 历史的 `CI`、`Compare` 与发行工作流运行中，每个失败的 job 一行。按 job 的 API 字段判定：
+
+- 登记：`conclusion` 为 `failure` 且至少有一个步骤；`conclusion` 为 `cancelled`、至少有一个步骤，且该 job 的注解中有 GitHub 的超时信息（`has exceeded the maximum execution time`）。
+- 不登记：没有步骤的 job（未分配到执行机，或排队中被取消）；没有超时注解的 `cancelled`（被更新的运行顶替、手动取消）；汇总 job `ci-pass` 与 `compare-pass`，它们随上游失败而失败，上游已逐个登记。
+
+发版前的前置检查经 API 读取 `main` 上的本文件，核对上一个正式版本以来的失败都能按「运行、attempt、job」找到；只核对登记是否存在，处置是否正确由登记者负责。
+
+处置只用以下几种写法：
+
+- `偶发`：满足第 3 条的全部条件；「特征」写清现场，供同特征第二次出现时对照。
+- `缺陷，<提交> 修复`。
+- `停服段错误再现，负责人 <日期> 决定：<决定>`：按第 13 条，不能记为偶发。
+
+表格每行的「日期」为 `YYYY-MM-DD`（UTC），「运行」为运行 ID（各工作流的运行 ID 互不相同，因此不另列工作流），「attempt」为数字，「job」为 API 返回的 job 名，各列不含竖线。
+
+| 日期 | 运行 | attempt | job | 用例 | 特征 | 处置 |
+| --- | --- | --- | --- | --- | --- | --- |

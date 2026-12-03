@@ -29,9 +29,11 @@
 
 | 类别 | 路径 | CI | Compare |
 | --- | --- | --- | --- |
-| 文档 | `docs/**/*.md`（`docs/releases/` 除外）、`AGENTS.md` | 跳过 | 跳过 |
-| 工具 | `tests/{python,packaging,platform,release,ci,benchmarks,upgrade,compatibility_audit}/**`、`benchmarks/**`、`docs/releases/**`（发行说明与台账：打包检查与发行工具自检读取它们）、`README.md`、`ci.yml`、`release.yml`、`pypi-publish.yml`、`public-check.yml`、`.github/ci/` 中除 Compare 依赖以外的脚本 | 全量 | 跳过 |
-| 产品 | `crates/**`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`clippy.toml`、`pyproject.toml`、`.github/ci/requirements/**`、`tests/{differential,storage_interop,sharding,dump,compaction}/**`、`compare.yml`，以及 Compare 用到的 `.github/ci/` 脚本（`fetch.py`、`jieba_wheel.py`、`pytest_summary.py`、`summary.py`、`changes.py` 等，实施时按 `compare.yml` 逐个列出） | 全量 | 全量 |
+| 文档 | `docs/**/*.md`（`docs/releases/` 与 `docs/compatibility.md` 除外）、`AGENTS.md` | 跳过 | 跳过 |
+| 工具 | `tests/{packaging,platform,release,ci,benchmarks,upgrade}/**`、`benchmarks/**`、`docs/releases/**`（发行说明与台账：打包检查与发行工具自检读取它们）、`docs/compatibility.md`（升级矩阵的自检读取降级表）、`README.md`、`ci.yml`、`release.yml`、`pypi-publish.yml`、`public-check.yml`、`nightly-rerun.yml`、`.github/ci/` 中 Compare 不调用的脚本 | 全量 | 跳过 |
+| 产品 | 其余一切，包括 `crates/**`、`Cargo.*`、`rust-toolchain.toml`、`clippy.toml`、`pyproject.toml`、`.github/ci/requirements/**`、`compare.yml` 与它调用的 `.github/ci/` 脚本，以及 Compare 读取的测试：`tests/{differential,storage_interop,sharding,dump,compaction,compatibility_audit,python}/**`、`tests/conftest.py`、`tests/grpc_fork.py`（差分用到 `tests/python` 中的探针与根 conftest） | 全量 | 全量 |
+
+逐个路径以 [changes.py](../../.github/ci/changes.py) 为准；软链与可执行位的变化一律按产品类（`benchmarks/baseline/*.sh` 等可执行脚本的改动因此跑全量）。被 CI 测试读取的 Markdown 不能归为文档类，由 `tests/ci` 扫描 CI 执行的测试与工具中引用的仓库内 Markdown 核对。
 
 **版本号提交**（见第 6 条）单独识别：根 `Cargo.toml` 只改 `workspace.package.version`，`Cargo.lock` 只改本项目三个 crate 的版本，其余改动限于 README、检查器的 `VERSION` 及其测试、打包验收说明、`docs/releases/` 与 `ci.yml` 中工具自检的预期数量。结构核对由 `changes.py` 完成，任何一项不符就退回产品类。版本号提交按工具类执行：产品代码与父提交相同，正式运行会在真实 wheel 上完整测试。
 
@@ -57,7 +59,7 @@
   - 服务器上按第 2 条定向重复不复现；
   - 不是停服路径的 SIGSEGV：它不适用本条，按第 13 条处理。
 - 偶发按「用例 + 特征」累计，同一特征第二次出现，不论间隔多久，都按缺陷处理。
-- **失败记录**：提交进入 `main` 历史的运行中，每个失败的 job 都要在失败记录（迁移第 1 阶段新建的 `docs/testing/failure-log.md`）中有一行：运行 ID 与 attempt、job、用例、特征、处置（偶发；缺陷，由某提交修复；停服段错误再现，负责人的决定）。「失败」指结论为 failure 的 job，以及因超过时限被取消的 job；未分配到执行机（0 个步骤）与被更新的运行顶替而取消的不算。发版前由机器核对（第 6 条），日常不额外检查。
+- **失败记录**：提交进入 `main` 历史的运行中，每个失败的 job 都要在[失败记录](../testing/failure-log.md)中有一行：运行 ID 与 attempt、job、用例、特征、处置（偶发；缺陷，由某提交修复；停服段错误再现，负责人的决定）。「失败」指结论为 failure 的 job，以及因超过时限被取消的 job；未分配到执行机（0 个步骤）、被更新的运行顶替或手动取消的，以及随上游失败的汇总 job 不算；按 API 字段的判据写在失败记录中。发版前由机器核对（第 6 条），日常不额外检查。
 
 #### 4. 评审分级
 
@@ -196,8 +198,8 @@
 
 按日常流程分阶段合入，每个阶段一个或几个提交。
 
-1. **分类、夜间运行与失败记录**：`changes.py` 的三类与版本号提交识别、`summary.py` 的第三种形态、CI 增加定时触发、夜间运行加入 Intel Mac 与容量取消的自动重跑；新建失败记录文件；`upgrade_matrix.py` 的 `check_step` 按执行者区分 -11（第 11 条）。验证：工具自检覆盖每类路径与版本号提交的正反例，`test_upgrade_matrix.py` 增加同一完整结果在旧版本步骤放行、在新版本步骤判失败的用例；推送一个工具类与一个文档类的提交，实测汇总结果。
-2. **前置检查与正式运行瘦身**：tag 触发与第 6 条的前置检查（含失败登记核对）、`consumed_versions` 的 tag 判据调整与 PyPI / TestPyPI 查询（第 10 条）、tag 推送时的 `run-name`、测试矩阵、阶段矩阵、候选结果预期、上一版本改为运行时读取、删去 `pid1_dry_run` 与签发路径判定。验证：`tests/release` 自检，覆盖以下正反例：只有 PyPI 有该版本、只有 tag、只有历史签发运行，三者都拒绝；PyPI 查询出错时检查失败、不当作不存在；失败已登记与未登记；容量取消与顶替取消不要求登记；同版本只有演练时正式检查通过，已有正式签发时拒绝；分支上的演练通过前置检查，分支上的正式模式与指向非 `main` 提交的正式 tag（测试版本除外）被拒绝。再在分支上执行一次演练。
+1. **分类、夜间运行与失败记录**（过渡：第 2 阶段改前置检查之前，发行工作流仍继承同一提交创建时间最新的 `CI` 与 `Compare` 运行，不区分事件，并要求全量。工具类与版本号提交的 Compare 被跳过时，照旧由负责人手动触发一次全量 Compare；夜间运行也可能成为该提交最新的运行，它失败或仍在进行时须等待或重跑；第 2 阶段的前置检查改为按事件取运行）：`changes.py` 的三类与版本号提交识别、`summary.py` 的第三种形态、CI 增加定时触发、夜间运行加入 Intel Mac 与容量取消的自动重跑；新建失败记录文件；`upgrade_matrix.py` 的 `check_step` 按执行者区分 -11（第 11 条）。验证：工具自检覆盖每类路径与版本号提交的正反例，`test_upgrade_matrix.py` 增加同一完整结果在旧版本步骤放行、在新版本步骤判失败的用例；推送一个工具类与一个文档类的提交，实测汇总结果。
+2. **前置检查与正式运行瘦身**：tag 触发与第 6 条的前置检查（含失败登记核对；继承的 `CI` 与 `Compare` 只取推送与手动触发的运行，不取每晚的定时运行）、`consumed_versions` 的 tag 判据调整与 PyPI / TestPyPI 查询（第 10 条）、tag 推送时的 `run-name`、测试矩阵、阶段矩阵、候选结果预期、上一版本改为运行时读取、删去 `pid1_dry_run` 与签发路径判定。验证：`tests/release` 自检，覆盖以下正反例：只有 PyPI 有该版本、只有 tag、只有历史签发运行，三者都拒绝；PyPI 查询出错时检查失败、不当作不存在；失败已登记与未登记；容量取消与顶替取消不要求登记；同版本只有演练时正式检查通过，已有正式签发时拒绝；分支上的演练通过前置检查，分支上的正式模式与指向非 `main` 提交的正式 tag（测试版本除外）被拒绝。再在分支上执行一次演练。
 3. **签发后的发布链路**：`release`、`public-github`、`pypi`、`public-pypi` 四个 job，`pypi_release.py` 的上传守卫改为核对 Release 状态（第 9 条），`release_set.py` 与 README 校验命令的 `--source-ref`。前提：负责人完成上节设置。验证：`tests/release` 与 `tests/ci` 自检，其中守卫用例覆盖：已传两个 wheel 时只列出其余三个文件，wheel 在前、sdist 最后；已有异哈希文件或外来文件时拒绝；Release 未发布或可变时拒绝。再在分支上执行一次演练。
 4. **上线验证**：用测试版本 `0.0.2rc1` 走一遍完整链路。测试版本是现有的例外，扩展为：允许 tag 指向临时分支上的提交（不进入 `main` 历史），只能是预发布、不设 latest，只能上传 TestPyPI（`pypi_release.py` 现在对 `0.0.*` 一律拒绝，改为只拒绝 PyPI）。中途在 `release` job 上传附件时取消运行，再「重跑失败的 job」，验证能接续完成、此前的产物仍在。
    - 不可变 Release 发布后不能删除，删除后同名 tag 也不能复用（[0013](0013-first-release-platform-and-packaging.md) 决策 6）。因此测试 tag 与预发布 Release 保留，台账登记为测试版本，与 `0.0.1rc903` 相同；临时分支在验证后删除，提交由 tag 保留。

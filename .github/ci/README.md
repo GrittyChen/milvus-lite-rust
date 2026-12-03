@@ -51,11 +51,12 @@ uv、cargo、rustup 与 `gh attestation verify` 自带的网络重试保持默�
 - [pytest_summary.py](pytest_summary.py)：仅用于分片工具自身的自检，核对普通 pytest 的末行汇总。
 - [unittest_summary.py](unittest_summary.py)：用于以 subtests 组织的自检，核对运行数量与末行 `OK`。
 - [cargo_fresh.py](cargo_fresh.py)：互通预构建后复跑的全部产物须为 fresh。
-- [changes.py](changes.py)：两个工作流的分类 job 判定是否为纯文档，以待合入的全部差异为准，任何异常按全量执行（0020 公共约定 9）。
-- [summary.py](summary.py)：`ci-pass` 与 `compare-pass` 的判定，只接受全量全部成功或纯文档时测试 job 全部跳过两种形态。
+- [changes.py](changes.py)：两个工作流的分类 job 把待合入的全部差异分为文档、工具、产品三类，输出本工作流是否跳过测试 job：CI 只在文档类时跳过，Compare 在文档类与工具类时跳过；白名单之外的路径与任何异常按产品类执行（[0044](../../docs/decisions/0044-release-and-iteration-process.md) 第 1 条）。
+- [summary.py](summary.py)：`ci-pass` 与 `compare-pass` 的判定，只接受执行时全部成功或分类为跳过时测试 job 全部跳过两种形态。
+- [capacity_rerun.py](capacity_rerun.py)：[nightly-rerun.yml](../workflows/nightly-rerun.yml) 调用；每晚定时运行的 CI / Compare 失败时，只有失败的 job（汇总 job 除外）全部没有步骤、且带 GitHub「未分配到执行机」的注解才重跑失败的 job，且只重跑一次；排队中被手动取消的 job 也没有步骤，但没有该注解，不重跑（0044 第 2 条）。
 - [jieba_wheel.py](jieba_wheel.py)：参照环境 jieba 的受控构建与安装核对（见上文「固定依赖」），自检在 [tests/ci](../../tests/ci/test_jieba_wheel.py)。
 
-changes.py 与 summary.py 的自检在 [tests/ci](../../tests/ci/test_ci_scripts.py)，随快速层工具自检运行。
+changes.py、summary.py 与 capacity_rerun.py 的自检在 [tests/ci](../../tests/ci/test_ci_scripts.py)，随快速层工具自检运行。
 - [crash_capture.sh](crash_capture.sh)：测试步骤开头以 source 执行，Linux 打开 core dump 并写到 `$RUNNER_TEMP/cores`、提供恢复 core 限制的 `CRASH_SUDO` 供 root 用例使用，macOS 与发行工作流的容器 job（设置 `CRASH_CORE_DIR`）只留时间标记。
 - [crash_report.py](crash_report.py)：job 失败时打出崩溃进程的原生调用栈（Linux 用 gdb 读 core，先完整打印收到信号的线程；容器 job 从只读挂入的宿主机 systemd-coredump 目录取 core 并解压；macOS 读本 job 内的 ReportCrash 诊断报告，等到报告都可解析且 20 秒内没有新增或改写再读，先后写出的多份报告都收集，总等待仍不超过 90 秒），只用于诊断，不改变 job 结论；容器分支与 macOS 等待的自检在 [tests/ci](../../tests/ci/test_crash_report.py)。
 - [collect_records.sh](collect_records.sh)：发行工作流的 job 失败时把运行记录复制到 `$RUNNER_TEMP/failure-records`，上传步骤只给这一个路径：容器 job 中 upload-artifact 的多行 path 只有第一行会换算成容器内路径，其余行找不到文件。upload-artifact 拒绝名字含 `" : < > | * ?` 与回车、换行的文件，只要有一个整份记录就上传失败，因此复制后剔除并列出这类条目。[tests/ci](../../tests/ci/test_workflow_paths.py) 检查容器 job 的 artifact 步骤只用单行路径，并在 Linux 与 macOS 上运行本脚本核对剔除结果。

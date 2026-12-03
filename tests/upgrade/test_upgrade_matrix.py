@@ -259,21 +259,44 @@ def test_state_assertions(tmp_path, kind, partitions, flushes, wal, count, ok):
 
 # ---------------------------------------------------------------- 停服崩溃
 
-@pytest.mark.parametrize("name, rc, complete, writer, status, keep, crashes", [
-    ("read-old", 0, True, False, "pass", True, 0),
-    ("read-old", um.SIGSEGV, True, False, "pass", True, 1),
-    ("read-old", um.SIGSEGV, False, False, "fail", False, 0),
-    ("read-old", 1, True, False, "fail", False, 0),
-    ("read-old", 0, False, False, "fail", False, 0),
-    ("read-old", "timeout", False, False, "fail", False, 0),
-    ("write", um.SIGSEGV, True, True, "unconstructible", False, 1),
-    ("write", um.SIGSEGV, False, True, "fail", False, 0),
-    ("write", 1, True, True, "fail", False, 0),
+@pytest.mark.parametrize("name, rc, complete, writer, new, status, keep, crashes", [
+    ("read-old", 0, True, False, False, "pass", True, 0),
+    ("read-old", um.SIGSEGV, True, False, False, "pass", True, 1),
+    ("read-old", um.SIGSEGV, False, False, False, "fail", False, 0),
+    ("read-old", 1, True, False, False, "fail", False, 0),
+    ("read-old", 0, False, False, False, "fail", False, 0),
+    ("read-old", "timeout", False, False, False, "fail", False, 0),
+    ("write", um.SIGSEGV, True, True, False, "unconstructible", False, 1),
+    ("write", um.SIGSEGV, False, True, False, "fail", False, 0),
+    ("write", 1, True, True, False, "fail", False, 0),
+    # 同一完整结果由新版本产生：停服段错误再现，该格失败（0044 第 13 条）。
+    ("read-new", 0, True, False, True, "pass", True, 0),
+    ("read-new", um.SIGSEGV, True, False, True, "fail", False, 0),
+    ("continue", um.SIGSEGV, True, False, True, "fail", False, 0),
+    ("read-reopen", um.SIGSEGV, False, False, True, "fail", False, 0),
 ])
-def test_step_classification(name, rc, complete, writer, status, keep, crashes):
+def test_step_classification(name, rc, complete, writer, new, status, keep, crashes):
     cell = um.Cell("0.9.0rc2", "flushed")
-    assert um.check_step(cell, name, rc, complete, "log", writer=writer) is keep
+    assert um.check_step(cell, name, rc, complete, "log", writer=writer, new=new) is keep
     assert cell.status == status and len(cell.crashes) == crashes
+
+
+def test_new_version_steps_are_marked():
+    # run_cell 中每个 step() 之后紧跟判定它的 check_step()：由新版本 venv（变量 new）执行的步骤必须以 new=True
+    # 判定，其余（旧版本、参照）不得带 new=True。新增步骤时漏标也会在这里失败。
+    import ast
+    import inspect
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(um.run_cell)))
+    calls = sorted((node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in ("step", "check_step")), key=lambda n: (n.lineno, n.col_offset))
+    names = [c.func.id for c in calls]
+    assert names == ["step", "check_step"] * (len(calls) // 2) and len(calls) == 14, names
+    for run, check in zip(calls[::2], calls[1::2]):
+        by_new = isinstance(run.args[0], ast.Name) and run.args[0].id == "new"
+        marked = any(k.arg == "new" and isinstance(k.value, ast.Constant) and k.value.value is True
+                     for k in check.keywords)
+        assert by_new == marked, ast.unparse(check)
 
 
 # ---------------------------------------------------------------- 继续使用
