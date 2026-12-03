@@ -6,7 +6,7 @@ import tarfile
 import zipfile
 
 import pytest
-from check_artifacts import LICENSE_FILES, VERSION, check, check_binary
+from check_artifacts import BRANCH_SIGNED, LICENSE_FILES, VERSION, check, check_binary
 
 
 @pytest.fixture
@@ -318,7 +318,9 @@ def test_release_commands_must_match_this_version(version, change, reason):
 
 
 REPO_ARG = "--repo GrittyChen/milvus-lite-rust"
-WORKFLOW_ARG = "--signer-workflow GrittyChen/milvus-lite-rust/.github/workflows/release.yml"
+# 由 tag 触发签发的版本另带 --source-ref（0044）；README 现在描述的版本可能仍是分支签发的。
+WORKFLOW_ARG = "--signer-workflow GrittyChen/milvus-lite-rust/.github/workflows/release.yml" + (
+    "" if VERSION in BRANCH_SIGNED else f" --source-ref refs/tags/v{VERSION}")
 X86_WHEEL = f"milvus_lite_rust-{VERSION}-cp310-abi3-manylinux_2_28_x86_64.whl"
 X86_VERIFY = f"gh attestation verify {X86_WHEEL} {REPO_ARG} {WORKFLOW_ARG}"
 
@@ -329,6 +331,16 @@ def test_verify_commands_cover_exactly_the_four_wheel_platforms():
     assert list(WHEEL_PLATFORMS) == platforms
     assert release_verify_commands(VERSION) == {
         f"gh attestation verify milvus_lite_rust-{VERSION}-cp310-abi3-{p}.whl {REPO_ARG} {WORKFLOW_ARG}" for p in platforms}
+
+
+def test_verify_commands_pin_the_tag_except_for_branch_signed_versions():
+    from check_artifacts import release_verify_commands
+    assert BRANCH_SIGNED == {"1.0.1"}
+    signer = "--signer-workflow GrittyChen/milvus-lite-rust/.github/workflows/release.yml"
+    assert all(command.endswith(signer) for command in release_verify_commands("1.0.1"))
+    assert all(command.endswith(f"{signer} --source-ref refs/tags/v1.0.2") for command in release_verify_commands("1.0.2"))
+    assert all(command.endswith(f"{signer} --source-ref refs/tags/v0.0.2rc1")
+               for command in release_verify_commands("0.0.2rc1"))
 
 
 def verify_lines(text):
@@ -394,7 +406,7 @@ def test_wheel_platforms_match_the_candidate_result_tags():
     f"gh attestation verify {X86_WHEEL} {REPO_ARG}",
     X86_VERIFY.replace(WORKFLOW_ARG, "--signer-repo GrittyChen/milvus-lite-rust"),
     X86_VERIFY + " --format json",
-    X86_VERIFY + f" --source-ref refs/tags/v{VERSION}",
+    X86_VERIFY + " --source-ref refs/heads/main",
     X86_VERIFY + " --bundle x.jsonl",
     X86_VERIFY + " --help",
     f"gh attestation verify {X86_WHEEL} --deny-self-hosted-runners {REPO_ARG} {WORKFLOW_ARG}",

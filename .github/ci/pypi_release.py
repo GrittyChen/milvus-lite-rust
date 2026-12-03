@@ -1,19 +1,17 @@
-"""PyPI / TestPyPI 上传与上传后可见性核对的默认分支侧工具（0042）。
+"""PyPI / TestPyPI 上传与上传后可见性核对的工具（0042，0044 第 9 条）。
 
-发行集合、候选结果与来源证明仍由冻结 tag 中的 release_set.py 核对，Release 属性、匿名下载与 tag 提交由
-public_release.py 核对，本工具不重复实现。分工如下：
-- guard：上传前的版本守卫：台账为 released、不是流程测试版本、目标为 pypi 时冻结 tag 已纳入 PyPI，
-  目标索引上的现有文件都属于本组且同名同哈希；
-- files：上传 job 中按 verify job 输出的摘要核对 SHA256SUMS 与五个文件，按 wheel 在前、sdist 最后的顺序列出；
+发行工作流的 pypi job 与恢复入口 pypi-publish.yml 共用 guard；发行集合与来源证明由 release_set.py 在上传之前核对，
+Release 的读取、匿名下载与 tag 提交的判据取自 public_release.py，本工具不重复实现。分工如下：
+- guard：上传前的守卫：Release 已发布且不可变、tag 指向候选结果的冻结提交、待传文件与 Release 附件逐字节相同；
+  目标为 pypi 时拒绝流程测试版本并要求冻结 tag 已纳入 PyPI；目标索引上的现有文件都属于本组且同名同哈希，
+  只列出缺少的文件，wheel 在前、sdist 最后；
+- files：恢复入口的上传 job 中按 verify job 输出的摘要核对 SHA256SUMS 与五个文件，按同样的顺序列出；
 - wait-visible：上传后在固定上限内等待目标索引恰好列出这五个文件，哈希与 SHA256SUMS 一致。
-
-本工具放在 .github/ci/，不改 tests/release/ 下的签发工具：那六个文件属于 0039 的签发路径。
 """
 
 import argparse
-import hashlib
-import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -23,7 +21,10 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "release"))
 
 import candidate as c  # noqa: E402
-import ledger  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import public_release  # noqa: E402
 
 PACKAGE = "milvus-lite-rust"
 USER_AGENT = "milvus-lite-rust-pypi-publish"
@@ -31,7 +32,7 @@ INDEXES = {
     "pypi": {"json": "https://pypi.org/pypi", "files": "https://files.pythonhosted.org/"},
     "testpypi": {"json": "https://test.pypi.org/pypi", "files": "https://test-files.pythonhosted.org/"},
 }
-# 0.0.1rcNNN 是发行流程的测试版本（台账中 0.0.1rc903 为 released），永远不上传。
+# 0.0.* 是发行流程的测试版本：只能上传 TestPyPI（0044「迁移」第 4 阶段）。
 FLOW_TEST_PREFIX = "0.0."
 
 
@@ -44,39 +45,10 @@ def require(condition, message):
         raise PublishError(message)
 
 
-def check_version(version):
+def check_version(version, target):
     require(isinstance(version, str) and c.VERSION.fullmatch(version), f"bad version {version!r}")
-    require(not version.startswith(FLOW_TEST_PREFIX), f"{version} is a release-flow test version")
-
-
-def check_target(target):
     require(target in INDEXES, f"unknown target {target!r}")
-
-
-def check_ledger(text, version):
-    entry = ledger.loads(text).get(version)
-    require(entry is not None, f"{version} is not in the ledger")
-    require(entry["outcome"] == "released", f"ledger outcome for {version} is {entry['outcome']}")
-
-
-def load_module(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def frozen_pypi_command(tag_dir, version):
-    """冻结 tag 纳入 PyPI 的判据：它的检查器导出 PyPI 安装命令，且冻结 README 含这条命令。
-
-    已发布的旧版本没有这个导出，按“不含”处理：它们的 README 写着没有发布到 PyPI，永远不上传。"""
-    checker = load_module(Path(tag_dir) / "tests" / "packaging" / "check_artifacts.py", "frozen_check_artifacts")
-    make = getattr(checker, "pypi_install_command", None)
-    require(callable(make), f"the frozen tools of v{version} do not publish to PyPI")
-    command = make(version)
-    lines = {line.strip() for line in (Path(tag_dir) / "README.md").read_text().splitlines()}
-    require(command in lines, f"the frozen README of v{version} does not contain the PyPI install command")
-    return command
+    require(target != "pypi" or not version.startswith(FLOW_TEST_PREFIX), f"{version} is a release-flow test version")
 
 
 def read_sums(path, expected_sha256=None):
@@ -134,16 +106,22 @@ def upload_order(names):
     return sorted(n for n in names if n.endswith(".whl")) + sorted(n for n in names if not n.endswith(".whl"))
 
 
-def guard(args, urlopen=urllib.request.urlopen):
-    check_ledger(Path(args.ledger).read_text(), args.version)
-    if args.target == "pypi":
-        frozen_pypi_command(args.tag_dir, args.version)
-    expected = formal_sums(read_sums(Path(args.dir) / "SHA256SUMS"), args.version)
+def guard(args, token, urlopen=urllib.request.urlopen):
+    """返回按上传顺序排列的待传文件路径。args.dir 是匿名下载的 Release 附件。"""
+    directory = Path(args.dir)
+    release = public_release.api_get(f"repos/{args.repo}/releases/tags/v{args.version}", token, urlopen)
+    assets = {a["name"]: a["sha256"] for a in public_release.check_release(release, args.repo, args.version)}
+    for name in ["SHA256SUMS", *c.formal_names(args.version)]:
+        require(name in assets and c.sha256_file(directory / name) == assets[name], f"{name} differs from the Release asset")
+    expected = formal_sums(read_sums(directory / "SHA256SUMS"), args.version)
     for name, digest in expected.items():
-        require(c.sha256_file(Path(args.dir) / name) == digest, f"{name} differs from SHA256SUMS")
+        require(c.sha256_file(directory / name) == digest, f"{name} differs from SHA256SUMS")
+    public_release.tag_commit(directory, args.tag_dir, args.version)
+    if args.target == "pypi":
+        public_release.pypi_install_command(args.tag_dir, args.version)
     pending = check_existing(index_files(args.target, args.version, urlopen), expected)
     print(f"{args.target}: {len(expected) - len(pending)} of {len(expected)} files already uploaded; pending {pending}")
-    return pending
+    return [directory / name for name in upload_order(pending)]
 
 
 def files(args):
@@ -180,13 +158,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("guard")
+    p.add_argument("--repo", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--target", required=True)
     p.add_argument("--tag-dir", type=Path, required=True)
-    p.add_argument("--ledger", type=Path, required=True)
     p.add_argument("--dir", type=Path, required=True)
+    p.add_argument("--out", type=Path, help="write the pending files in upload order, one path per line")
     p = sub.add_parser("files")
     p.add_argument("--version", required=True)
+    p.add_argument("--target", required=True)
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--sums", type=Path, required=True)
     p.add_argument("--sums-sha256", required=True)
@@ -199,16 +179,18 @@ def main(argv=None):
     p.add_argument("--interval", type=int, default=15)
     args = parser.parse_args(argv)
     try:
-        check_version(args.version)
-        if "target" in args:
-            check_target(args.target)
+        check_version(args.version, args.target)
         if args.command == "guard":
-            guard(args)
+            token = os.environ.get("GH_TOKEN")
+            require(token, "GH_TOKEN is required to read the release")
+            pending = guard(args, token)
+            if args.out:
+                args.out.write_text("".join(f"{path}\n" for path in pending))
         elif args.command == "files":
             files(args)
         else:
             wait_visible(args)
-    except (PublishError, c.CandidateError, OSError) as error:
+    except (PublishError, public_release.PublicCheckError, c.CandidateError, OSError) as error:
         print(f"pypi publish rejected: {error}", file=sys.stderr)
         return 1
     return 0

@@ -40,16 +40,6 @@ def loads(text):
     return validate(data)
 
 
-def check_preparable(entries, version, run):
-    """发布准备：无条目可以；有条目时必须正是这次运行，且仍处于待发布决定。"""
-    entry = entries.get(version)
-    if entry is None:
-        return
-    require(entry["run_id"] == run["id"] and entry["run_attempt"] == run["attempt"],
-            f"ledger records run {entry['run_id']}.{entry['run_attempt']} for {version}, not {run['id']}.{run['attempt']}")
-    require(entry["outcome"] == "candidate", f"ledger outcome for {version} is {entry['outcome']}")
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("path", type=Path)

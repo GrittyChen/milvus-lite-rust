@@ -1,5 +1,6 @@
-# 发行工作流：从 tag 所指的提交构建并验收发行物，再签发。触发方式与前置检查见 docs/decisions/0044-release-and-iteration-process.md
-# 第 6 条，构建与阶段见 0021；Release 仍由负责人人工创建，本工作流没有 contents: write。
+# 发行工作流：从 tag 所指的提交构建并验收发行物，签发后发布 GitHub Release、公开核验、上传 PyPI。触发方式与前置检查见
+# docs/decisions/0044-release-and-iteration-process.md 第 6 条，签发之后的各 job 见第 9 条，构建与阶段见 0021。
+# 只有 release job 有 contents: write，只有 attest 与 pypi 有 id-token: write，两者都在须审批的环境中运行。
 name: Release
 # 运行标题是版本已用判定区分正式运行与演练的键（tests/release/runs.py 的 release_attempts）：tag 推送没有 inputs，
 # 标题从 tag 名生成。
@@ -93,6 +94,11 @@ jobs:
           python3 tests/release/runs.py --repo "$GITHUB_REPOSITORY" precheck --sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
             --version "$VERSION" --mode "$MODE" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --signing-environment release-signing --owner-id "$OWNER_ID" --out "$RUNNER_TEMP/meta.json"
+      - name: Release 正文
+        # 签发之后正文生成失败只能换版本，因此在这里先生成一次：发行说明须存在，相对链接的目标与锚点须在本提交中存在。
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 .github/ci/github_release.py notes --repo "$GITHUB_REPOSITORY" --version "$VERSION" --commit "$GITHUB_SHA"
       - name: 上一版本
         # previous-reader 的输入：最近一个已发布正式 Release 的 Linux x86_64 wheel，按 API 摘要下载并核对来源证明
         # （0044 第 7 条）；previous-reader 以同一摘要重新下载。只在正式运行中执行，演练不依赖上一正式 Release。
@@ -1038,47 +1044,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  preserve-digests:
-    # 签发前保全（0022 第 3 节）：只读地以本运行的 fi 产物重算四个 FI wheel 的摘要，与候选结果交叉核对后交给 attest，
-    # 供「保全回执」独立计算回执；attest 仍只接收待签发的七个文件。
-    # 条件须显式写明：隐式的 success() 连带检查全部上游 job，演练中被跳过的 previous-reader 会使本 job 与 attest 一并跳过。
-    if: ${{ !cancelled() && needs.candidate.result == 'success' }}
-    needs: [precheck, candidate]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      VERSION: ${{ needs.precheck.outputs.version }}
-    permissions:
-      contents: read
-    outputs:
-      fi: ${{ steps.digests.outputs.fi }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
-          path: ${{ runner.temp }}/candidate
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: fi
-          path: ${{ runner.temp }}/fi-artifact
-      - name: FI 摘要
-        id: digests
-        run: |
-          # 先赋值再写出：命令替换直接作为 echo 的参数时，工具失败不会使步骤失败。
-          fi=$(python3 tests/release/preserve.py digests --mode "$MODE" --version "$VERSION" \
-            --candidate-dir "$RUNNER_TEMP/candidate" --fi-dir "$RUNNER_TEMP/fi-artifact" \
-            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")
-          echo "fi=$fi" >> "$GITHUB_OUTPUT"
-
   attest:
     # 最后一个 job：签发前复核，然后一次多主体签发（0021 第 13 条）。job 与步骤名是版本消费判定的固定键
     # （tests/release/runs.py 的 ATTEST_JOB / SIGN_STEP），不能改。
     # 正式运行经 release-signing 审批放行，审批前不分配执行机；演练用不设保护的 dry-run-signing（0022 第 1 节）。
-    if: ${{ !cancelled() && needs.candidate.result == 'success' && needs.preserve-digests.result == 'success' }}
-    needs: [precheck, candidate, preserve-digests]
+    # 证明的地址交给 release job 写入 Release 正文。
+    # 条件须显式写明：隐式的 success() 连带检查全部上游 job，演练中被跳过的 previous-reader 会使本 job 一并跳过。
+    if: ${{ !cancelled() && needs.candidate.result == 'success' }}
+    needs: [precheck, candidate]
     name: attest
     environment: ${{ inputs.dry_run && 'dry-run-signing' || 'release-signing' }}
     runs-on: ubuntu-24.04
@@ -1090,6 +1063,8 @@ jobs:
       actions: read
       id-token: write
       attestations: write
+    outputs:
+      attestation-url: ${{ steps.sign.outputs.attestation-url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1124,18 +1099,8 @@ jobs:
             while read -r name; do echo "$RUNNER_TEMP/candidate/$name"; done <<< "$subjects"
             echo "SUBJECTS"
           } >> "$GITHUB_OUTPUT"
-      - name: 保全回执
-        # 正式运行：release-signing 的保护规则未变，且本 attempt 恰有一条所有者批准，备注逐字等于
-        # 「preserved <候选 ID> <回执>」，否则失败并跳过 sign（0022 第 3 节）。演练直接通过。没有 if，不得跳过。
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FI_DIGESTS: ${{ needs.preserve-digests.outputs.fi }}
-          OWNER_ID: ${{ github.repository_owner_id }}
-        run: |
-          python3 tests/release/preserve.py gate --mode "$MODE" --environment release-signing --owner-id "$OWNER_ID" \
-            --repo "$GITHUB_REPOSITORY" --version "$VERSION" --candidate-dir "$RUNNER_TEMP/candidate" \
-            --fi-digests "$FI_DIGESTS" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
       - name: sign
+        id: sign
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.subjects.outputs.paths }}
@@ -1173,3 +1138,216 @@ jobs:
                 || { echo "dry run left an attestation for $(basename "$file"), or its origin cannot be confirmed"; exit 1; }
             done
           fi
+
+  release:
+    # 签发之后（0044 第 9 条）：建草稿（核对 tag 指向本提交）、上传七个附件、按 API 摘要核对、写入正文、发布，读回已发布且
+    # 不可变；正式版设为 latest，预发布不设。可以只重跑失败的 job：github_release.py 先读取已有状态再动作。演练不建
+    # Release（第 8 条）。签发开始之后不允许整体重跑：整体重跑会删除本运行的产物（0021 第 20 条），前置检查也会拒绝。
+    if: ${{ !cancelled() && !inputs.dry_run && needs.attest.result == 'success' }}
+    needs: [precheck, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
+          path: ${{ runner.temp }}/candidate
+      - name: 发行集合
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP"/candidate/milvus_lite_rust-* "$RUNNER_TEMP"/candidate/candidate-*.json "$RUNNER_TEMP/candidate/SHA256SUMS" "$RUNNER_TEMP/release/"
+          python3 tests/release/release_set.py --dir "$RUNNER_TEMP/release" --version "$VERSION" --repo "$GITHUB_REPOSITORY"
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_URL: ${{ needs.attest.outputs.attestation-url }}
+        run: |
+          python3 .github/ci/github_release.py publish --repo "$GITHUB_REPOSITORY" --version "$VERSION" \
+            --dir "$RUNNER_TEMP/release" --attestation-url "$ATTESTATION_URL"
+
+  public-github:
+    # GitHub 一路的公开核验（0044 第 9 条，与 public-check.yml 的 github 一路相同，冻结 tag 即本提交）：匿名下载七个附件，
+    # 核对摘要、SHA256SUMS 与来源证明，tag 指向冻结提交，在 Linux x86_64 从 Release 安装并冒烟。只读，可以重跑。
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    needs: [precheck, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: python
+        with:
+          python-version: "3.12"
+      - name: Release 属性
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/ci/public_release.py fetch --repo "$GITHUB_REPOSITORY" --version "$VERSION" --out "$RUNNER_TEMP/release.json"
+      - name: 匿名下载附件
+        run: python3 .github/ci/public_release.py download --record "$RUNNER_TEMP/release.json" --out "$RUNNER_TEMP/release"
+      - name: 发行集合
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/release/release_set.py --dir "$RUNNER_TEMP/release" --version "$VERSION" --repo "$GITHUB_REPOSITORY"
+      - name: tag 提交
+        run: python3 .github/ci/public_release.py tag-commit --dir "$RUNNER_TEMP/release" --tag-dir . --version "$VERSION"
+      - name: 干净环境中从 Release 安装
+        env:
+          PY: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PY" -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q --no-cache-dir --only-binary :all: -r .github/ci/requirements/sdk30.txt
+          sums_sha256=$(sha256sum "$RUNNER_TEMP/release/SHA256SUMS" | cut -d' ' -f1)
+          "$PY" .github/ci/public_release.py install --repo "$GITHUB_REPOSITORY" --version "$VERSION" \
+            --platform manylinux_2_28_x86_64 --tag-dir . --python "$RUNNER_TEMP/venv/bin/python" \
+            --sums "$RUNNER_TEMP/release/SHA256SUMS" --sums-sha256 "$sums_sha256" --report "$RUNNER_TEMP/pip-report.json" \
+            --source github
+      - name: 联合冒烟
+        env:
+          PY: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PY" .github/ci/public_release.py smoke --version "$VERSION" --tag-dir . \
+            --python "$RUNNER_TEMP/venv/bin/python" --work-dir "$RUNNER_TEMP/smoke"
+
+  pypi:
+    # 上传（0044 第 9 条）：排在 GitHub 公开核验之后，经环境审批放行，只有本 job 与 attest 有 id-token。发行流程的测试
+    # 版本（0.0.*）只上传 TestPyPI。守卫与恢复入口 pypi-publish.yml 共用（pypi_release.py guard），只上传尚未上传的
+    # 文件，wheel 在前、sdist 最后，可以重跑。PyPI 一侧的可信发布者绑定本仓库、本文件名与环境名。
+    if: ${{ !cancelled() && needs.public-github.result == 'success' }}
+    needs: [precheck, public-github]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ startsWith(needs.precheck.outputs.version, '0.0.') && 'testpypi' || 'pypi' }}
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
+      TARGET: ${{ startsWith(needs.precheck.outputs.version, '0.0.') && 'testpypi' || 'pypi' }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sums-sha256: ${{ steps.guard.outputs.sums-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: python
+        with:
+          python-version: "3.12"
+      - name: Release 属性
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/ci/public_release.py fetch --repo "$GITHUB_REPOSITORY" --version "$VERSION" --out "$RUNNER_TEMP/release.json"
+      - name: 匿名下载附件
+        run: python3 .github/ci/public_release.py download --record "$RUNNER_TEMP/release.json" --out "$RUNNER_TEMP/release"
+      - name: 上传守卫
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/ci/pypi_release.py guard --repo "$GITHUB_REPOSITORY" --version "$VERSION" --target "$TARGET" \
+            --tag-dir . --dir "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/upload-order.txt"
+          cat "$RUNNER_TEMP/upload-order.txt"
+          sums_sha256=$(sha256sum "$RUNNER_TEMP/release/SHA256SUMS" | cut -d' ' -f1)
+          echo "sums-sha256=$sums_sha256" >> "$GITHUB_OUTPUT"
+      - name: 固定版本的 uv
+        env:
+          PY: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PY" -m venv "$RUNNER_TEMP/uv"
+          bash .github/ci/install_uv.sh "$RUNNER_TEMP/uv/bin/python"
+      - name: 上传（wheel 在前、sdist 最后）
+        run: |
+          case "$TARGET" in
+            pypi) index=(--check-url https://pypi.org/simple/) ;;
+            testpypi) index=(--check-url https://test.pypi.org/simple/ --publish-url https://test.pypi.org/legacy/) ;;
+            *) echo "unknown target $TARGET" >&2; exit 1 ;;
+          esac
+          # 只上传守卫列出的缺少的文件；--check-url 另外跳过索引上已存在且完全相同的文件。
+          while IFS= read -r file; do
+            "$RUNNER_TEMP/uv/bin/python" -m uv publish --trusted-publishing always "${index[@]}" "$file" < /dev/null
+          done < "$RUNNER_TEMP/upload-order.txt"
+      - name: 索引上恰为这五个文件
+        env:
+          SUMS_SHA256: ${{ steps.guard.outputs.sums-sha256 }}
+        run: |
+          python3 .github/ci/pypi_release.py wait-visible --version "$VERSION" --target "$TARGET" \
+            --sums "$RUNNER_TEMP/release/SHA256SUMS" --sums-sha256 "$SUMS_SHA256"
+
+  public-pypi:
+    # 从索引读回并在四个平台的干净环境中安装冒烟（0044 第 9 条，与 public-check.yml 的 pypi / testpypi 一路相同）。
+    # 失败只报告，不阻断、不回滚：PyPI 上的文件不可替换，处理见 0042 决策 9。
+    if: ${{ !cancelled() && needs.pypi.result == 'success' }}
+    needs: [precheck, pypi]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: manylinux_2_28_x86_64 }
+          - { os: ubuntu-24.04-arm, platform: manylinux_2_28_aarch64 }
+          - { os: macos-15, platform: macosx_11_0_arm64 }
+          - { os: macos-15-intel, platform: macosx_11_0_x86_64 }
+    name: public-pypi (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.precheck.outputs.version }}
+      TARGET: ${{ startsWith(needs.precheck.outputs.version, '0.0.') && 'testpypi' || 'pypi' }}
+      PLATFORM: ${{ matrix.platform }}
+      SUMS_SHA256: ${{ needs.pypi.outputs.sums-sha256 }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: python
+        with:
+          python-version: "3.12"
+      - name: SHA256SUMS
+        env:
+          PY: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PY" .github/ci/fetch.py file --sha256 "$SUMS_SHA256" --out "$RUNNER_TEMP/verified/SHA256SUMS" \
+            --url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/SHA256SUMS"
+      - name: 索引上恰为这五个文件
+        env:
+          PY: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PY" .github/ci/pypi_release.py wait-visible --version "$VERSION" --target "$TARGET" \
+            --sums "$RUNNER_TEMP/verified/SHA256SUMS" --sums-sha256 "$SUMS_SHA256"
+      - name: 干净环境中从索引安装
+        env:
+          PY: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PY" -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q --no-cache-dir --only-binary :all: -r .github/ci/requirements/sdk30.txt
+          "$PY" .github/ci/public_release.py install --repo "$GITHUB_REPOSITORY" --version "$VERSION" \
+            --platform "$PLATFORM" --tag-dir . --python "$RUNNER_TEMP/venv/bin/python" \
+            --sums "$RUNNER_TEMP/verified/SHA256SUMS" --sums-sha256 "$SUMS_SHA256" --report "$RUNNER_TEMP/pip-report.json" \
+            --source "$TARGET"
+      - name: 联合冒烟
+        env:
+          PY: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PY" .github/ci/public_release.py smoke --version "$VERSION" --tag-dir . \
+            --python "$RUNNER_TEMP/venv/bin/python" --work-dir "$RUNNER_TEMP/smoke"

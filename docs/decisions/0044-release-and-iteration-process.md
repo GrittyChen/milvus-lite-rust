@@ -1,6 +1,6 @@
 # 0044：日常迭代与发版流程
 
-- 状态：方案已定（2026-12-03，经两轮独立复审），按「迁移」四个阶段实施，第 1、2 阶段已实施；实施完成前现行的 0020、0021、0022、0039、0042 照旧执行。负责人确认：签发与 PyPI 各审批一次；tag 规则、环境部署策略与 PyPI 可信发布者由负责人操作；推送仍逐次授权。
+- 状态：方案已定（2026-12-03，经两轮独立复审），按「迁移」四个阶段实施，第 1、2、3 阶段已实施；实施完成前现行的 0020、0021、0022、0039、0042 照旧执行。负责人确认：签发与 PyPI 各审批一次；tag 规则、环境部署策略与 PyPI 可信发布者由负责人操作；推送仍逐次授权。
 - 日期：2026-12-03。
 - 依据：[1.0.1 候选方案](../releases/1.0.1-candidate-plan.md)与[验收记录](../testing/1.0.1-acceptance.md)（含执行偏差与发布阶段）；[0020](0020-continuous-integration.md)、[0021](0021-release-build-in-ci.md)、[0022](0022-pre-signing-preservation-gate.md)、[0039](0039-release-speedup.md)、[0042](0042-pypi-prerelease.md)、[0043](0043-version-and-compatibility-commitments.md)。
 
@@ -132,7 +132,8 @@
 - **审批**：两次审批都在全部测试完成之后，审批备注写候选 ID `<版本>@<提交>#<运行>.<attempt>`。`pypi` 的审批在 `public-github` 通过之后才会出现。
 - **重跑**：签发之后的各 job 写成可以安全重跑：先读取已有状态（草稿、已上传附件的摘要、PyPI 已有文件），与预期一致的跳过，不一致的失败。签发开始之后只允许「重跑失败的 job」，不允许整体重跑；需要整体重跑时，只能换新版本号。
 - **取消 0022**：取消签发前的本地保全门闩与回执。七个附件在不可变 Release 中，来源证明公开可查。代价：四个 FI wheel 只在工作流产物中保留 30 天，之后不可取回。
-- **Release 正文**：由发行说明加工作流生成的附录组成（运行 ID 与 attempt、七个附件的 SHA256、来源证明链接），在发布之前写入草稿，发布后不再修改。
+- **Release 正文**：由发行说明加工作流生成的附录组成（运行 ID 与 attempt、七个附件的 SHA256、来源证明链接），在发布之前写入草稿，发布后不再修改。发行说明的相对链接固定到冻结提交，目标文件与锚点须在该提交中存在；签发之后正文生成失败只能换版本，因此前置检查（含演练）先生成一次（[github_release.py](../../.github/ci/github_release.py) `notes`）。
+- **来源 ref**：正式运行由 tag 触发，`release_set.py` 与 README 的校验命令另以 `--source-ref refs/tags/v<版本>` 排除分支上的运行签发的证明。1.0.1 及更早的版本由冻结分支触发签发，主分支 README 在下一次改版本号之前仍描述 1.0.1，检查器对它不要求这一参数；更早的版本用各自 tag 中的工具核对。
 - **上传守卫**（`pypi` job 与恢复入口共用 [pypi_release.py](../../.github/ci/pypi_release.py) 的 `guard`）：Release 已发布且不可变、tag 指向冻结提交、待传文件与 Release 附件逐字节相同；PyPI 上已有的同版本文件必须都属于这五个文件且哈希相同，只上传缺少的部分，wheel 在前、sdist 最后（现有的 `check_existing` 与 `upload_order`）。现在的「台账为 released」一项删去，换成 Release 的状态核对。守卫不使用第 10 条「版本已用」的判据：那是新候选的准入条件，用在这里会拒绝同一候选的续传。
 - **旧的 [pypi-publish.yml](../../.github/workflows/pypi-publish.yml)** 保留，作为 `pypi` job 失败、已无法在原运行中重跑时的恢复入口，使用同一个守卫。
 
@@ -176,7 +177,7 @@
 | PyPI / TestPyPI 可信发布者 | 各增加一个：工作流 `release.yml`、环境 `pypi` / `testpypi`；保留现有的 `pypi-publish.yml` 发布者 |
 | `dry-run-signing` 环境 | 保留，配置不变（第 8 条的演练从分支触发，仍使用它） |
 
-[runs.py](../../tests/release/runs.py) 的 `check_signing_environment`（前置检查与 0022 的保全回执共用）自第 2 阶段起要求 `release-signing` 恰有必需审批人与部署策略两条规则、部署策略为自定义且恰为一条 tag `v*`；不限部署分支、分支策略或其他 tag 策略都拒绝。因此这项设置须在第一次正式运行（第 4 阶段的测试版本）之前完成；演练不检查签发环境，不受影响。
+[runs.py](../../tests/release/runs.py) 的 `check_signing_environment`（前置检查使用）自第 2 阶段起要求 `release-signing` 恰有必需审批人与部署策略两条规则、部署策略为自定义且恰为一条 tag `v*`；不限部署分支、分支策略或其他 tag 策略都拒绝。因此这项设置须在第一次正式运行（第 4 阶段的测试版本）之前完成；演练不检查签发环境，不受影响。
 
 ## 取代的现行条款
 

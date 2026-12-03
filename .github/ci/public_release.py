@@ -28,10 +28,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "release"
 
 import candidate as c  # noqa: E402
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import pypi_release  # noqa: E402
-
 API = "https://api.github.com"
 # 附件名会成为本地文件名，只允许不含路径分隔符、不以点开头的普通名称。
 ASSET_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
@@ -164,11 +160,14 @@ def readme_install_command(tag_dir, version):
 
 
 def pypi_install_command(tag_dir, version):
-    # 与上传守卫共用同一判据：已发布的旧版本没有这个导出，按“未纳入 PyPI”处理。
-    try:
-        return pypi_release.frozen_pypi_command(tag_dir, version)
-    except pypi_release.PublishError as error:
-        raise PublicCheckError(str(error)) from error
+    """冻结 tag 纳入 PyPI 的判据（上传守卫共用）：它的检查器导出 PyPI 安装命令，且冻结 README 含这条命令。
+
+    已发布的旧版本没有这个导出，按“不含”处理：它们的 README 写着没有发布到 PyPI，永远不上传。"""
+    make = getattr(frozen_checker(tag_dir), "pypi_install_command", None)
+    require(callable(make), f"the frozen tools of v{version} do not publish to PyPI")
+    command = make(version)
+    require(command in readme_lines(tag_dir), f"the frozen README of v{version} does not contain the PyPI install command")
+    return command
 
 
 def testpypi_install_command(version):

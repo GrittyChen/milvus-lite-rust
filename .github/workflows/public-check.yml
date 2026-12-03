@@ -1,6 +1,6 @@
-# 公开下载核验：对已发布的 Release 只读公开地址，重复发布准备的核对后安装冒烟（0021 第 20 条）。
+# 公开下载核验：对已发布的 Release 只读公开地址，重复发行工作流 public-github 的核对后安装冒烟（0044 第 9 条）。
 # 输入 source 选择安装来源（0042 决策 5）：github 为 Release；pypi / testpypi 另核对索引上恰为这五个文件。
-# 只由 workflow_dispatch 触发；没有 contents: write、id-token: write 或 attestations: write，tag 与 Release 由负责人人工创建。
+# 只由 workflow_dispatch 触发；没有 contents: write、id-token: write 或 attestations: write，Release 由发行工作流的 release job 创建。
 # 发行集合由冻结 tag 中的 release_set.py 核对：阶段矩阵随测试数量变化，不能用默认分支的工具校验较早的候选。
 name: Public check
 run-name: public-check v${{ inputs.version }} from ${{ inputs.source }}

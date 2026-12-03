@@ -1,5 +1,5 @@
 """只读接口有限重试（0021 第 11 条传输层）的反证：只重试暂时性传输错误与成功响应中的非法 JSON，确定的回答
-原样失败；默认不重试；0022 的保全路径（门闩、save）不重试。"""
+原样失败；默认不重试。"""
 
 import base64
 import json
@@ -8,12 +8,8 @@ import subprocess
 import pytest
 
 import candidate as c
-import preserve as p
-import release_set
 import runs
-from test_candidate import RUN, VERSION
-from test_preserve import approval, comment_for, gate_inputs  # noqa: F401
-from test_runs_and_release_set import OWNER, SIGNING, signing_environment
+
 
 def ok(value):
     return (0, json.dumps(value) if not isinstance(value, str) else value, "")
@@ -149,7 +145,7 @@ def test_signed_by_run_fails_when_the_lookup_fails():
         runs.signed_by_run(gh, DIGEST, THIS_RUN)
 
 
-# 各调用方的实例：前置检查、签发前复核、not-signed 与发布准备重试；门闩与 save 不重试。
+# 各调用方的实例：前置检查、签发前复核与 not-signed 都重试。
 
 
 class Recording(Scripted):
@@ -187,56 +183,3 @@ def test_not_signed_cli_rejects_this_runs_attestation(monkeypatch):
     monkeypatch.setattr(runs, "Gh", lambda repo, retry=False: listed(RELEASE, provenance(OTHER_RUN)))
     assert runs.main(["--repo", "owner/repo", "not-signed", "--digest", DIGEST, "--run-id", str(THIS_RUN)]) == 0
     assert runs.main(["--repo", "owner/repo", "not-signed", "--digest", "A" * 64, "--run-id", str(THIS_RUN)]) == 1
-
-
-def test_release_set_prepare_uses_a_retrying_instance(monkeypatch, tmp_path):
-    seen = []
-    monkeypatch.setattr(release_set, "prepare_checks", lambda gh, data: seen.append(gh.retry))
-    monkeypatch.setattr(release_set, "verify", lambda directory, version, repo, prepare=None: (prepare({}), {"candidate_id": "x"})[1])
-    assert release_set.main(["--dir", str(tmp_path), "--version", VERSION, "--repo", "owner/repo", "--prepare"]) == 0
-    assert seen == [True]
-
-
-def gate_args(release_dir, fi_text):
-    return ["gate", "--mode", "release", "--environment", SIGNING, "--owner-id", str(OWNER), "--repo", "owner/repo",
-            "--version", VERSION, "--candidate-dir", str(release_dir), "--fi-digests", fi_text,
-            "--run-id", str(RUN["id"]), "--run-attempt", str(RUN["attempt"])]
-
-
-@pytest.mark.parametrize("flaky", [f"environments/{SIGNING}", f"actions/runs/{RUN['id']}/approvals"])
-def test_gate_does_not_retry(gate_inputs, monkeypatch, flaky):  # noqa: F811
-    release_dir, fi_text = gate_inputs
-    responses = {f"environments/{SIGNING}": [ok(signing_environment())],
-                 # items 经 --jq 逐行输出数组元素：只有 tag v* 一条部署策略。
-                 f"environments/{SIGNING}/deployment-branch-policies?per_page=100": [ok({"name": "v*", "type": "tag"})],
-                 f"actions/runs/{RUN['id']}/approvals": [ok([approval(comment_for(release_dir, fi_text))])]}
-    responses[flaky] = [fail("Server Error (HTTP 502)")] + responses[flaky]
-    instances = []
-
-    class GateGh(Scripted):
-        def __init__(self, repo, retry=False, **_):
-            super().__init__(responses, retry=retry)
-            instances.append(self)
-
-    monkeypatch.setattr(p.runs, "Gh", GateGh)
-    assert p.main(gate_args(release_dir, fi_text)) == 1
-    assert [gh.retry for gh in instances] == [False] and instances[0].calls.count(flaky) == 1
-    # 同一组响应在重试实例上会通过：测试确实能区分重试与不重试。
-    assert p.gate(GateGh("owner/repo", retry=True), "release", SIGNING, OWNER, VERSION, RUN, release_dir, fi_text)
-
-
-def test_save_does_not_retry(monkeypatch, tmp_path):
-    created = []
-
-    class SaveGh(p.Gh):
-        def __init__(self, repo, retry=False, **kwargs):
-            created.append(retry)
-            super().__init__(repo, retry=retry, **kwargs)
-
-        def _api(self, path, *extra):
-            return subprocess.CompletedProcess(["gh"], 1, "", "gh: Server Error (HTTP 502)")
-
-    monkeypatch.setattr(p, "Gh", SaveGh)
-    assert p.main(["save", "--mode", "release", "--repo", "owner/repo", "--run", f"{RUN['id']}.{RUN['attempt']}",
-                   "--version", VERSION, "--root", str(tmp_path)]) == 1
-    assert created == [False]

@@ -1,12 +1,14 @@
-"""PyPI 上传工具的反证（0042）：版本守卫（台账、流程测试版本、冻结 tag 是否纳入 PyPI）、索引上的现有文件
-只能属于本组且同名同哈希、上传 job 按 verify job 的摘要核对文件、wheel 在前 sdist 最后、可见性等待的上限与
-立即失败条件、工作流的身份与权限约束。"""
+"""PyPI 上传工具的反证（0042，0044 第 9 条）：上传守卫（Release 已发布且不可变、tag 指向冻结提交、待传文件与 Release 附件
+逐字节相同、流程测试版本只能上传 TestPyPI、冻结 tag 是否纳入 PyPI）、索引上的现有文件只能属于本组且同名同哈希、
+恢复入口的上传 job 按 verify job 的摘要核对文件、wheel 在前 sdist 最后、可见性等待的上限与立即失败条件、
+恢复入口工作流的身份与权限约束。"""
 
 import hashlib
 import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import urllib.error
 
@@ -20,24 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION = "0.9.0rc2"
 NAMES = pp.c.formal_names(VERSION)
 PYPI = f"python -m pip install --only-binary milvus-lite-rust milvus-lite-rust=={VERSION}"
+REPO = "owner/repo"
 
 
-def release_dir(tmp_path):
-    root = tmp_path / "release"
-    root.mkdir(parents=True)
-    sums = {}
-    for name in NAMES:
-        body = name.encode()
-        (root / name).write_bytes(body)
-        sums[name] = hashlib.sha256(body).hexdigest()
-    # 真实 Release 的 SHA256SUMS 还覆盖候选结果 JSON（共六行），它不上传，也不应出现在待传或等待的集合中。
-    candidate = f"candidate-{VERSION}-1-1.json"
-    (root / candidate).write_text("{}")
-    (root / "SHA256SUMS").write_text(pp.c.sums_text({**sums, candidate: hashlib.sha256(b"{}").hexdigest()}))
-    return root, sums
-
-
-def frozen_tree(tmp_path, export=True, readme=PYPI):
+def frozen_tree(tmp_path, export=True, readme=PYPI, version=VERSION):
+    """冻结 tag 的检出：检查器、README，tag v<版本> 指向 HEAD。"""
     root = tmp_path / "frozen"
     (root / "tests" / "packaging").mkdir(parents=True)
     body = "def release_install_commands(version):\n    return set()\n"
@@ -46,15 +35,31 @@ def frozen_tree(tmp_path, export=True, readme=PYPI):
                  "    return f'python -m pip install --only-binary milvus-lite-rust milvus-lite-rust=={version}'\n")
     (root / "tests" / "packaging" / "check_artifacts.py").write_text(body)
     (root / "README.md").write_text(f"# t\n\n```bash\n{readme}\n```\n")
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for command in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "x"], ["tag", f"v{version}"]):
+        subprocess.run(git + command, check=True, capture_output=True)
     return root
 
 
-def ledger_file(tmp_path, outcome="released", version=VERSION):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    path = tmp_path / "ledger.json"
-    path.write_text(json.dumps({"format": 1, "versions": [
-        {"version": version, "run_id": 1, "run_attempt": 1, "outcome": outcome}]}))
-    return path
+def head(tag_dir):
+    return subprocess.run(["git", "-C", str(tag_dir), "rev-parse", "HEAD"], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def release_dir(tmp_path, commit="0" * 40, version=VERSION):
+    root = tmp_path / "release"
+    root.mkdir(parents=True)
+    sums = {}
+    for name in pp.c.formal_names(version):
+        body = name.encode()
+        (root / name).write_bytes(body)
+        sums[name] = hashlib.sha256(body).hexdigest()
+    # 真实 Release 的 SHA256SUMS 还覆盖候选结果 JSON（共六行），它不上传，也不应出现在待传或等待的集合中。
+    candidate = f"candidate-{version}-1-1.json"
+    text = json.dumps({"commit": commit})
+    (root / candidate).write_text(text)
+    (root / "SHA256SUMS").write_text(pp.c.sums_text({**sums, candidate: hashlib.sha256(text.encode()).hexdigest()}))
+    return root, sums
 
 
 class Index:
@@ -80,87 +85,139 @@ class Args:
         self.__dict__.update(kw)
 
 
-def guard_args(tmp_path, target="pypi", **kw):
-    values = dict(version=VERSION, target=target)
-    values.update(kw)
-    if "tag_dir" not in values:
-        values["tag_dir"] = frozen_tree(tmp_path)
-    if "ledger" not in values:
-        values["ledger"] = ledger_file(tmp_path)
-    values["dir"] = release_dir(tmp_path)[0]
-    return Args(**values)
+class Github:
+    """假的 GitHub 接口：releases/tags/v<版本> 按 release 目录给出已发布、不可变的 Release；其余地址交给 index。"""
+
+    def __init__(self, directory, index, **changes):
+        self.directory, self.index, self.changes, self.requests = directory, index, changes, []
+
+    def release(self):
+        tag = f"v{VERSION}"
+        assets = [{"name": p.name, "state": "uploaded", "size": p.stat().st_size,
+                   "digest": f"sha256:{pp.c.sha256_file(p)}",
+                   "browser_download_url": f"https://github.com/{REPO}/releases/download/{tag}/{p.name}"}
+                  for p in sorted(self.directory.iterdir())]
+        data = {"tag_name": tag, "draft": False, "prerelease": True, "immutable": True, "assets": assets}
+        for key, value in self.changes.items():
+            value(data) if callable(value) else data.update({key: value})
+        return data
+
+    def __call__(self, request, timeout):
+        if request.full_url.startswith("https://api.github.com/"):
+            self.requests.append(request)
+            assert request.full_url == f"https://api.github.com/repos/{REPO}/releases/tags/v{VERSION}"
+            return io.BytesIO(json.dumps(self.release()).encode())
+        return self.index(request, timeout)
 
 
-@pytest.mark.parametrize("version", ["0.0.1rc903", "0.0.1rc901", "0.0.2"])
-def test_flow_test_versions_rejected(version):
+def guard_args(tmp_path, target="pypi", tag_dir=None, **kw):
+    tag_dir = tag_dir or frozen_tree(tmp_path)
+    directory, _ = release_dir(tmp_path, head(tag_dir))
+    return Args(repo=REPO, version=VERSION, target=target, tag_dir=tag_dir, dir=directory, **kw)
+
+
+def guard(args, index, **changes):
+    github = Github(args.dir, index, **changes)
+    pending = pp.guard(args, "token", github)
+    assert [r.get_header("Authorization") for r in github.requests] == ["Bearer token"]
+    return [path.name for path in pending]
+
+
+@pytest.mark.parametrize("version", ["0.0.1rc903", "0.0.2rc1", "0.0.2"])
+def test_flow_test_versions_only_go_to_testpypi(version):
     with pytest.raises(pp.PublishError, match="release-flow test version"):
-        pp.check_version(version)
+        pp.check_version(version, "pypi")
+    pp.check_version(version, "testpypi")
 
 
 @pytest.mark.parametrize("version", ["v0.9.0rc2", "0.9.0rc2 ", "0.9.0-rc.2", ""])
 def test_bad_version_rejected(version):
     with pytest.raises(pp.PublishError, match="bad version"):
-        pp.check_version(version)
+        pp.check_version(version, "pypi")
 
 
 def test_unknown_target_rejected():
     with pytest.raises(pp.PublishError, match="unknown target"):
-        pp.check_target("pypi.org")
+        pp.check_version(VERSION, "pypi.org")
 
 
 def test_guard_passes_and_lists_pending_files(tmp_path):
     index = Index("pypi")
-    assert pp.guard(guard_args(tmp_path), index) == NAMES
+    assert guard(guard_args(tmp_path), index) == pp.upload_order(NAMES)
     assert index.urls == [f"https://pypi.org/pypi/milvus-lite-rust/{VERSION}/json"]
 
 
-@pytest.mark.parametrize("outcome", ["candidate", "abandoned", "signing-failed"])
-def test_guard_requires_released(tmp_path, outcome):
-    with pytest.raises(pp.PublishError, match="ledger outcome"):
-        pp.guard(guard_args(tmp_path, ledger=ledger_file(tmp_path, outcome)), Index("pypi"))
+def test_guard_lists_only_the_missing_files_wheels_first(tmp_path):
+    # 已传两个 wheel：只列出其余两个 wheel 与 sdist，sdist 最后（0044「迁移」第 3 条）。
+    args = guard_args(tmp_path)
+    _, sums = release_dir(tmp_path / "x")
+    wheels = [n for n in NAMES if n.endswith(".whl")]
+    pending = guard(args, Index("pypi", {n: sums[n] for n in wheels[:2]}))
+    assert pending == wheels[2:] + [f"milvus_lite_rust-{VERSION}.tar.gz"]
+    assert guard(args, Index("pypi", sums)) == []
 
 
-def test_guard_requires_ledger_entry(tmp_path):
-    with pytest.raises(pp.PublishError, match="not in the ledger"):
-        pp.guard(guard_args(tmp_path, ledger=ledger_file(tmp_path, version="0.9.0rc1")), Index("pypi"))
+@pytest.mark.parametrize("change, message", [
+    ({"draft": True}, "draft"),
+    ({"immutable": False}, "not immutable"),
+    ({"prerelease": False}, "prerelease flag"),
+    ({"tag_name": "v0.9.0rc1"}, "release tag"),
+    ({"assets": lambda d: d["assets"].pop()}, r"\.tar\.gz differs from the Release asset"),
+    ({"assets": lambda d: d["assets"][0].update(digest="sha256:" + "e" * 64)}, "differs from the Release asset"),
+], ids=["draft", "mutable", "prerelease", "tag", "missing-asset", "asset-digest"])
+def test_guard_requires_the_published_immutable_release(tmp_path, change, message):
+    with pytest.raises((pp.PublishError, pp.public_release.PublicCheckError), match=message):
+        guard(guard_args(tmp_path), Index("pypi"), **change)
+
+
+def test_guard_requires_the_files_to_equal_the_release_assets(tmp_path):
+    args = guard_args(tmp_path)
+    github = Github(args.dir, Index("pypi"))
+    release = github.release()
+    (args.dir / NAMES[0]).write_bytes(b"tampered")
+    github.release = lambda: release
+    with pytest.raises(pp.PublishError, match=f"{re.escape(NAMES[0])} differs from the Release asset"):
+        pp.guard(args, "token", github)
+
+
+def test_guard_requires_the_tag_to_point_to_the_candidate_commit(tmp_path):
+    tag_dir = frozen_tree(tmp_path)
+    directory, _ = release_dir(tmp_path, "1" * 40)
+    args = Args(repo=REPO, version=VERSION, target="pypi", tag_dir=tag_dir, dir=directory)
+    with pytest.raises(pp.public_release.PublicCheckError, match="candidate commit is"):
+        guard(args, Index("pypi"))
 
 
 def test_pypi_target_requires_a_frozen_tag_that_publishes_to_pypi(tmp_path):
-    with pytest.raises(pp.PublishError, match="do not publish to PyPI"):
-        pp.guard(guard_args(tmp_path / "a", tag_dir=frozen_tree(tmp_path / "fa", export=False)), Index("pypi"))
-    with pytest.raises(pp.PublishError, match="PyPI install command"):
-        pp.guard(guard_args(tmp_path / "b", tag_dir=frozen_tree(tmp_path / "fb", readme="x")), Index("pypi"))
+    with pytest.raises(pp.public_release.PublicCheckError, match="do not publish to PyPI"):
+        guard(guard_args(tmp_path / "a", tag_dir=frozen_tree(tmp_path / "fa", export=False)), Index("pypi"))
+    with pytest.raises(pp.public_release.PublicCheckError, match="PyPI install command"):
+        guard(guard_args(tmp_path / "b", tag_dir=frozen_tree(tmp_path / "fb", readme="x")), Index("pypi"))
 
 
 def test_testpypi_target_accepts_an_old_frozen_tag(tmp_path):
     # TestPyPI 演练用已发布的旧版本，它们的冻结 tag 没有 PyPI 命令（0042 决策 11）。
     args = guard_args(tmp_path, target="testpypi", tag_dir=frozen_tree(tmp_path / "old", export=False))
     index = Index("testpypi")
-    assert pp.guard(args, index) == NAMES
+    assert guard(args, index) == pp.upload_order(NAMES)
     assert index.urls == [f"https://test.pypi.org/pypi/milvus-lite-rust/{VERSION}/json"]
-
-
-def test_guard_resumes_with_identical_files(tmp_path):
-    args = guard_args(tmp_path)
-    _, sums = release_dir(tmp_path / "x")
-    uploaded = {NAMES[0]: sums[NAMES[0]]}
-    assert pp.guard(args, Index("pypi", uploaded)) == NAMES[1:]
 
 
 def test_guard_rejects_foreign_or_different_files(tmp_path):
     args = guard_args(tmp_path)
     _, sums = release_dir(tmp_path / "x")
     with pytest.raises(pp.PublishError, match="outside this release"):
-        pp.guard(args, Index("pypi", {**sums, "milvus_lite_rust-0.9.0rc2-cp310-abi3-win_amd64.whl": "a" * 64}))
+        guard(args, Index("pypi", {**sums, "milvus_lite_rust-0.9.0rc2-cp310-abi3-win_amd64.whl": "a" * 64}))
     with pytest.raises(pp.PublishError, match="with sha256"):
-        pp.guard(args, Index("pypi", {NAMES[0]: "b" * 64}))
+        guard(args, Index("pypi", {NAMES[0]: "b" * 64}))
 
 
 def test_guard_rejects_files_that_differ_from_sums(tmp_path):
+    # Release 附件本身与 SHA256SUMS 不符：附件逐字节相同仍须拒绝。
     args = guard_args(tmp_path)
     (args.dir / NAMES[0]).write_bytes(b"tampered")
     with pytest.raises(pp.PublishError, match="differs from SHA256SUMS"):
-        pp.guard(args, Index("pypi"))
+        guard(args, Index("pypi"))
 
 
 def test_guard_requires_all_five_files(tmp_path):
@@ -169,13 +226,26 @@ def test_guard_requires_all_five_files(tmp_path):
     del sums[NAMES[-1]]
     (args.dir / "SHA256SUMS").write_text(pp.c.sums_text(sums))
     with pytest.raises(pp.PublishError, match="lacks"):
-        pp.guard(args, Index("pypi"))
+        guard(args, Index("pypi"))
 
 
 @pytest.mark.parametrize("status", [403, 500])
 def test_index_errors_other_than_404_fail(tmp_path, status):
     with pytest.raises(pp.PublishError, match=f"HTTP {status}"):
-        pp.guard(guard_args(tmp_path), Index("pypi", status=status))
+        guard(guard_args(tmp_path), Index("pypi", status=status))
+
+
+def test_guard_writes_the_upload_order(tmp_path, monkeypatch):
+    args = guard_args(tmp_path)
+    monkeypatch.setenv("GH_TOKEN", "token")
+    monkeypatch.setattr(pp, "guard", lambda a, token: [a.dir / n for n in pp.upload_order(NAMES)])
+    out = tmp_path / "order.txt"
+    assert pp.main(["guard", "--repo", REPO, "--version", VERSION, "--target", "pypi", "--tag-dir", str(args.tag_dir),
+                    "--dir", str(args.dir), "--out", str(out)]) == 0
+    assert [Path(line).name for line in out.read_text().splitlines()] == pp.upload_order(NAMES)
+    monkeypatch.delenv("GH_TOKEN")
+    assert pp.main(["guard", "--repo", REPO, "--version", VERSION, "--target", "pypi", "--tag-dir", str(args.tag_dir),
+                    "--dir", str(args.dir)]) == 1
 
 
 def test_index_must_serve_files_from_its_own_host(tmp_path):
@@ -197,14 +267,14 @@ def test_files_checks_the_verified_sums(tmp_path, capsys):
     directory, _ = release_dir(tmp_path)
     sums = directory / "SHA256SUMS"
     digest = hashlib.sha256(sums.read_bytes()).hexdigest()
-    pp.files(Args(version=VERSION, dir=directory, sums=sums, sums_sha256=digest))
+    pp.files(Args(version=VERSION, target="pypi", dir=directory, sums=sums, sums_sha256=digest))
     printed = capsys.readouterr().out.split()
     assert [Path(p).name for p in printed] == pp.upload_order(NAMES)
     with pytest.raises(pp.PublishError, match="changed between jobs"):
-        pp.files(Args(version=VERSION, dir=directory, sums=sums, sums_sha256="c" * 64))
+        pp.files(Args(version=VERSION, target="pypi", dir=directory, sums=sums, sums_sha256="c" * 64))
     (directory / NAMES[0]).write_bytes(b"tampered")
     with pytest.raises(pp.PublishError, match="verified SHA256SUMS"):
-        pp.files(Args(version=VERSION, dir=directory, sums=sums, sums_sha256=digest))
+        pp.files(Args(version=VERSION, target="pypi", dir=directory, sums=sums, sums_sha256=digest))
 
 
 class Clock:
@@ -265,19 +335,21 @@ def test_wait_visible_fails_at_once_on_foreign_or_different_files(tmp_path):
     assert clock.now == 0
 
 
-def test_main_rejects_flow_test_version_before_anything(capsys, tmp_path):
-    assert pp.main(["guard", "--version", "0.0.1rc903", "--target", "pypi", "--tag-dir", str(tmp_path),
-                    "--ledger", str(tmp_path / "none"), "--dir", str(tmp_path)]) == 1
+def test_main_rejects_flow_test_version_before_anything(capsys, tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "token")
+    assert pp.main(["guard", "--repo", REPO, "--version", "0.0.2rc1", "--target", "pypi", "--tag-dir", str(tmp_path),
+                    "--dir", str(tmp_path)]) == 1
     assert "release-flow test version" in capsys.readouterr().err
 
 
 def test_candidate_result_in_sums_is_never_uploaded(tmp_path, capsys):
     args = guard_args(tmp_path)
     assert len(pp.c.parse_sums((args.dir / "SHA256SUMS").read_text())) == 6
-    assert pp.guard(args, Index("pypi")) == NAMES
+    assert guard(args, Index("pypi")) == pp.upload_order(NAMES)
     sums = args.dir / "SHA256SUMS"
     capsys.readouterr()
-    pp.files(Args(version=VERSION, dir=args.dir, sums=sums, sums_sha256=hashlib.sha256(sums.read_bytes()).hexdigest()))
+    pp.files(Args(version=VERSION, target="pypi", dir=args.dir, sums=sums,
+                  sums_sha256=hashlib.sha256(sums.read_bytes()).hexdigest()))
     assert [Path(p).name for p in capsys.readouterr().out.split()] == pp.upload_order(NAMES)
 
 
@@ -334,7 +406,6 @@ def test_wait_visible_keeps_waiting_through_read_timeouts(tmp_path):
 # ---- 工作流约束 ----
 
 WORKFLOW = ROOT / ".github" / "workflows" / "pypi-publish.yml"
-SIGNING_TOOLS = ("candidate.py", "ledger.py", "preserve.py", "release_set.py", "runs.py", "sums.py")
 MAIN_GUARD = "    if: github.ref == 'refs/heads/main'"
 
 
@@ -397,8 +468,12 @@ def workflow_problems(text):
         problems.append("upload does not depend on verify")
     if "frozen/tests/release/release_set.py" not in step(verify, "release_set"):
         problems.append("verify does not use the frozen release_set")
-    if "default/.github/ci/pypi_release.py guard " not in step(verify, "pypi_release.py guard"):
-        problems.append("verify does not run the upload guard")
+    guard_step = step(verify, "pypi_release.py guard")
+    if "default/.github/ci/pypi_release.py guard " not in guard_step or "--tag-dir frozen" not in guard_step \
+            or "GH_TOKEN: ${{ github.token }}" not in guard_step:
+        problems.append("verify does not run the upload guard against the frozen tag")
+    if '--target "$TARGET"' not in step(upload, "pypi_release.py files "):
+        problems.append("files does not check the target")
     if "path: ${{ runner.temp }}/release\n" not in step(verify, "upload-artifact"):
         problems.append("verify does not hand over the verified release directory")
     if "SUMS_SHA256: ${{ needs.verify.outputs.sums_sha256 }}" not in upload:
@@ -470,8 +545,9 @@ def replace_once(old, new):
     replace_once("      attestations: read\n", ""),
     replace_once("path: ${{ runner.temp }}/release\n", "path: ${{ runner.temp }}/release/SHA256SUMS\n"),
     replace_once(' "$file" < /dev/null', ' "$file"'),
-    replace_once('run: python3 default/.github/ci/public_release.py tag-commit --dir "$RUNNER_TEMP/release" --tag-dir frozen --version "$VERSION"',
-                 'run: python3 default/.github/ci/public_release.py tag-commit --dir "$RUNNER_TEMP/release" --tag-dir frozen --version "${{ inputs.version }}"'),
+    replace_once('guard --repo "$GITHUB_REPOSITORY" --version "$VERSION"', 'guard --repo "$GITHUB_REPOSITORY" --version "${{ inputs.version }}"'),
+    replace_once("--tag-dir frozen --dir", "--tag-dir default --dir"),
+    replace_once('files --version "$VERSION" --target "$TARGET"', 'files --version "$VERSION"'),
     replace_once("    needs: [verify, upload]", "    needs: [verify]"),
     replace_once("    if: always()", "    if: success()"),
     replace_once("      - name: 上传守卫\n", "      - name: 上传守卫\n        continue-on-error: true\n"),
@@ -480,18 +556,11 @@ def replace_once(old, new):
     replace_once("      id-token: write\n", "      id-token: write\n      attestations: write\n"),
 ], ids=["guard", "id-token", "environment", "automatic", "top-id-token", "default-release-set", "secret",
         "no-upload-guard", "no-wait-visible", "no-testpypi-endpoint", "own-digest", "install-uv-exec", "credentials",
-        "no-attestations", "artifact-path", "stdin", "inputs-in-run", "summary-needs", "summary-if",
+        "no-attestations", "artifact-path", "stdin", "inputs-in-run", "guard-default-tree", "files-target",
+        "summary-needs", "summary-if",
         "continue-on-error", "step-if", "frozen-ref", "extra-permission"])
 def test_workflow_mutations_detected(mutate):
     text = WORKFLOW.read_text()
     mutated = mutate(text)
     assert mutated != text
     assert workflow_problems(mutated)
-
-
-def test_tool_does_not_live_in_the_signing_closure():
-    # 0042 决策 4：新增的上传工具不改 0039 的签发路径，签发工具仍只有这六个且不引用本工具。
-    release = ROOT / "tests" / "release"
-    for name in SIGNING_TOOLS:
-        assert "pypi_release" not in (release / name).read_text(), name
-    assert not (release / "pypi_release.py").exists()

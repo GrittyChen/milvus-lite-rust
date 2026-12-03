@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from types import SimpleNamespace
 import urllib.error
 
@@ -591,11 +592,11 @@ def release_dir(tmp_path):
     return directory
 
 
-def statement(subjects, run_id=100, attempt=2, commit=COMMIT, workflow=runs.RELEASE_WORKFLOW):
+def statement(subjects, run_id=100, attempt=2, commit=COMMIT, workflow=runs.RELEASE_WORKFLOW, ref=f"refs/tags/v{VERSION}"):
     invocation = f"https://github.com/{REPO}/actions/runs/{run_id}/attempts/{attempt}"
     return {"subject": [{"name": n, "digest": {"sha256": d}} for n, d in subjects.items()],
             "predicate": {"runDetails": {"metadata": {"invocationId": invocation}},
-                          "buildDefinition": {"externalParameters": {"workflow": {"path": workflow}},
+                          "buildDefinition": {"externalParameters": {"workflow": {"path": workflow, "ref": ref}},
                                               "resolvedDependencies": [{"digest": {"gitCommit": commit}}]}}}
 
 
@@ -609,8 +610,8 @@ def transparency_log(directory, *extra):
     log = [statement({p.name: c.sha256_file(p) for p in directory.iterdir()}), *extra]
     calls = []
 
-    def statements_for(path, repo, commit=None):
-        calls.append((path.name, commit))
+    def statements_for(path, repo, version, commit=None):
+        calls.append((path.name, version, commit))
         digest = c.sha256_file(path)
         found = [s for s in log if digest in {x["digest"]["sha256"] for x in s["subject"]}]
         c.require(repo == REPO and found, f"no attestation for {path.name}")
@@ -620,11 +621,11 @@ def transparency_log(directory, *extra):
 
 def test_release_set_verifies(release_dir):
     statements_for, calls = transparency_log(release_dir)
-    data = release_set.verify(release_dir, VERSION, REPO, statements_for, prepare=lambda d: None)
+    data = release_set.verify(release_dir, VERSION, REPO, statements_for)
     assert data["mode"] == "release"
-    assert calls[0] == ("candidate-1.2.0rc3-100-2.json", None)
-    assert sorted(name for name, _ in calls[1:]) == sorted(p.name for p in release_dir.iterdir())
-    assert all(commit == COMMIT for _, commit in calls[1:])
+    assert calls[0] == ("candidate-1.2.0rc3-100-2.json", VERSION, None)
+    assert sorted(name for name, _, _ in calls[1:]) == sorted(p.name for p in release_dir.iterdir())
+    assert all(version == VERSION and commit == COMMIT for _, version, commit in calls[1:])
 
 
 def tamper_mode(directory):
@@ -654,6 +655,9 @@ def test_release_set_rejects(release_dir, mutate, message):
     (lambda s: statement(s, attempt=1), "attested by .*/attempts/1"),
     (lambda s: statement(s, commit="b" * 40), "attested for"),
     (lambda s: statement(s, workflow=".github/workflows/other.yml"), "attested for"),
+    # 0044 起正式运行由 tag 触发：分支上的运行（演练或改过的工作流）签发的证明不算。
+    (lambda s: statement(s, ref=f"refs/heads/release/{VERSION}"), "from refs/heads/"),
+    (lambda s: statement(s, ref="refs/tags/v1.2.0rc4"), "from refs/tags/v1.2.0rc4"),
     (lambda s: statement({k: v for k, v in s.items() if k != "SHA256SUMS"}), "exactly the seven"),
     (lambda s: duplicated_subject(statement(s)), "exactly the seven"),
 ])
@@ -667,7 +671,7 @@ def test_release_set_rejects_attestations_from_other_invocations(release_dir, ot
 def test_release_set_rejects_when_only_another_run_attested(release_dir):
     signed = {p.name: c.sha256_file(p) for p in release_dir.iterdir()}
 
-    def statements_for(path, repo, commit=None):
+    def statements_for(path, repo, version, commit=None):
         return [statement(signed, run_id=101)]
     with pytest.raises(c.CandidateError, match="runs/101/"):
         release_set.verify(release_dir, VERSION, REPO, statements_for)
@@ -694,34 +698,24 @@ def test_release_set_rejects_inconsistent_signed_set(release_dir):
         release_set.verify(release_dir, VERSION, REPO, statements_for)
 
 
-def test_release_set_prepare_hook_and_version(release_dir):
+def test_release_set_version_must_match_the_candidate(release_dir):
     statements_for, _ = transparency_log(release_dir)
-
-    def reject(data):
-        raise c.CandidateError("tag exists")
-    with pytest.raises(c.CandidateError, match="tag exists"):
-        release_set.verify(release_dir, VERSION, REPO, statements_for, prepare=reject)
     with pytest.raises(c.CandidateError, match="expected one candidate result"):
         release_set.verify(release_dir, "1.2.0rc4", REPO, statements_for)
 
 
-@pytest.mark.parametrize("mutate, message", [
-    (lambda gh: gh.tags.update({f"v{VERSION}": COMMIT}), "tag"),
-    (lambda gh: gh.releases.append({"tag_name": f"v{VERSION}", "name": "x"}), "release"),
-    (lambda gh: gh.ledger["versions"].append({"version": VERSION, "run_id": 99, "run_attempt": 1, "outcome": "candidate"}), "ledger records run"),
-    (lambda gh: gh.ledger["versions"].append({"version": VERSION, "run_id": 100, "run_attempt": 2, "outcome": "abandoned"}), "outcome"),
-    (lambda gh: gh.ledger.update(versions={}), "list"),
-])
-def test_prepare_checks(gh, mutate, message):
-    data = meta()
-    gh.tags.clear()  # 旧的人工发布准备要求 tag 尚不存在（第 3 阶段改为核对 Release）。
-    release_set.prepare_checks(gh, data)
-    gh.ledger["versions"].append({"version": VERSION, "run_id": 100, "run_attempt": 2, "outcome": "candidate"})
-    release_set.prepare_checks(gh, data)
-    gh.ledger["versions"].clear()
-    mutate(gh)
-    with pytest.raises(c.CandidateError, match=message):
-        release_set.prepare_checks(gh, data)
+def test_attestation_verify_pins_the_tag(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_run(command, **_):
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 0, "[]", "")
+    monkeypatch.setattr(release_set.subprocess, "run", fake_run)
+    path = tmp_path / "x.whl"
+    release_set.attestation_statements(path, REPO, VERSION, COMMIT)
+    command = seen[0]
+    assert command[command.index("--source-ref") + 1] == f"refs/tags/v{VERSION}"
+    assert command[command.index("--source-digest") + 1] == COMMIT
 
 
 def test_probe_environment_fields():

@@ -141,8 +141,7 @@ def retry_notice(operation, attempt, reason, delay):
 
 
 class Gh:
-    """经 gh api 取数。默认不重试；只读且失败可安全重试的调用方显式传 retry=True。0022 的保全路径（门闩与 save；
-    verify 不访问接口）保持不重试：门闩是放行签发的唯一判据，失败发生在签发前、不消费版本。"""
+    """经 gh api 取数。默认不重试；只读且失败可安全重试的调用方显式传 retry=True。"""
 
     def __init__(self, repo, retry=False, sleep=time.sleep):
         self.repo = repo

@@ -100,6 +100,7 @@ def test_documentation(repo, files):
     {".github/workflows/release.yml": "b\n"},
     {".github/workflows/nightly-rerun.yml": "b\n"},
     {".github/ci/pypi_release.py": "b\n"},
+    {".github/ci/github_release.py": "b\n"},
     {".github/ci/capacity_rerun.py": "b\n"},
     {"docs/a.md": "b\n", "tests/ci/test_x.py": "b\n"},
 ])

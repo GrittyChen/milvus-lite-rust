@@ -1,7 +1,7 @@
-# 上传到 PyPI / TestPyPI（0042）：只上传已发布、已通过公开核验的 Release 中的四个 wheel 与 sdist，逐字节相同。
-# 只由 workflow_dispatch 在 main 上触发；不改 release.yml，签发路径不变（0039）。可信发布：没有 API token，
-# 只有 upload job 获得 id-token: write，并运行在须负责人审批的环境 pypi / testpypi 中。
-# PyPI 一侧的可信发布者绑定本仓库、本文件名与环境名，改名须同步改 PyPI 配置。
+# 上传到 PyPI / TestPyPI 的恢复入口（0042，0044 第 9 条）：发行工作流的 pypi job 失败、已无法在原运行中重跑时使用，
+# 与它共用上传守卫（pypi_release.py guard）。只上传已发布、不可变的 Release 中的四个 wheel 与 sdist，逐字节相同。
+# 只由 workflow_dispatch 在 main 上触发。可信发布：没有 API token，只有 upload job 获得 id-token: write，并运行在须负责人
+# 审批的环境 pypi / testpypi 中。PyPI 一侧的可信发布者绑定本仓库、本文件名与环境名，改名须同步改 PyPI 配置。
 name: PyPI publish
 run-name: pypi-publish v${{ inputs.version }} to ${{ inputs.target }}
 
@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       target:
-        description: 目标索引；正式上传前先在 testpypi 演练（0042 决策 11）
+        description: 目标索引；发行流程的测试版本（0.0.*）只能上传 testpypi
         required: true
         type: choice
         options:
@@ -40,7 +40,7 @@ env:
 
 jobs:
   verify:
-    # 与 public-check 相同的核验链：Release 属性、匿名下载、冻结 tag 的 release_set、tag 提交；再加上传守卫。
+    # 与 public-check 相同的核验链：Release 属性、匿名下载、冻结 tag 的 release_set；再加上传守卫（含 tag 提交）。
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -59,7 +59,7 @@ jobs:
       - name: 版本格式
         run: |
           python3 default/.github/ci/public_release.py check-version --version "$VERSION"
-          python3 -c 'import sys; sys.path.insert(0, "default/.github/ci"); import pypi_release as p; p.check_version(sys.argv[1]); p.check_target(sys.argv[2])' "$VERSION" "$TARGET"
+          python3 -c 'import sys; sys.path.insert(0, "default/.github/ci"); import pypi_release as p; p.check_version(sys.argv[1], sys.argv[2])' "$VERSION" "$TARGET"
       - name: Release 属性
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,12 +76,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 frozen/tests/release/release_set.py --dir "$RUNNER_TEMP/release" --version "$VERSION" --repo "$GITHUB_REPOSITORY"
-      - name: tag 提交
-        run: python3 default/.github/ci/public_release.py tag-commit --dir "$RUNNER_TEMP/release" --tag-dir frozen --version "$VERSION"
       - name: 上传守卫
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 default/.github/ci/pypi_release.py guard --version "$VERSION" --target "$TARGET" --tag-dir frozen \
-            --ledger default/docs/releases/consumed-versions.json --dir "$RUNNER_TEMP/release"
+          python3 default/.github/ci/pypi_release.py guard --repo "$GITHUB_REPOSITORY" --version "$VERSION" --target "$TARGET" \
+            --tag-dir frozen --dir "$RUNNER_TEMP/release"
       - name: 交给上传 job 的 SHA256SUMS
         id: sums
         run: echo "sha256=$(sha256sum "$RUNNER_TEMP/release/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -122,7 +122,7 @@ jobs:
         env:
           PY: ${{ steps.python.outputs.python-path }}
         run: |
-          "$PY" default/.github/ci/pypi_release.py files --version "$VERSION" --dir "$RUNNER_TEMP/release" \
+          "$PY" default/.github/ci/pypi_release.py files --version "$VERSION" --target "$TARGET" --dir "$RUNNER_TEMP/release" \
             --sums "$RUNNER_TEMP/release/SHA256SUMS" --sums-sha256 "$SUMS_SHA256" > "$RUNNER_TEMP/upload-order.txt"
           cat "$RUNNER_TEMP/upload-order.txt"
       - name: 固定版本的 uv

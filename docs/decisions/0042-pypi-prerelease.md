@@ -1,6 +1,6 @@
 # 0042：发布到 PyPI（预发布）
 
-- 状态：已实施（2026-11-29）。负责人已复审通过文本（2026-11-28）；上传工作流、public-check 的 `source` 与工具已合入（`799856b`），TestPyPI 演练已完成（[记录](../testing/0042-pypi-pilot.md)）；首个 PyPI 版本 `0.9.0rc2` 的冻结提交按步骤 3 修订 README、检查器、0013、AGENTS.md 与使用说明，2026-11-29 发布 GitHub Release 后按步骤 4 上传 PyPI，两路公开下载核验通过（[验收记录](../testing/0.9.0rc2-acceptance.md#090rc2-发布)）。以下几处已按「实施步骤」第 1、3 条修订：
+- 状态：决策 2 中「台账为 released」的前提与「不在 release.yml 中上传」、决策 4 中的签发路径不变一项已由 [0044](0044-release-and-iteration-process.md) 第 9、10 条取代：上传改由发行工作流在 GitHub 公开核验之后执行，守卫改为核对 Release 已发布且不可变，`pypi-publish.yml` 保留为恢复入口；上传仍排在 GitHub 公开核验之后。以下为原状态：已实施（2026-11-29）。负责人已复审通过文本（2026-11-28）；上传工作流、public-check 的 `source` 与工具已合入（`799856b`），TestPyPI 演练已完成（[记录](../testing/0042-pypi-pilot.md)）；首个 PyPI 版本 `0.9.0rc2` 的冻结提交按步骤 3 修订 README、检查器、0013、AGENTS.md 与使用说明，2026-11-29 发布 GitHub Release 后按步骤 4 上传 PyPI，两路公开下载核验通过（[验收记录](../testing/0.9.0rc2-acceptance.md#090rc2-发布)）。以下几处已按「实施步骤」第 1、3 条修订：
   - [0013](0013-first-release-platform-and-packaging.md) 候选阶段决策 6 中“RC 阶段只发布 GitHub Release”及由它派生的安装说明与白名单；
   - [0021](0021-release-build-in-ci.md) 第 20 条中的发布步骤，以及第 11 条中允许有限重试的操作清单（加入决策 5 的可见性等待）。
 - 日期：2026-11-28。

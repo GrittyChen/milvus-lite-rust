@@ -37,7 +37,7 @@ TOOL_PATH = re.compile(
     r"|README\.md"
     r"|\.github/workflows/(?:ci|release|pypi-publish|public-check|nightly-rerun)\.yml"
     r"|\.github/ci/(?:rust_results\.py|unittest_summary\.py|pytest_summary\.py|public_release\.py"
-    r"|pypi_release\.py|release_env\.sh|collect_records\.sh|capacity_rerun\.py|README\.md))")
+    r"|pypi_release\.py|github_release\.py|release_env\.sh|collect_records\.sh|capacity_rerun\.py|README\.md))")
 # 只改版本号时按 tools 处理：产品代码与父提交相同，正式运行会在真实 wheel 上完整测试。
 VERSION_FILES = {"Cargo.toml", "Cargo.lock"}
 

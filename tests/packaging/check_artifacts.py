@@ -62,13 +62,19 @@ def release_install_commands(version):
     }
 
 
+# 自 0044 起正式运行由 tag v<版本> 触发，来源证明的校验命令另以 --source-ref 排除分支上的运行。1.0.1 及更早的版本由
+# 冻结分支触发签发，来源 ref 不是 tag；主分支 README 在下一次改版本号之前仍描述 1.0.1，更早的版本用各自 tag 中的检查器。
+BRANCH_SIGNED = {"1.0.1"}
+
+
 def release_verify_commands(version):
     # 来源证明的核对命令同样按整行白名单放行：只认本仓库、发行工作流签发与完整的版本化
     # wheel 文件名，每个平台一条；不接受通配符、额外参数或其它 gh 子命令。公开下载工作流
     # 只从 release_install_commands 取安装命令，校验命令因此单列，不混入安装命令。
     repo = PROJECT.removeprefix("https://github.com/")
+    source = "" if version in BRANCH_SIGNED else f" --source-ref refs/tags/v{version}"
     return {f"gh attestation verify milvus_lite_rust-{version}-cp310-abi3-{platform}.whl --repo {repo} "
-            f"--signer-workflow {repo}/{RELEASE_WORKFLOW}" for platform in WHEEL_PLATFORMS}
+            f"--signer-workflow {repo}/{RELEASE_WORKFLOW}{source}" for platform in WHEEL_PLATFORMS}
 
 
 def pypi_install_command(version):

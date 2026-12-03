@@ -32,7 +32,7 @@
 | [0019](decisions/0019-test-sharding.md) | 候选测试的并行编排与确定性分片 | [试点](testing/0019-pilot-acceptance.md) |
 | [0020](decisions/0020-continuous-integration.md) | 持续集成：快速层与对照层、零跳过与汇总判定、`ci-pass` / `compare-pass`、推送方式、重新计数、不纳入 CI 的候选内容；判定层不加 retry；停服路径段错误的风险接受（适用范围与停止条件见调查记录） | [试点](testing/0020-ci-pilot.md)、[停服段错误调查](testing/shutdown-segfault-investigation.md)、[工作流与固定依赖](../.github/ci/README.md) |
 | [0021](decisions/0021-release-build-in-ci.md) | 在 CI 中构建与验收发行物：冻结身份、候选结果、版本消费、来源证明、禁止签发后重跑、传输层有限重试（第 11 条）；触发、前置检查与范围已部分由 0044 取代；0013 的本地流程只作诊断 | [试点](testing/0021-release-pilot.md) |
-| [0022](decisions/0022-pre-signing-preservation-gate.md) | 签发前的候选保全门闩（已并入 0021 第 3、13、19、20 条，以 0021 为准） | [试点](testing/0022-gate-pilot.md) |
+| [0022](decisions/0022-pre-signing-preservation-gate.md) | 签发前的候选保全门闩（已由 0044 第 9 条取消） | [试点](testing/0022-gate-pilot.md) |
 | [0023](decisions/0023-aliases-rename-truncate-databases.md) | 别名、改名、清空与集合属性（A：清空与改名的私有意图与提交协议）；多数据库（B：数据库注册表、五个数据库 RPC、`db_name` 路由、属性与隔离）；锁与测试矩阵；跨数据库改名返回 UNIMPLEMENTED | [A 验收](testing/0023-a-acceptance.md)、[B 验收](testing/0023-b-acceptance.md) |
 | [0024](decisions/0024-group-by-search.md) | 分组检索的候选窗口、offset 切片、空值组与参数真值；两个不复制的 3.x 缺陷 | [验收](testing/0024-group-by-acceptance.md) |
 | [0025](decisions/0025-timestamptz-and-timezone.md) | TIMESTAMPTZ 与 `timezone` 属性：UTC 微秒值、ISO 解析与输出、时区优先级与 `fold=0`、`time_fields`、请求时区的两个校验点与错误先后、毒化整数、内置 tzdata（jiff） | [验收](testing/0025-timestamptz-acceptance.md) |
@@ -60,7 +60,7 @@
 
 ## 发行
 
-0.3.0rc3 起每个版本号的结局以[版本台账](releases/consumed-versions.json)为准。
+0.3.0rc3 至 1.0.1 每个版本号的结局以[版本台账](releases/consumed-versions.json)为准；此后已发布的版本以 GitHub Release 与来源证明为准，台账只登记签发后作废的版本与发行流程的测试版本（[0044](decisions/0044-release-and-iteration-process.md) 第 10 条）。
 
 | 版本 | 发行说明 | 候选方案 | 验收 |
 | --- | --- | --- | --- |
@@ -80,15 +80,15 @@
 | 1.0.0 | [说明](releases/1.0.0.md) | [方案](releases/1.0.0rc1-candidate-plan.md#之后的-100)（沿用 1.0.0rc1） | [验收](testing/1.0.0-acceptance.md) |
 | 1.0.1 | [说明](releases/1.0.1.md) | [方案](releases/1.0.1-candidate-plan.md) | [验收](testing/1.0.1-acceptance.md) |
 
-发行流程的命令（触发与前置检查以 [0044](decisions/0044-release-and-iteration-process.md) 第 6 条为准，其余流程与前提以 [0021](decisions/0021-release-build-in-ci.md) 为准）：
+发行流程的命令（以 [0044](decisions/0044-release-and-iteration-process.md) 为准：触发与前置检查见第 6 条，签发、发布与上传见第 9 条；构建与阶段见 [0021](decisions/0021-release-build-in-ci.md)）：
 
 | 任务 | 命令 |
 | --- | --- |
-| 正式运行（负责人在 `main` 上的版本号提交上创建并推送 tag，推送即触发；从同一 tag 手动重新触发时 `commit` 为 tag 所指提交） | `git tag -a v<版本> -m v<版本> <提交> && git push origin v<版本>`；重新触发：`gh workflow run release.yml --repo <owner/repo> --ref v<版本> -f commit=<完整 SHA> -f version=<版本>` |
-| 演练（只能从分支触发，`commit` 须是该分支的最新提交；不要求提交在 `main` 上，不核对、不消费版本） | `gh workflow run release.yml --repo <owner/repo> --ref <分支> -f commit=<完整 SHA> -f version=<版本> -f dry_run=true` |
-| 签发环境配置只读核对（第 19 条；改动 `release-signing` 后、下一次正式运行前） | `gh api repos/<owner/repo>/environments/release-signing`；`gh api repos/<owner/repo>/environments/dry-run-signing` |
-| 版本台账校验（第 3 条） | `python3 tests/release/ledger.py docs/releases/consumed-versions.json` |
-| 发布准备：核对待发布的七个附件（第 20 条；用候选冻结提交中的工具） | `python3 tests/release/release_set.py --dir <附件目录> --version <版本> --repo <owner/repo> --prepare` |
-| 发布后公开下载核验（第 20 条；只在 `main` 上触发；`source` 为 `github`、`pypi` 或 `testpypi`，见 [0042](decisions/0042-pypi-prerelease.md)） | `gh workflow run public-check.yml --repo <owner/repo> --ref main -f version=<版本> -f source=github` |
-| 上传到 PyPI / TestPyPI（[0042](decisions/0042-pypi-prerelease.md)；只在 `main` 上触发，须在对应环境审批；只接受台账为 released、冻结 tag 已纳入 PyPI 的版本，`testpypi` 不要求后者） | `gh workflow run pypi-publish.yml --repo <owner/repo> --ref main -f version=<版本> -f target=testpypi`；正式上传改为 `-f target=pypi` |
-| 签发前保全：保存候选证据集并输出审批行 / 复核已保存目录（[0022](decisions/0022-pre-signing-preservation-gate.md)；在冻结提交的干净 worktree 中运行，演练用 `--mode dry-run`） | `python3 <worktree>/tests/release/preserve.py save --mode release --repo <owner/repo> --run <运行 ID>.<attempt> --version <版本> --root <本地留存根目录>`；`python3 tests/release/preserve.py verify <保存目录>`（复核较早版本的目录时，用该版本 tag 中的工具：读取方只接受当前的候选结果格式，格式 2 自 0.8.0rc1 起、格式 3 自 0044 第 2 阶段起） |
+| 正式运行（负责人在 `main` 上的版本号提交上创建并推送 tag，推送即触发；测试全部通过后依次签发、发布 Release、公开核验、上传 PyPI，签发与上传各在环境中审批一次；从同一 tag 手动重新触发时 `commit` 为 tag 所指提交，只在签发开始之前可用） | `git tag -a v<版本> -m v<版本> <提交> && git push origin v<版本>`；重新触发：`gh workflow run release.yml --repo <owner/repo> --ref v<版本> -f commit=<完整 SHA> -f version=<版本>` |
+| 签发之后某个 job 失败（发布、公开核验或上传）：只重跑失败的 job，各 job 从已有状态接续；不得整体重跑 | `gh run rerun <运行 ID> --failed --repo <owner/repo>` |
+| 演练（只能从分支触发，`commit` 须是该分支的最新提交；不要求提交在 `main` 上，不核对、不消费版本，不建 Release、不上传） | `gh workflow run release.yml --repo <owner/repo> --ref <分支> -f commit=<完整 SHA> -f version=<版本> -f dry_run=true` |
+| 签发环境配置只读核对（改动 `release-signing` 后、下一次正式运行前） | `gh api repos/<owner/repo>/environments/release-signing`；`gh api repos/<owner/repo>/environments/dry-run-signing` |
+| 版本台账校验（只登记签发后作废的版本与发行流程的测试版本，0044 第 10 条） | `python3 tests/release/ledger.py docs/releases/consumed-versions.json` |
+| 核对一组 Release 附件（七个文件、候选结果与来源证明，正式运行中 attest、release 与 public-github 都执行；复核较早版本时用该版本 tag 中的工具） | `python3 tests/release/release_set.py --dir <附件目录> --version <版本> --repo <owner/repo>` |
+| 发布后再次公开下载核验（正式运行已核验一次；只在 `main` 上触发；`source` 为 `github`、`pypi` 或 `testpypi`，见 [0042](decisions/0042-pypi-prerelease.md)） | `gh workflow run public-check.yml --repo <owner/repo> --ref main -f version=<版本> -f source=github` |
+| 上传 PyPI / TestPyPI 的恢复入口（正式运行的 `pypi` job 已无法重跑时使用，守卫与它相同；只在 `main` 上触发，须在对应环境审批；测试版本只能上传 `testpypi`） | `gh workflow run pypi-publish.yml --repo <owner/repo> --ref main -f version=<版本> -f target=pypi` |

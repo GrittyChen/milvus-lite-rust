@@ -14,7 +14,7 @@
 
 重构基线已定：**以 3.x 为基础，不以 2.5.1（C++）为基础**。3.x 的性能损失主要来自 Python 实现，架构内只有一处需要修正的设计；2.5.1 反而有冷启动全量重放、索引不落盘等架构级瓶颈；决策、数据与由此得出的实现约束见 [0001-重构基线选择](docs/decisions/0001-refactor-baseline.md)。
 
-仓库结构：README / LICENSE（Apache-2.0）、文档（[docs/](docs/)：设计决策、验收与调查记录、发行文档，入口为 [docs/README.md](docs/README.md)）、代码（[crates/](crates/)）、测试（[tests/](tests/)）与基准（[benchmarks/](benchmarks/)）。各切片的进展以对应决策文档开头的「状态」与验收记录为准，各版本以[版本台账](docs/releases/consumed-versions.json)与候选及发布验收记录为准，本文不记录进展。版本从 GitHub Release 分发，自 0.9.0rc2 起同时上传 PyPI（[0042](docs/decisions/0042-pypi-prerelease.md)），各版本是否已上传以该版本的验收记录为准；1.0.0 是第一个正式版本，此前的版本都是预发布。自 1.0.0 起按 [0043 版本与兼容承诺](docs/decisions/0043-version-and-compatibility-commitments.md)执行。新增设计决策时在 [docs/README.md](docs/README.md) 的索引加一行；新增 module、依赖或常用命令时同步更新本文的[架构地图](#架构地图跨文件心智)、[技术栈](#技术栈)与[常用命令](#常用命令)；专项命令写进所在目录的 README。
+仓库结构：README / LICENSE（Apache-2.0）、文档（[docs/](docs/)：设计决策、验收与调查记录、发行文档，入口为 [docs/README.md](docs/README.md)）、代码（[crates/](crates/)）、测试（[tests/](tests/)）与基准（[benchmarks/](benchmarks/)）。各切片的进展以对应决策文档开头的「状态」与验收记录为准，各版本以 GitHub Release、来源证明与验收记录为准（[版本台账](docs/releases/consumed-versions.json)只登记作废版本与测试版本，1.0.1 及以前的结局见台账），本文不记录进展。版本从 GitHub Release 分发，自 0.9.0rc2 起同时上传 PyPI（[0042](docs/decisions/0042-pypi-prerelease.md)），各版本是否已上传以该版本的验收记录为准；1.0.0 是第一个正式版本，此前的版本都是预发布。自 1.0.0 起按 [0043 版本与兼容承诺](docs/decisions/0043-version-and-compatibility-commitments.md)执行。新增设计决策时在 [docs/README.md](docs/README.md) 的索引加一行；新增 module、依赖或常用命令时同步更新本文的[架构地图](#架构地图跨文件心智)、[技术栈](#技术栈)与[常用命令](#常用命令)；专项命令写进所在目录的 README。
 
 ## 核心业务术语
 
@@ -138,7 +138,7 @@ pymilvus ──server_manager──▶ adapter/grpc ──▶ db（多 collectio
 | 升级矩阵：各已发布版本写出的数据目录由新版本打开、核对并继续使用（0043 采纳前事项 1；本地执行，工作目录在仓库外） | `python tests/upgrade/upgrade_matrix.py prepare` / `run` / `container`，用法与判据见 [升级矩阵 README](tests/upgrade/README.md) |
 | 平台验收：Linux PID 1 与命名卷 LOCK、容器 LOCK 与 strace、已安装产物联合冒烟、Windows 准备检查 | [tests/platform/README.md](tests/platform/README.md) |
 | 兼容性调查与参照真值（固定样本统计、schema 真值、分区与 Query iterator、partition key；离线显式执行，不进入默认测试） | [tests/compatibility_audit/README.md](tests/compatibility_audit/README.md) |
-| 发行工作流的演练与正式运行、台账、发布准备、公开核验与签发前保全 | [docs/README.md「发行」](docs/README.md#发行) |
+| 发行工作流的演练与正式运行、签发后的发布与上传、台账、公开核验 | [docs/README.md「发行」](docs/README.md#发行) |
 
 pymilvus 两条线都要测。2.6.x 线用单独的 venv 安装构建出的 wheel，再运行同一套用例（在仓库外的目录执行，避免从源码目录导入）：
 

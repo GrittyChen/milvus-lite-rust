@@ -351,18 +351,6 @@ def test_ledger_fails_closed(data):
         ledger.loads(data)
 
 
-def test_ledger_preparable():
-    entries = {"1.0.0": entry("1.0.0", outcome="candidate")}
-    ledger.check_preparable({}, "1.0.0", {"id": 5, "attempt": 1})
-    ledger.check_preparable(entries, "1.0.0", {"id": 5, "attempt": 1})
-    for run in ({"id": 6, "attempt": 1}, {"id": 5, "attempt": 2}):
-        with pytest.raises(c.CandidateError, match="ledger records run"):
-            ledger.check_preparable(entries, "1.0.0", run)
-    for outcome in ("released", "abandoned", "signing-failed"):
-        with pytest.raises(c.CandidateError, match="outcome"):
-            ledger.check_preparable({"1.0.0": entry("1.0.0", outcome=outcome)}, "1.0.0", {"id": 5, "attempt": 1})
-
-
 def test_repository_ledger_is_valid():
     root = Path(__file__).resolve().parents[2]
     assert ledger.main([str(root / "docs/releases/consumed-versions.json")]) == 0
