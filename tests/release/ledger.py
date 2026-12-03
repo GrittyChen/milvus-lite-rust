@@ -1,6 +1,7 @@
-"""版本台账 docs/releases/consumed-versions.json 的严格读取（0021 第 3 条）。
+"""版本台账 docs/releases/consumed-versions.json 的严格读取（0021 第 3 条，0044 第 10 条）。
 
-凡正式签发步骤开始过的运行都登记在台账中；读取或校验失败一律拒绝，不当作空台账。
+1.0.1 及以前，凡正式签发步骤开始过的运行都登记在台账中；0044 起只登记签发开始后作废的版本与发行流程的测试版本。
+读取或校验失败一律拒绝，不当作空台账。
 结局：candidate 为已签发、待发布决定；released、abandoned、signing-failed 为最终结局。
 """
 

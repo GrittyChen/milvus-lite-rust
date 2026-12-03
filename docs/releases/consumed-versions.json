@@ -84,6 +84,12 @@
       "run_id": 46865258439,
       "run_attempt": 1,
       "outcome": "released"
+    },
+    {
+      "version": "0.0.2rc1",
+      "run_id": 47177546924,
+      "run_attempt": 1,
+      "outcome": "released"
     }
   ]
 }

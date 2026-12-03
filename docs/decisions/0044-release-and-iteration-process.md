@@ -1,6 +1,6 @@
 # 0044：日常迭代与发版流程
 
-- 状态：方案已定（2026-12-03，经两轮独立复审），按「迁移」四个阶段实施，第 1、2、3 阶段已实施；实施完成前现行的 0020、0021、0022、0039、0042 照旧执行。负责人确认：签发与 PyPI 各审批一次；tag 规则、环境部署策略与 PyPI 可信发布者由负责人操作；推送仍逐次授权。
+- 状态：方案已定（2026-12-03，经两轮独立复审），按「迁移」四个阶段实施，四个阶段均已实施（2026-12-04，第 4 阶段以测试版本 `0.0.2rc1` 走通完整链路；中途取消没有落在上传过程中，远端只实测了已发布之后的续跑，见[迁移验收记录](../testing/0044-migration-acceptance.md)）；此后的版本按本文执行。负责人确认：签发与 PyPI 各审批一次；tag 规则、环境部署策略与 PyPI 可信发布者由负责人操作；推送仍逐次授权。
 - 日期：2026-12-03。
 - 依据：[1.0.1 候选方案](../releases/1.0.1-candidate-plan.md)与[验收记录](../testing/1.0.1-acceptance.md)（含执行偏差与发布阶段）；[0020](0020-continuous-integration.md)、[0021](0021-release-build-in-ci.md)、[0022](0022-pre-signing-preservation-gate.md)、[0039](0039-release-speedup.md)、[0042](0042-pypi-prerelease.md)、[0043](0043-version-and-compatibility-commitments.md)。
 
