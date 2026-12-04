@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
+#[cfg(test)]
+mod filter_parallel_tests;
 mod partition_key;
 
 use crate::compute::Compute;
@@ -1390,7 +1392,7 @@ impl ReadSnapshot {
             };
             // 3.x 编译过滤后才处理 topk<=0，但此时不会进入数据求值或数值转换。
             let chunks = if take > 0 {
-                self.filtered_chunks_compiled(predicate.as_ref())?
+                self.filtered_chunks_compiled(predicate.as_ref(), Filtering::service(compute))?
             } else {
                 std::borrow::Cow::Borrowed(self.chunks.as_slice())
             };
@@ -1728,27 +1730,29 @@ impl ReadSnapshot {
     fn filtered_chunks_parsed(
         &self,
         parsed: &crate::filter::ParsedFilter,
+        filtering: Filtering<'_>,
     ) -> Result<std::borrow::Cow<'_, [Chunk]>> {
         let predicate = crate::filter::Predicate::from_parsed(parsed, &self.schema)?;
         // 只有空表达式可直接借用块表；通用布尔树也可能没有旧 Term。
         if parsed.is_empty() {
             return Ok(std::borrow::Cow::Borrowed(&self.chunks));
         }
-        self.filtered_chunks_compiled(Some(&predicate))
+        self.filtered_chunks_compiled(Some(&predicate), filtering)
     }
 
     fn filtered_chunks_compiled(
         &self,
         predicate: Option<&crate::filter::Predicate>,
+        filtering: Filtering<'_>,
     ) -> Result<std::borrow::Cow<'_, [Chunk]>> {
         let Some(predicate) = predicate else {
             return Ok(std::borrow::Cow::Borrowed(&self.chunks));
         };
-        let mut chunks = self.chunks.clone();
-        for range in source_ranges(&chunks) {
-            filter_source(&mut chunks[range], predicate)?;
-        }
-        Ok(std::borrow::Cow::Owned(chunks))
+        Ok(std::borrow::Cow::Owned(filter_chunks(
+            &self.chunks,
+            predicate,
+            filtering,
+        )?))
     }
 
     pub fn count_filtered(&self, expr: &str) -> Result<usize> {
@@ -1756,9 +1760,28 @@ impl ReadSnapshot {
         self.count_filtered_parsed(&crate::filter::ParsedFilter::parse(expr)?)
     }
 
+    /// 串行求值过滤；服务路径用 [`Self::count_filtered_parallel`]。
     pub fn count_filtered_parsed(&self, parsed: &crate::filter::ParsedFilter) -> Result<usize> {
         self.require_loaded()?;
-        let chunks = self.filtered_chunks_parsed(parsed)?;
+        self.count_filtered_with(parsed, Filtering::Serial)
+    }
+
+    /// 与 [`Self::count_filtered_parsed`] 结果与报错相同，过滤经计算池并行（0045）。
+    pub fn count_filtered_parallel(
+        &self,
+        parsed: &crate::filter::ParsedFilter,
+        compute: &Compute,
+    ) -> Result<usize> {
+        self.require_loaded()?;
+        self.count_filtered_with(parsed, Filtering::service(compute))
+    }
+
+    fn count_filtered_with(
+        &self,
+        parsed: &crate::filter::ParsedFilter,
+        filtering: Filtering<'_>,
+    ) -> Result<usize> {
+        let chunks = self.filtered_chunks_parsed(parsed, filtering)?;
         Ok(chunks.iter().map(|chunk| chunk.live.count_live()).sum())
     }
 
@@ -1778,6 +1801,7 @@ impl ReadSnapshot {
         )
     }
 
+    /// 串行求值过滤；服务路径用 [`Self::query_parallel`]。
     pub fn query_parsed(
         &self,
         parsed: &crate::filter::ParsedFilter,
@@ -1786,7 +1810,28 @@ impl ReadSnapshot {
         offset: i64,
     ) -> Result<QueryResult> {
         self.require_loaded()?;
-        self.query_loaded(parsed, output_fields, limit, offset, false)
+        self.query_loaded(
+            parsed,
+            output_fields,
+            limit,
+            offset,
+            false,
+            Filtering::Serial,
+        )
+    }
+
+    /// 与 [`Self::query_parsed`] 结果与报错相同，过滤经计算池并行（0045）。
+    pub fn query_parallel(
+        &self,
+        parsed: &crate::filter::ParsedFilter,
+        output_fields: &[String],
+        limit: Option<i64>,
+        offset: i64,
+        compute: &Compute,
+    ) -> Result<QueryResult> {
+        self.require_loaded()?;
+        let filtering = Filtering::service(compute);
+        self.query_loaded(parsed, output_fields, limit, offset, false, filtering)
     }
 
     /// iterator 每次请求在自己的读快照上按主键排序；跨请求续读条件由客户端提供。
@@ -1798,11 +1843,36 @@ impl ReadSnapshot {
         offset: i64,
     ) -> Result<QueryResult> {
         self.require_loaded()?;
-        self.query_loaded(parsed, output_fields, limit, offset, true)
+        self.query_loaded(
+            parsed,
+            output_fields,
+            limit,
+            offset,
+            true,
+            Filtering::Serial,
+        )
+    }
+
+    /// 与 [`Self::query_ordered_parsed`] 结果与报错相同，过滤经计算池并行（0045）。
+    pub fn query_ordered_parallel(
+        &self,
+        parsed: &crate::filter::ParsedFilter,
+        output_fields: &[String],
+        limit: Option<i64>,
+        offset: i64,
+        compute: &Compute,
+    ) -> Result<QueryResult> {
+        self.require_loaded()?;
+        let filtering = Filtering::service(compute);
+        self.query_loaded(parsed, output_fields, limit, offset, true, filtering)
     }
 
     /// Delete 不要求 load；只在自己的不可变视图上绕过 load 检查，不临时改动共享状态。
-    pub(crate) fn query_for_delete(&self, parsed: &crate::filter::ParsedFilter) -> Result<Vec<Pk>> {
+    pub(crate) fn query_for_delete(
+        &self,
+        parsed: &crate::filter::ParsedFilter,
+        compute: &Compute,
+    ) -> Result<Vec<Pk>> {
         if self.deleted {
             return Err(EngineError::CollectionNotFound(self.name.clone()));
         }
@@ -1812,7 +1882,11 @@ impl ReadSnapshot {
             ));
         }
         let pk = self.schema.fields[self.pk_pos].name.clone();
-        Ok(self.query_loaded(parsed, &[pk], None, 0, false)?.rows.pks)
+        let filtering = Filtering::service(compute);
+        Ok(self
+            .query_loaded(parsed, &[pk], None, 0, false, filtering)?
+            .rows
+            .pks)
     }
 
     fn query_loaded(
@@ -1822,8 +1896,9 @@ impl ReadSnapshot {
         limit: Option<i64>,
         offset: i64,
         order_by_pk: bool,
+        filtering: Filtering<'_>,
     ) -> Result<QueryResult> {
-        let chunks = self.filtered_chunks_parsed(parsed)?;
+        let chunks = self.filtered_chunks_parsed(parsed, filtering)?;
         let projection = Projection::new(&self.schema, output_fields, ApiKind::Query);
         // 3.x 在追加第一条后才判断 effective_limit，故 0 / 负 limit 也可能保留一条。
         let end = limit.map(|limit| {
@@ -2184,6 +2259,196 @@ fn source_ranges(chunks: &[Chunk]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// 在快照块表的副本上求值过滤，返回清掉不匹配行有效位的块表。
+fn filter_chunks(
+    snapshot: &[Chunk],
+    predicate: &crate::filter::Predicate,
+    filtering: Filtering<'_>,
+) -> Result<Vec<Chunk>> {
+    let mut chunks = snapshot.to_vec();
+    if let Filtering::Parallel(compute, grain) = filtering {
+        match filter_parallel(&mut chunks, predicate, compute, grain) {
+            Batch::Adopted => return Ok(chunks),
+            Batch::NotTried => {}
+            // 并行时可能已改动部分块的有效位，串行路径从快照重新开始。
+            Batch::Failed => chunks = snapshot.to_vec(),
+        }
+    }
+    for range in source_ranges(&chunks) {
+        filter_source(&mut chunks[range], predicate)?;
+    }
+    Ok(chunks)
+}
+
+/// 过滤求值的执行方式（0045）。
+#[derive(Clone, Copy)]
+enum Filtering<'a> {
+    /// 逐源 [`filter_source`]：串行入口，也是并行出错时的重跑路径与对拍基准。
+    Serial,
+    Parallel(&'a Compute, FilterGrain),
+}
+
+impl<'a> Filtering<'a> {
+    fn service(compute: &'a Compute) -> Self {
+        Self::Parallel(compute, FilterGrain::SERVICE)
+    }
+}
+
+/// 块级并行的粒度。叶子任务的行数取 `max(min_leaf_rows, ⌈可并行行数 / (线程数 × leaves_per_thread)⌉)`：
+/// 每个请求压进计算池的叶子数随线程数封顶、不随数据量增长：并发过滤时检索的叶子排在过滤叶子之后，
+/// 叶子越多检索 p99 越高（标定见 0045）。可并行的行数低于 `min_rows` 或叶子少于 `min_leaves` 时不走批量入口，直接串行。
+#[derive(Debug, Clone, Copy)]
+struct FilterGrain {
+    leaves_per_thread: usize,
+    min_leaf_rows: usize,
+    min_rows: usize,
+    min_leaves: usize,
+}
+
+impl FilterGrain {
+    #[cfg(not(feature = "filter-parallel-test"))]
+    const SERVICE: Self = Self {
+        leaves_per_thread: 2,
+        min_leaf_rows: 2048,
+        min_rows: 16384,
+        min_leaves: 2,
+    };
+    /// 端到端与差分用例的数据量都低于生产门槛；测试构建取最小粒度（每块一个叶子），单个叶子也走批量
+    /// 入口（在调用线程上执行），使打包、写回与出错重跑都被走到。
+    #[cfg(feature = "filter-parallel-test")]
+    const SERVICE: Self = Self {
+        leaves_per_thread: usize::MAX,
+        min_leaf_rows: 1,
+        min_rows: 0,
+        min_leaves: 1,
+    };
+
+    fn leaf_rows(&self, total: usize, threads: usize) -> usize {
+        let leaves = threads.saturating_mul(self.leaves_per_thread).max(1);
+        total.div_ceil(leaves).max(self.min_leaf_rows)
+    }
+}
+
+enum Batch {
+    /// 结果已写入块表。
+    Adopted,
+    /// 未改动块表，由串行路径求值。
+    NotTried,
+    /// 有失败，块表可能已部分改动，须从快照重新串行求值。
+    Failed,
+}
+
+/// 叶子任务：按块序相邻的若干块（`tasks` 的一段），各自的按块结果。
+struct FilterLeaf {
+    tasks: std::ops::Range<usize>,
+    masks: Option<Vec<SourceBits>>,
+}
+
+/// 批量入口的分工：可逐块求值的源中有存活行的块（`tasks`，按块序）、走整源路线的源（`whole`，按源序）、
+/// 把 `tasks` 切成相邻区间的叶子，以及叶子覆盖的总行数。
+#[derive(Debug)]
+struct FilterPlan {
+    tasks: Vec<usize>,
+    whole: Vec<std::ops::Range<usize>>,
+    leaves: Vec<std::ops::Range<usize>>,
+    total: usize,
+}
+
+fn plan_leaves(
+    chunks: &[Chunk],
+    chunk_local: bool,
+    grain: FilterGrain,
+    threads: usize,
+) -> FilterPlan {
+    let mut tasks = Vec::new();
+    let mut whole = Vec::new();
+    for range in source_ranges(chunks) {
+        let (live, rows) = chunks[range.clone()]
+            .iter()
+            .fold((0, 0), |(live, rows), chunk| {
+                (live + chunk.live.count_live(), rows + chunk.live.len)
+            });
+        if chunk_local && live * 2 >= rows {
+            tasks.extend(range.filter(|&i| chunks[i].live.any_live()));
+        } else {
+            whole.push(range);
+        }
+    }
+    let total: usize = tasks.iter().map(|&i| chunks[i].live.len).sum();
+    let leaf_rows = grain.leaf_rows(total, threads);
+    let mut leaves = Vec::new();
+    let (mut start, mut rows) = (0, 0);
+    for (end, &i) in tasks.iter().enumerate() {
+        rows += chunks[i].live.len;
+        if rows >= leaf_rows {
+            leaves.push(start..end + 1);
+            (start, rows) = (end + 1, 0);
+        }
+    }
+    if start < tasks.len() {
+        leaves.push(start..tasks.len());
+    }
+    FilterPlan {
+        tasks,
+        whole,
+        leaves,
+        total,
+    }
+}
+
+/// 按块路线的块级并行（0045 第 1 步）。可逐块求值的源（谓词为 `chunk_local`、存活行不少于一半）中
+/// 有存活行的块跨源平铺、打包成叶子，一次 `for_each`；其余源在调用线程上按源序走整源路线。按块结果与
+/// 整源求值在成功时逐位相同，但报错的文案与先后取决于串行的遍历顺序与按块失败后的整源回落，
+/// 因此任何失败（含整源路线的源出错）都不返回错误，由调用方整体回到串行路径重跑。
+fn filter_parallel(
+    chunks: &mut [Chunk],
+    predicate: &crate::filter::Predicate,
+    compute: &Compute,
+    grain: FilterGrain,
+) -> Batch {
+    if !predicate.requires_source_rows() {
+        return Batch::NotTried;
+    }
+    let plan = plan_leaves(chunks, predicate.chunk_local(), grain, compute.threads());
+    if plan.total < grain.min_rows || plan.leaves.len() < grain.min_leaves.max(1) {
+        return Batch::NotTried;
+    }
+    let FilterPlan {
+        tasks,
+        whole,
+        leaves,
+        ..
+    } = plan;
+    let mut leaves: Vec<FilterLeaf> = leaves
+        .into_iter()
+        .map(|tasks| FilterLeaf { tasks, masks: None })
+        .collect();
+    {
+        let chunks: &[Chunk] = chunks;
+        let tasks = &tasks;
+        compute.for_each(&mut leaves, |leaf| {
+            leaf.masks = tasks[leaf.tasks.clone()]
+                .iter()
+                .map(|&i| predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live))
+                .collect();
+        });
+    }
+    for leaf in leaves {
+        let Some(masks) = leaf.masks else {
+            return Batch::Failed;
+        };
+        for (&i, mask) in tasks[leaf.tasks].iter().zip(masks) {
+            chunks[i].live = mask;
+        }
+    }
+    for range in whole {
+        if filter_whole_source(&mut chunks[range], predicate).is_err() {
+            return Batch::Failed;
+        }
+    }
+    Batch::Adopted
+}
+
 /// 对一个数据源的块求值过滤，清掉不匹配行的有效位。需要源内全部行的表达式按 3.x 对整个
 /// segment / memtable 推断类型，其余逐块列式求值。
 fn filter_source(chunks: &mut [Chunk], predicate: &crate::filter::Predicate) -> Result<()> {
@@ -2219,6 +2484,11 @@ fn filter_source(chunks: &mut [Chunk], predicate: &crate::filter::Predicate) -> 
         }
         return Ok(());
     }
+    filter_whole_source(chunks, predicate)
+}
+
+/// 整源路线：按 3.x 的遍历先后收集源内存活行，对整个源推断与求值。
+fn filter_whole_source(chunks: &mut [Chunk], predicate: &crate::filter::Predicate) -> Result<()> {
     let locations = ordered_live_rows(chunks);
     let matching = {
         let rows = dynamic_rows(chunks, &locations);

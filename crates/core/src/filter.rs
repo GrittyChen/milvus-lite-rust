@@ -10,7 +10,7 @@ mod python_num;
 pub(crate) mod temporal;
 mod tree;
 #[cfg(test)]
-mod tree_tests;
+pub(crate) mod tree_tests;
 pub(crate) mod unicode;
 pub(crate) use dynamic::DynamicRow;
 pub(crate) use eval::Predicate;

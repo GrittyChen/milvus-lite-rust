@@ -102,12 +102,13 @@ jobs:
           # sudo 默认把 RLIMIT_CORE 设为 0，经 CRASH_SUDO 恢复，崩溃时才能留下 core（见 .github/ci/crash_capture.sh）。
           "${CRASH_SUDO[@]}" "$bin" permissions:: 2>&1 | tee "$RUNNER_TEMP/rust-root.log"
           python3 .github/ci/rust_results.py "$RUNNER_TEMP/rust-root.log" 4
+      # 过滤并行的最小粒度（0045）与 FI 同是隔离构建，并入这一次编译：默认测试走生产粒度，这里走最小粒度。
       - name: Clippy（完整 FI）
-        run: cargo clippy --workspace --all-targets --features milvus-lite-py/fault-injection --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --features milvus-lite-py/fault-injection,milvus-lite-py/filter-parallel-test --locked -- -D warnings
       - name: 测试（完整 FI）
         run: |
           . .github/ci/crash_capture.sh
-          cargo test --workspace --features milvus-lite-py/fault-injection --locked 2>&1 | tee "$RUNNER_TEMP/rust-fi.log"
+          cargo test --workspace --features milvus-lite-py/fault-injection,milvus-lite-py/filter-parallel-test --locked 2>&1 | tee "$RUNNER_TEMP/rust-fi.log"
           python3 .github/ci/rust_results.py "$RUNNER_TEMP/rust-fi.log"
       - name: 崩溃现场
         # 只在失败时运行：打出崩溃进程的原生调用栈（见 .github/ci/crash_report.py），不改变 job 结论；

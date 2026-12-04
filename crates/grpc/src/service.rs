@@ -701,7 +701,12 @@ impl Service for MilvusService {
         let req = request.into_inner();
         self.run(Branch::Engine, move |db| {
             let handle = db.collection(&database, &req.collection_name)?;
-            query::query(&handle, &|| db.database_timezone(&database), req)
+            query::query(
+                &handle,
+                &|| db.database_timezone(&database),
+                db.compute(),
+                req,
+            )
         })
         .await
     }

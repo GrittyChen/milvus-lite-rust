@@ -1171,112 +1171,113 @@ fn only_columnar_trees_over_schema_columns_are_chunk_local() {
     }
 }
 
-/// 同源多块上的按块入口：随机布尔树（比较、算术含除法、in / not in、like、is null、时间戳与区间，and / or /
-/// not 嵌套）配 3 个块（0 / 1 / 5 / 64 / 70 行、随机存活位图、可空列），数据含各整数宽度的极值、±2^53 附近、
-/// float32 / double 的 NaN、inf、-0 与时间戳极值。各块都成功时，整源路径在同一批存活行上必须成功且逐行相同；
-/// 任何一块失败都回到整源路径，不在此比较。
-#[test]
-fn chunk_entry_matches_source_rows_on_random_multi_chunk_sources() {
-    struct Rng(u64);
-    impl Rng {
-        fn below(&mut self, n: u64) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0 % n
-        }
-        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
-            &xs[self.below(xs.len() as u64) as usize]
+// 随机表达式与随机块，集合层的并行过滤对拍（0045）也用它们。
+
+pub(crate) struct Rng(pub(crate) u64);
+impl Rng {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    pub(crate) fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len() as u64) as usize]
+    }
+}
+const NUMS: [&str; 6] = ["a", "b", "c", "d", "f", "g"];
+const INTS: [&str; 15] = [
+    "0",
+    "1",
+    "-1",
+    "2",
+    "127",
+    "128",
+    "-129",
+    "32768",
+    "2147483648",
+    "16777216",
+    "16777217",
+    "9007199254740992",
+    "9007199254740993",
+    "9223372036854775807",
+    "5",
+];
+const FLOATS: [&str; 9] = [
+    "0.5",
+    "1.0",
+    "-2.5",
+    "1e300",
+    "16777217.0",
+    "3.0",
+    "127.0",
+    "128.0",
+    "9007199254740993.0",
+];
+fn num(rng: &mut Rng, depth: u32) -> String {
+    match rng.below(if depth == 0 { 3 } else { 5 }) {
+        0 => rng.pick(&NUMS).to_string(),
+        1 => rng.pick(&INTS).to_string(),
+        2 => rng.pick(&FLOATS).to_string(),
+        _ => {
+            let op = rng.pick(&["+", "-", "*", "/"]).to_string();
+            format!("({} {op} {})", num(rng, depth - 1), num(rng, depth - 1))
         }
     }
-    const NUMS: [&str; 6] = ["a", "b", "c", "d", "f", "g"];
-    const INTS: [&str; 15] = [
-        "0",
-        "1",
-        "-1",
-        "2",
-        "127",
-        "128",
-        "-129",
-        "32768",
-        "2147483648",
-        "16777216",
-        "16777217",
-        "9007199254740992",
-        "9007199254740993",
-        "9223372036854775807",
-        "5",
-    ];
-    const FLOATS: [&str; 9] = [
-        "0.5",
-        "1.0",
-        "-2.5",
-        "1e300",
-        "16777217.0",
-        "3.0",
-        "127.0",
-        "128.0",
-        "9007199254740993.0",
-    ];
-    fn num(rng: &mut Rng, depth: u32) -> String {
-        match rng.below(if depth == 0 { 3 } else { 5 }) {
-            0 => rng.pick(&NUMS).to_string(),
-            1 => rng.pick(&INTS).to_string(),
-            2 => rng.pick(&FLOATS).to_string(),
-            _ => {
-                let op = rng.pick(&["+", "-", "*", "/"]).to_string();
-                format!("({} {op} {})", num(rng, depth - 1), num(rng, depth - 1))
-            }
+}
+/// 随机布尔树：比较、算术含除法、in / not in、like、is null、时间戳与区间，and / or / not 嵌套，
+/// 引用 [`random_schema`] 的列。
+pub(crate) fn boolean(rng: &mut Rng, depth: u32) -> String {
+    match rng.below(if depth == 0 { 8 } else { 11 }) {
+        0..=2 => {
+            let op = rng.pick(&["==", "!=", "<", "<=", ">", ">="]).to_string();
+            format!("{} {op} {}", num(rng, 2), num(rng, 2))
         }
-    }
-    fn boolean(rng: &mut Rng, depth: u32) -> String {
-        match rng.below(if depth == 0 { 8 } else { 11 }) {
-            0..=2 => {
-                let op = rng.pick(&["==", "!=", "<", "<=", ">", ">="]).to_string();
-                format!("{} {op} {}", num(rng, 2), num(rng, 2))
-            }
-            3 => {
-                let field = rng.pick(&NUMS).to_string();
-                let list: Vec<String> = (0..1 + rng.below(3))
-                    .map(|_| {
-                        if rng.below(3) == 0 {
-                            rng.pick(&FLOATS).to_string()
-                        } else {
-                            rng.pick(&INTS).to_string()
-                        }
-                    })
-                    .collect();
-                let op = rng.pick(&["in", "not in"]).to_string();
-                format!("{field} {op} [{}]", list.join(", "))
-            }
-            4 => {
-                let field = rng.pick(&["a", "d", "f", "s", "ts", "flag"]).to_string();
-                format!("{field} is {}null", rng.pick(&["", "not "]))
-            }
-            5 => format!("s like \"{}\"", rng.pick(&["n1%", "%3", "n_", "%"])),
-            6 => format!(
-                "ts {} ISO '{}'",
-                rng.pick(&[">", "<", "=="]),
-                rng.pick(&["2020-01-01T00:00:00Z", "2025-01-01T00:00:00Z"])
-            ),
-            7 => format!(
-                "ts {} INTERVAL 'P1D' {} ISO '2025-01-01T00:00:00Z'",
-                rng.pick(&["+", "-"]),
-                rng.pick(&[">", "<"])
-            ),
-            8 => format!(
-                "({} and {})",
-                boolean(rng, depth - 1),
-                boolean(rng, depth - 1)
-            ),
-            9 => format!(
-                "({} or {})",
-                boolean(rng, depth - 1),
-                boolean(rng, depth - 1)
-            ),
-            _ => format!("not ({})", boolean(rng, depth - 1)),
+        3 => {
+            let field = rng.pick(&NUMS).to_string();
+            let list: Vec<String> = (0..1 + rng.below(3))
+                .map(|_| {
+                    if rng.below(3) == 0 {
+                        rng.pick(&FLOATS).to_string()
+                    } else {
+                        rng.pick(&INTS).to_string()
+                    }
+                })
+                .collect();
+            let op = rng.pick(&["in", "not in"]).to_string();
+            format!("{field} {op} [{}]", list.join(", "))
         }
+        4 => {
+            let field = rng.pick(&["a", "d", "f", "s", "ts", "flag"]).to_string();
+            format!("{field} is {}null", rng.pick(&["", "not "]))
+        }
+        5 => format!("s like \"{}\"", rng.pick(&["n1%", "%3", "n_", "%"])),
+        6 => format!(
+            "ts {} ISO '{}'",
+            rng.pick(&[">", "<", "=="]),
+            rng.pick(&["2020-01-01T00:00:00Z", "2025-01-01T00:00:00Z"])
+        ),
+        7 => format!(
+            "ts {} INTERVAL 'P1D' {} ISO '2025-01-01T00:00:00Z'",
+            rng.pick(&["+", "-"]),
+            rng.pick(&[">", "<"])
+        ),
+        8 => format!(
+            "({} and {})",
+            boolean(rng, depth - 1),
+            boolean(rng, depth - 1)
+        ),
+        9 => format!(
+            "({} or {})",
+            boolean(rng, depth - 1),
+            boolean(rng, depth - 1)
+        ),
+        _ => format!("not ({})", boolean(rng, depth - 1)),
     }
+}
+
+/// [`boolean`] 引用的全部列，都可空。
+pub(crate) fn random_schema() -> CollectionSchema {
     let nullable = |name: &str, data_type: DataType| FieldSchema {
         nullable: true,
         ..FieldSchema::new(name, data_type)
@@ -1287,7 +1288,7 @@ fn chunk_entry_matches_source_rows_on_random_multi_chunk_sources() {
     vector.dim = Some(1);
     let mut s = nullable("s", DataType::VarChar);
     s.max_length = Some(16);
-    let schema = CollectionSchema {
+    CollectionSchema {
         functions: Vec::new(),
         fields: vec![
             id,
@@ -1304,7 +1305,123 @@ fn chunk_entry_matches_source_rows_on_random_multi_chunk_sources() {
         ],
         enable_dynamic_field: false,
         properties: vec![],
-    };
+    }
+}
+
+/// [`random_schema`] 的一个 `n` 行块：各整数宽度的极值、±2^53 附近、float32 / double 的 NaN、inf、-0、
+/// 时间戳极值，约五分之一为 null。
+pub(crate) fn random_columns(rng: &mut Rng, n: usize) -> Vec<ColumnData> {
+    let valid = |rng: &mut Rng| (0..n).map(|_| rng.below(5) != 0).collect::<Vec<_>>();
+    let column = |values: ColumnData, rng: &mut Rng| values.with_validity(&valid(rng));
+    let a = ColumnData::Int8(
+        (0..n)
+            .map(|_| *rng.pick(&[i8::MIN, -1, 0, 1, 127, 5]))
+            .collect(),
+    );
+    let b = ColumnData::Int16(
+        (0..n)
+            .map(|_| *rng.pick(&[i16::MIN, -1, 0, 1, i16::MAX, 5]))
+            .collect(),
+    );
+    let c = ColumnData::Int32(
+        (0..n)
+            .map(|_| *rng.pick(&[i32::MIN, -1, 0, 1, i32::MAX, 5, 16_777_217]))
+            .collect(),
+    );
+    let d = ColumnData::Int64(
+        (0..n)
+            .map(|_| {
+                *rng.pick(&[
+                    i64::MIN,
+                    -1,
+                    0,
+                    1,
+                    i64::MAX,
+                    5,
+                    9_007_199_254_740_993,
+                    9_007_199_254_740_992,
+                    -9_007_199_254_740_993,
+                ])
+            })
+            .collect(),
+    );
+    let f = ColumnData::Float(
+        (0..n)
+            .map(|_| {
+                *rng.pick(&[
+                    0.0,
+                    -0.0,
+                    0.5,
+                    16_777_216.0,
+                    f32::NAN,
+                    f32::INFINITY,
+                    3.0,
+                    127.0,
+                    -2.5,
+                ])
+            })
+            .collect(),
+    );
+    let g = ColumnData::Double(
+        (0..n)
+            .map(|_| {
+                *rng.pick(&[
+                    0.0,
+                    0.5,
+                    1e300,
+                    f64::NAN,
+                    f64::NEG_INFINITY,
+                    3.0,
+                    128.0,
+                    9_007_199_254_740_992.0,
+                ])
+            })
+            .collect(),
+    );
+    let flag = ColumnData::Bool((0..n).map(|_| rng.below(2) == 0).collect());
+    let text = ColumnData::VarChar(
+        (0..n)
+            .map(|_| rng.pick(&["n1", "n13", "n7", "", "n"]).to_string())
+            .collect(),
+    );
+    let ts = ColumnData::Int64(
+        (0..n)
+            .map(|_| {
+                *rng.pick(&[
+                    0,
+                    1_577_836_800_000_000,
+                    1_735_689_600_000_000,
+                    i64::MAX,
+                    i64::MIN,
+                ])
+            })
+            .collect(),
+    );
+    vec![
+        ColumnData::Int64((0..n as i64).collect()),
+        ColumnData::FloatVector {
+            dim: 1,
+            values: vec![0.0; n],
+        },
+        column(a, rng),
+        column(b, rng),
+        column(c, rng),
+        column(d, rng),
+        column(f, rng),
+        column(g, rng),
+        column(flag, rng),
+        column(text, rng),
+        column(ts, rng),
+    ]
+}
+
+/// 同源多块上的按块入口：随机布尔树（比较、算术含除法、in / not in、like、is null、时间戳与区间，and / or /
+/// not 嵌套）配 3 个块（0 / 1 / 5 / 64 / 70 行、随机存活位图、可空列），数据含各整数宽度的极值、±2^53 附近、
+/// float32 / double 的 NaN、inf、-0 与时间戳极值。各块都成功时，整源路径在同一批存活行上必须成功且逐行相同；
+/// 任何一块失败都回到整源路径，不在此比较。
+#[test]
+fn chunk_entry_matches_source_rows_on_random_multi_chunk_sources() {
+    let schema = random_schema();
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let (mut agreed, mut failed) = (0, 0);
     for round in 0..20_000 {
@@ -1322,108 +1439,7 @@ fn chunk_entry_matches_source_rows_on_random_multi_chunk_sources() {
         let mut lives = Vec::new();
         for _ in 0..3 {
             let n = *rng.pick(&[0_usize, 1, 5, 64, 70]);
-            let valid = |rng: &mut Rng| (0..n).map(|_| rng.below(5) != 0).collect::<Vec<_>>();
-            let column = |values: ColumnData, rng: &mut Rng| values.with_validity(&valid(rng));
-            let a = ColumnData::Int8(
-                (0..n)
-                    .map(|_| *rng.pick(&[i8::MIN, -1, 0, 1, 127, 5]))
-                    .collect(),
-            );
-            let b = ColumnData::Int16(
-                (0..n)
-                    .map(|_| *rng.pick(&[i16::MIN, -1, 0, 1, i16::MAX, 5]))
-                    .collect(),
-            );
-            let c = ColumnData::Int32(
-                (0..n)
-                    .map(|_| *rng.pick(&[i32::MIN, -1, 0, 1, i32::MAX, 5, 16_777_217]))
-                    .collect(),
-            );
-            let d = ColumnData::Int64(
-                (0..n)
-                    .map(|_| {
-                        *rng.pick(&[
-                            i64::MIN,
-                            -1,
-                            0,
-                            1,
-                            i64::MAX,
-                            5,
-                            9_007_199_254_740_993,
-                            9_007_199_254_740_992,
-                            -9_007_199_254_740_993,
-                        ])
-                    })
-                    .collect(),
-            );
-            let f = ColumnData::Float(
-                (0..n)
-                    .map(|_| {
-                        *rng.pick(&[
-                            0.0,
-                            -0.0,
-                            0.5,
-                            16_777_216.0,
-                            f32::NAN,
-                            f32::INFINITY,
-                            3.0,
-                            127.0,
-                            -2.5,
-                        ])
-                    })
-                    .collect(),
-            );
-            let g = ColumnData::Double(
-                (0..n)
-                    .map(|_| {
-                        *rng.pick(&[
-                            0.0,
-                            0.5,
-                            1e300,
-                            f64::NAN,
-                            f64::NEG_INFINITY,
-                            3.0,
-                            128.0,
-                            9_007_199_254_740_992.0,
-                        ])
-                    })
-                    .collect(),
-            );
-            let flag = ColumnData::Bool((0..n).map(|_| rng.below(2) == 0).collect());
-            let text = ColumnData::VarChar(
-                (0..n)
-                    .map(|_| rng.pick(&["n1", "n13", "n7", "", "n"]).to_string())
-                    .collect(),
-            );
-            let ts = ColumnData::Int64(
-                (0..n)
-                    .map(|_| {
-                        *rng.pick(&[
-                            0,
-                            1_577_836_800_000_000,
-                            1_735_689_600_000_000,
-                            i64::MAX,
-                            i64::MIN,
-                        ])
-                    })
-                    .collect(),
-            );
-            let columns = vec![
-                ColumnData::Int64((0..n as i64).collect()),
-                ColumnData::FloatVector {
-                    dim: 1,
-                    values: vec![0.0; n],
-                },
-                column(a, &mut rng),
-                column(b, &mut rng),
-                column(c, &mut rng),
-                column(d, &mut rng),
-                column(f, &mut rng),
-                column(g, &mut rng),
-                column(flag, &mut rng),
-                column(text, &mut rng),
-                column(ts, &mut rng),
-            ];
+            let columns = random_columns(&mut rng, n);
             let density = rng.below(4);
             lives.push(
                 (0..n)

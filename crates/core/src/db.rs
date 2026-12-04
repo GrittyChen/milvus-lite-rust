@@ -2188,7 +2188,7 @@ impl Db {
                 ))
             });
         }
-        let pks = snapshot.query_for_delete(&parsed)?;
+        let pks = snapshot.query_for_delete(&parsed, &self.compute)?;
         #[cfg(test)]
         AFTER_DELETE_QUERY.with(|hook| {
             if let Some(pause) = hook.borrow_mut().take() {

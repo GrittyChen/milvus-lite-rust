@@ -19,6 +19,7 @@ pyo3-build-config = "=0.29.2"
 
 [features]
 fault-injection = ["milvus-lite-grpc/fault-injection"]
+filter-parallel-test = ["milvus-lite-grpc/filter-parallel-test"]
 
 [lints]
 workspace = true

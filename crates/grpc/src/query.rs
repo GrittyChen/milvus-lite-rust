@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use milvus_lite_core::filter::ParsedFilter;
 use milvus_lite_core::timezone::TimezoneSource;
-use milvus_lite_core::{CollectionHandle, EngineError};
+use milvus_lite_core::{CollectionHandle, Compute, EngineError};
 use serde_json::Value;
 
 use crate::output::{self, TimeFields};
@@ -37,6 +37,7 @@ pub(crate) fn string_param(params: &[KeyValuePair], key: &str) -> Option<String>
 pub(crate) fn query(
     handle: &CollectionHandle,
     database_timezone: &dyn Fn() -> Result<Option<String>, EngineError>,
+    compute: &Compute,
     req: svc::QueryRequest,
 ) -> Result<svc::QueryResults, EngineError> {
     #[cfg(test)]
@@ -66,7 +67,7 @@ pub(crate) fn query(
             drop(c);
             return Ok(count_result(
                 snapshot.name(),
-                snapshot.count_filtered_parsed(&parsed?)?,
+                snapshot.count_filtered_parallel(&parsed?, compute)?,
             ));
         }
         if req.partition_names.is_empty() {
@@ -133,9 +134,15 @@ pub(crate) fn query(
             snapshot.name(),
             snapshot.schema(),
             if iterator {
-                snapshot.query_ordered_parsed(&parsed, &req.output_fields, limit, offset)?
+                snapshot.query_ordered_parallel(
+                    &parsed,
+                    &req.output_fields,
+                    limit,
+                    offset,
+                    compute,
+                )?
             } else {
-                snapshot.query_parsed(&parsed, &req.output_fields, limit, offset)?
+                snapshot.query_parallel(&parsed, &req.output_fields, limit, offset, compute)?
             },
         )
     };
@@ -190,10 +197,14 @@ fn count_result(name: &str, count: usize) -> svc::QueryResults {
 mod tests {
     use super::*;
     use milvus_lite_core::{
-        CollectionSchema, Compute, DataDir, DataType, Db, FieldSchema, InputValues, InsertBatch,
+        CollectionSchema, DataDir, DataType, Db, FieldSchema, InputValues, InsertBatch,
     };
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    fn compute() -> Compute {
+        Compute::new(std::num::NonZeroUsize::MIN).unwrap()
+    }
 
     #[test]
     fn query_parses_before_acquiring_the_state_lock() {
@@ -249,6 +260,7 @@ mod tests {
             query(
                 &handle,
                 &|| Ok(None),
+                &compute(),
                 svc::QueryRequest {
                     collection_name: "c".into(),
                     expr: "id>=0".into(),
@@ -343,6 +355,7 @@ mod tests {
         let reply = query(
             &handle,
             &database,
+            &compute(),
             svc::QueryRequest {
                 collection_name: "c".into(),
                 expr: "ts == ISO '2025-01-01T00:00:00'".into(),
@@ -431,7 +444,7 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let expected = query(&handle, &|| Ok(None), req.clone()).unwrap();
+            let expected = query(&handle, &|| Ok(None), &compute(), req.clone()).unwrap();
             let (ready_tx, ready_rx) = mpsc::channel();
             let (resume_tx, resume_rx) = mpsc::channel();
             let reader = std::thread::spawn(move || {
@@ -441,7 +454,10 @@ mod tests {
                         resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                     }))
                 });
-                assert_eq!(query(&handle, &|| Ok(None), req).unwrap(), expected);
+                assert_eq!(
+                    query(&handle, &|| Ok(None), &compute(), req).unwrap(),
+                    expected
+                );
             });
             ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             let writer_db = Arc::clone(&db);

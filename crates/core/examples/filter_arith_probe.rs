@@ -3,10 +3,13 @@
 //! 每行输入是一个 JSON 对象：`{"table": {...}}` 用给定的列与 `$meta` 新建集合，之后的
 //! `{"expression": "..."}` 都在这张表上求值。浮点列的值写成 Python `repr` 文本（含 `nan`、`inf`），
 //! 其余列按 JSON 取值，`null` 表示空值；`$meta` 每行是一段 JSON 文本。
+//!
+//! 与服务相同，经计算池的过滤入口求值；以 `filter-parallel-test` 构建时取最小粒度，走到块级并行（0045）。
 use milvus_lite_core::data::Validity;
+use milvus_lite_core::filter::ParsedFilter;
 use milvus_lite_core::{
-    Collection, CollectionSchema, DataType, EngineError, FieldSchema, InputValues, InsertBatch,
-    META_FIELD, Pk,
+    Collection, CollectionSchema, Compute, DataType, EngineError, FieldSchema, InputValues,
+    InsertBatch, META_FIELD, Pk,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -162,8 +165,13 @@ fn table(spec: &Value) -> Result<Collection, Error> {
     Ok(collection)
 }
 
-fn evaluate(collection: &Collection, expression: &str) -> Value {
-    match collection.read_snapshot().query(expression, &[], None, 0) {
+fn evaluate(collection: &Collection, compute: &Compute, expression: &str) -> Value {
+    let result = ParsedFilter::parse(expression).and_then(|parsed| {
+        collection
+            .read_snapshot()
+            .query_parallel(&parsed, &[], None, 0, compute)
+    });
+    match result {
         Ok(result) => {
             let mut ids: Vec<i64> = result
                 .rows
@@ -185,6 +193,7 @@ fn evaluate(collection: &Collection, expression: &str) -> Value {
 fn main() -> Result<(), Error> {
     let input = io::stdin().lock();
     let mut output = io::BufWriter::new(io::stdout().lock());
+    let compute = Compute::for_host()?;
     let mut current = None;
     for line in input.lines() {
         let request = milvus_lite_core::json_text::value_str(&line?)?;
@@ -194,7 +203,7 @@ fn main() -> Result<(), Error> {
         }
         let collection = current.as_ref().ok_or("expression before table")?;
         let expression = request["expression"].as_str().ok_or("expression")?;
-        serde_json::to_writer(&mut output, &evaluate(collection, expression))?;
+        serde_json::to_writer(&mut output, &evaluate(collection, &compute, expression))?;
         writeln!(output)?;
     }
     output.flush()?;

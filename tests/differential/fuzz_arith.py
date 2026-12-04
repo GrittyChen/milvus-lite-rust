@@ -1,6 +1,7 @@
 """过滤算术的直接模糊对照（0032）：真实 3.x 的 parse / compile / evaluate 与 Rust 内存集合的 Query。
 
-运行前构建 cargo build -p milvus-lite-core --example filter_arith_probe。
+运行前构建 cargo build -p milvus-lite-core --example filter_arith_probe。探针走服务路径的并行入口，
+随机表低于生产门槛；要走到块级并行的批量入口（0045），构建时加 --features filter-parallel-test。
 脚本在 3.x 的可编辑安装环境运行（Arrow 15 / 25 均可），不经服务、不依赖固定语料。
 每张随机表（类型化列、JSON 列与 $meta）上生成一组表达式，覆盖 Arrow、hybrid 与 Python 三条路线；
 本实现命中的主键须与 3.x 的掩码为 True 的行相同，错误须文案相同。

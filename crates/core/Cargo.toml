@@ -9,6 +9,8 @@ publish.workspace = true
 
 [features]
 fault-injection = []
+# 过滤并行取最小粒度的隔离测试构建（0045），正式 wheel 与 sdist 的默认构建不含。
+filter-parallel-test = []
 
 [dependencies]
 jiff.workspace = true

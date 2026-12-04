@@ -19,6 +19,7 @@ tonic-prost.workspace = true
 
 [features]
 fault-injection = ["milvus-lite-core/fault-injection"]
+filter-parallel-test = ["milvus-lite-core/filter-parallel-test"]
 
 [build-dependencies]
 protox.workspace = true

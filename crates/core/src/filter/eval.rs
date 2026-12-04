@@ -525,6 +525,11 @@ impl Predicate {
         self.field_names.is_some()
     }
 
+    /// [`Self::evaluate_chunk`] 是否可能成功：为 false 时它总返回 None。
+    pub(crate) fn chunk_local(&self) -> bool {
+        self.tree.as_ref().is_some_and(|tree| tree.chunk_local)
+    }
+
     /// 需要源内全部行的表达式里，能逐块在原列上求值的那部分（[`super::tree::Tree::chunk_local`]）：
     /// 返回 None 时调用方回到整源路径，包括按块求值出错的情形。
     pub(crate) fn evaluate_chunk(
