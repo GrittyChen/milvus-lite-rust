@@ -1,8 +1,9 @@
 //! HNSW 图（0041）：单个 segment 一张图，只存邻接表，向量读 segment 的列。
 //!
 //! 打分全部经 [`flat::Query::score`]，返回的分数与 FLAT 对同一行算出的值逐位相同；图内的比较用
-//! [`order_key`]，与 [`flat::rank`] 的顺序一致（NaN 最差，平局按行号）。构建单线程、按行号顺序插入，
-//! 层级由调用方给的种子决定；由于打分逐位确定（flat.rs 模块说明），同一输入在各平台建出的图相同。
+//! [`order_key`]，与 [`flat::rank`] 的顺序一致（NaN 最差，平局按行号）。构建按行号分批插入，批内并行
+//! （0041 第 6 步），批的划分只由已插入行数决定；层级由调用方给的种子决定。由于打分逐位确定（flat.rs
+//! 模块说明），同一输入在任意线程数、各平台上建出的图相同。
 //!
 //! 选邻居用 hnswlib 的启发式（`getNeighborsByHeuristic2`）；第 0 层每点至多 2M 个邻居，上层至多 M 个。
 //! 检索时遍历不受过滤限制，只有允许的行进入结果（与 faiss `IDSelector` 同义），因此过滤下也能返回
@@ -10,6 +11,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::flat::Query;
 use crate::index::Metric;
@@ -21,8 +23,23 @@ pub(crate) const DEFAULT_EF_CONSTRUCTION: usize = 200;
 /// 层数上限：层级服从几何分布，M=2 时 2^16 个点才期望出现一次第 16 层，再高没有意义。
 const MAX_LEVEL: u8 = 16;
 
-/// 取消标志的检查间隔（插入次数）。
-const CANCEL_CHECK_EVERY: u32 = 256;
+/// 批的划分（0041 第 6 步）。`divisor` 与 `max` 决定图：批大小为 `clamp(已插入 / divisor, 1, max)`，
+/// 改动它们等于改变构建算法，须更新固定摘要。`min_plans` 与 `min_groups` 只决定任务数少于多少时
+/// 不起线程，不影响结果。
+#[derive(Debug, Clone, Copy)]
+struct Batching {
+    divisor: usize,
+    max: usize,
+    min_plans: usize,
+    min_groups: usize,
+}
+
+const BATCHING: Batching = Batching {
+    divisor: 16,
+    max: 256,
+    min_plans: 2,
+    min_groups: 64,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Params {
@@ -174,6 +191,39 @@ impl<'a> Vectors<'a> {
         let (part, local) = self.locate(i);
         part.norms[local * self.norm_stride + self.norm_offset]
     }
+
+    /// 提示 CPU 预取一行向量。图上的邻居在内存中随机分布，束搜索的时间大半花在等候选向量读入
+    /// （0041 建图提速的采样），先发出整批邻居的预取再逐个打分，读入就能重叠。只是提示，不改变
+    /// 任何计算与结果。
+    #[inline]
+    fn prefetch(&self, i: u32) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let row = self.row(i);
+            let start = row.as_ptr().cast::<i8>();
+            let (offset, lines) = cache_lines(start as usize, std::mem::size_of_val(row));
+            let first = start.wrapping_sub(offset);
+            for k in 0..lines {
+                // SAFETY: SSE 是 x86_64 的基线指令集，任何 x86_64 CPU 都有；预取只是提示，
+                // 不解引用地址、对任何地址都不会出错，这里的地址又都落在 row 所在的缓存行内。
+                #[allow(unsafe_code)]
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(first.wrapping_add(k * 64));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = i;
+    }
+}
+
+/// 从地址 `addr` 起 `bytes` 个字节：返回 `addr` 在所在 64 字节缓存行内的偏移，以及覆盖到末尾所需的行数。
+/// 行首不一定对齐到缓存行，从行首所在的缓存行起按行步进，才能覆盖到行尾。
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn cache_lines(addr: usize, bytes: usize) -> (usize, usize) {
+    let offset = addr % 64;
+    (offset, (offset + bytes).div_ceil(64))
 }
 
 /// 与 [`flat::rank`] 一致的升序键：越相似越小，NaN 最大，-0 与 +0 相同。
@@ -239,6 +289,8 @@ impl SplitMix {
 pub(crate) struct Scratch {
     tags: Vec<u32>,
     epoch: u32,
+    /// 束搜索中当前节点尚未访问的邻居，先整批预取再打分。
+    fresh: Vec<u32>,
 }
 
 impl Scratch {
@@ -246,6 +298,7 @@ impl Scratch {
         Self {
             tags: Vec::new(),
             epoch: 0,
+            fresh: Vec::new(),
         }
     }
 
@@ -270,6 +323,102 @@ impl Scratch {
             true
         }
     }
+}
+
+/// 把 `0..n` 的任务分给至多 `workers` 条线程（含调用线程），按原子下标领取，结果按下标归位，与调度无关。
+/// 用作用域线程：直接借用段的向量与冻结的图，段结束时全部汇合，不建图时没有多余线程（0041 第 6 步）。
+/// 创建线程失败（pids 受限等）时少用几条，最少由调用线程独自完成；工作线程 panic 时等其余线程汇合后
+/// 在调用线程继续传播，由构建线程的 `catch_unwind` 转成构建失败。
+fn par_map<T: Send>(
+    workers: usize,
+    n: usize,
+    min: usize,
+    scratches: &mut Vec<Scratch>,
+    f: &(dyn Fn(usize, &mut Scratch) -> T + Sync),
+) -> Vec<T> {
+    let workers = workers.clamp(1, n.max(1));
+    if workers == 1 || n < min {
+        let scratch = &mut scratches[0];
+        return (0..n).map(|i| f(i, scratch)).collect();
+    }
+    if scratches.len() < workers {
+        scratches.resize_with(workers, Scratch::new);
+    }
+    let next = AtomicUsize::new(0);
+    let work = |scratch: &mut Scratch| {
+        let mut out = Vec::new();
+        loop {
+            let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+            if i >= n {
+                return out;
+            }
+            out.push((i, f(i, scratch)));
+        }
+    };
+    let work = &work;
+    let (own, helpers) = scratches.split_at_mut(1);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for scratch in helpers.iter_mut().take(workers - 1) {
+            match spawn_worker(s, move || work(scratch)) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    // 只记一次：否则每批都会重复；降级不改变结果（见上）。
+                    if !SPAWN_FAILURE_LOGGED.swap(true, AtomicOrdering::Relaxed) {
+                        eprintln!(
+                            "HNSW graph build: cannot start a worker thread ({error}); continuing with {} threads",
+                            handles.len() + 1
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        for (i, value) in work(&mut own[0]) {
+            slots[i] = Some(value);
+        }
+        let mut panicked = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => {
+                    for (i, value) in part {
+                        slots[i] = Some(value);
+                    }
+                }
+                Err(payload) => panicked = Some(payload),
+            }
+        }
+        if let Some(payload) = panicked {
+            std::panic::resume_unwind(payload);
+        }
+    });
+    let Some(out) = slots.into_iter().collect::<Option<Vec<T>>>() else {
+        unreachable!("every index is claimed by exactly one worker");
+    };
+    out
+}
+
+static SPAWN_FAILURE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// 测试用：令本线程发起的建图工作线程创建失败，验证降级执行。
+    static REFUSE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn spawn_worker<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    f: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if REFUSE_SPAWN.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("refused by test"));
+    }
+    std::thread::Builder::new()
+        .name("milvus-lite-graph-worker".into())
+        .spawn_scoped(scope, f)
 }
 
 /// 检索结果：按 [`flat::rank`] 的顺序（平局按行号）排列的（对外分数，行号）。
@@ -300,8 +449,9 @@ pub(crate) struct Graph {
 const ABSENT: u8 = u8::MAX;
 
 impl Graph {
-    /// 按行号顺序插入 `present` 为真的行。`cancelled` 每插入 [`CANCEL_CHECK_EVERY`] 行检查一次，
-    /// 返回 true 时放弃构建、返回 None；行数或上层块数超出 u32 时同样返回 None，调用方走 FLAT。
+    /// 按行号顺序分批插入 `present` 为真的行（0041 第 6 步）。每批开始前检查 `cancelled`，返回 true 时放弃构建、
+    /// 返回 None；行数或上层块数超出 u32 时同样返回 None，调用方走 FLAT。`workers` 在每批开始时给出可用的
+    /// 线程数（含调用线程），只决定工作怎么分，不进入结果：任意线程数建出同一张图。
     pub(crate) fn build(
         metric: Metric,
         vectors: Vectors<'_>,
@@ -309,6 +459,58 @@ impl Graph {
         seed: u64,
         present: &dyn Fn(u32) -> bool,
         cancelled: &dyn Fn() -> bool,
+        workers: &dyn Fn() -> usize,
+    ) -> Option<Graph> {
+        Self::build_with(
+            metric, vectors, params, seed, present, cancelled, workers, BATCHING,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with(
+        metric: Metric,
+        vectors: Vectors<'_>,
+        params: Params,
+        seed: u64,
+        present: &dyn Fn(u32) -> bool,
+        cancelled: &dyn Fn() -> bool,
+        workers: &dyn Fn() -> usize,
+        batching: Batching,
+    ) -> Option<Graph> {
+        let mut graph = Self::empty(metric, vectors, params, seed, present)?;
+        let order: Vec<u32> = (0..graph.rows)
+            .filter(|&row| graph.levels[row as usize] != ABSENT)
+            .collect();
+        let mut scratches = vec![Scratch::new()];
+        let mut done = 0;
+        loop {
+            if cancelled() {
+                return None;
+            }
+            if done == order.len() {
+                return Some(graph);
+            }
+            let Some(entry) = graph.entry else {
+                let first = order[0];
+                graph.entry = Some(first);
+                graph.max_level = graph.levels[first as usize];
+                done = 1;
+                continue;
+            };
+            let size = (done / batching.divisor).clamp(1, batching.max);
+            let batch = &order[done..(done + size).min(order.len())];
+            done += batch.len();
+            graph.insert_batch(vectors, entry, batch, workers(), batching, &mut scratches);
+        }
+    }
+
+    /// 定好每行层级、尚无边的图。
+    fn empty(
+        metric: Metric,
+        vectors: Vectors<'_>,
+        params: Params,
+        seed: u64,
+        present: &dyn Fn(u32) -> bool,
     ) -> Option<Graph> {
         let m = params.m.max(2);
         let params = Params {
@@ -338,7 +540,7 @@ impl Graph {
                 upper_start.push(u32::MAX);
             }
         }
-        let mut graph = Graph {
+        Some(Graph {
             metric,
             params,
             rows,
@@ -348,17 +550,7 @@ impl Graph {
             layer0: vec![0; rows as usize * (2 * m + 1)],
             upper_start,
             upper: vec![0; blocks * (m + 1)],
-        };
-        let mut scratch = Scratch::new();
-        for row in 0..rows {
-            if row % CANCEL_CHECK_EVERY == 0 && cancelled() {
-                return None;
-            }
-            if graph.levels[row as usize] != ABSENT {
-                graph.insert(vectors, row, &mut scratch);
-            }
-        }
-        Some(graph)
+        })
     }
 
     pub(crate) fn metric(&self) -> Metric {
@@ -416,13 +608,86 @@ impl Graph {
         }
     }
 
-    fn insert(&mut self, vectors: Vectors<'_>, row: u32, scratch: &mut Scratch) {
-        let level = self.levels[row as usize];
-        let Some(entry) = self.entry else {
-            self.entry = Some(row);
-            self.max_level = level;
-            return;
+    /// 插入一批行，分三个阶段（0041 第 6 步「算法」）：(1) 在冻结的图上并行规划每行各层的邻居；(2) 按行号写入
+    /// 这些行自己的邻居表，更新入口与最高层；(3) 回连请求按（层，目标，新行）排序、按（层，目标）分组，
+    /// 各组只读目标自己的邻居表并行算出新表，再按组序写回。每段结果按下标归位，与线程调度无关。
+    fn insert_batch(
+        &mut self,
+        vectors: Vectors<'_>,
+        entry: u32,
+        batch: &[u32],
+        workers: usize,
+        batching: Batching,
+        scratches: &mut Vec<Scratch>,
+    ) {
+        let plans = {
+            let graph = &*self;
+            par_map(
+                workers,
+                batch.len(),
+                batching.min_plans,
+                scratches,
+                &|i, scratch| graph.plan(vectors, entry, batch[i], &batch[..i], scratch),
+            )
         };
+        let mut requests: Vec<(u8, u32, u32)> = Vec::new();
+        for (&row, plan) in batch.iter().zip(&plans) {
+            for (layer, ids) in plan {
+                self.set_neighbors(row, *layer, ids);
+                requests.extend(ids.iter().map(|&target| (*layer, target, row)));
+            }
+            let level = self.levels[row as usize];
+            if level > self.max_level {
+                self.max_level = level;
+                self.entry = Some(row);
+            }
+        }
+        // 同一新行在同一层对同一目标至多一条请求，键无重复，不稳定排序的结果也唯一。
+        requests.sort_unstable();
+        let news: Vec<u32> = requests.iter().map(|r| r.2).collect();
+        let mut groups: Vec<(u8, u32, std::ops::Range<usize>)> = Vec::new();
+        let mut start = 0;
+        while start < requests.len() {
+            let (layer, target, _) = requests[start];
+            let end = start
+                + requests[start..]
+                    .iter()
+                    .take_while(|r| r.0 == layer && r.1 == target)
+                    .count();
+            groups.push((layer, target, start..end));
+            start = end;
+        }
+        let lists = {
+            let graph = &*self;
+            par_map(
+                workers,
+                groups.len(),
+                batching.min_groups,
+                scratches,
+                &|k, _| {
+                    let (layer, target, ref range) = groups[k];
+                    graph.relinked(vectors, target, layer, &news[range.clone()])
+                },
+            )
+        };
+        for ((layer, target, _), ids) in groups.iter().zip(&lists) {
+            self.set_neighbors(*target, *layer, ids);
+        }
+    }
+
+    /// 只读冻结的图，为 `row` 规划各层邻居：与逐行插入相同的下降与束搜索，束搜索结果再并入 `mates`
+    /// （本批中行号更小、层级不低于该层的行），按同一排序截到 efConstruction 后启发式选邻居。不并入时，
+    /// 批内相邻、彼此是真近邻的行（按簇连续写入的数据）互相连不上，召回大幅下降。`mates` 还没有边，
+    /// 不能作为下一层的入口。高于冻结图最高层的层没有束搜索结果，只从 `mates` 中选。
+    fn plan(
+        &self,
+        vectors: Vectors<'_>,
+        entry: u32,
+        row: u32,
+        mates: &[u32],
+        scratch: &mut Scratch,
+    ) -> Vec<(u8, Vec<u32>)> {
+        let level = self.levels[row as usize];
         let query = Query::new(self.metric, vectors.row(row));
         let mut nearest = self.cand(&query, vectors, entry);
         let mut layer = self.max_level;
@@ -431,53 +696,68 @@ impl Graph {
             layer -= 1;
         }
         let mut entries = vec![nearest];
-        for layer in (0..=level.min(self.max_level)).rev() {
-            let Some(found) = self.search_layer(
-                &query,
-                vectors,
-                &entries,
-                self.params.ef_construction,
-                layer,
-                None,
-                scratch,
-                &mut 0,
-                u64::MAX,
-            ) else {
-                unreachable!("construction has no distance budget");
+        let mut plan = Vec::with_capacity(level as usize + 1);
+        for layer in (0..=level).rev() {
+            let found = if layer > self.max_level {
+                Vec::new()
+            } else {
+                let Some(found) = self.search_layer(
+                    &query,
+                    vectors,
+                    &entries,
+                    self.params.ef_construction,
+                    layer,
+                    None,
+                    scratch,
+                    &mut 0,
+                    u64::MAX,
+                ) else {
+                    unreachable!("construction has no distance budget");
+                };
+                found
             };
-            let selected = self.select(vectors, &found, self.params.m);
-            let ids: Vec<u32> = selected.iter().map(|c| c.row).collect();
-            self.set_neighbors(row, layer, &ids);
-            for neighbor in &selected {
-                self.link(vectors, neighbor.row, row, layer);
+            let mut candidates = found.clone();
+            for &mate in mates {
+                if self.levels[mate as usize] >= layer {
+                    candidates.push(self.cand(&query, vectors, mate));
+                }
             }
-            entries = found;
+            if candidates.len() > found.len() {
+                candidates.sort();
+                candidates.truncate(self.params.ef_construction);
+            }
+            let selected = self.select(vectors, &candidates, self.params.m);
+            plan.push((layer, selected.iter().map(|c| c.row).collect()));
+            if !found.is_empty() {
+                entries = found;
+            }
         }
-        if level > self.max_level {
-            self.max_level = level;
-            self.entry = Some(row);
-        }
+        plan
     }
 
-    /// 把 `new` 加入 `row` 的邻居；超出上限时按启发式重选。距离都从 `row` 一侧计算：COSINE 的两个方向
-    /// 不逐位对称。
-    fn link(&mut self, vectors: Vectors<'_>, row: u32, new: u32, layer: u8) {
+    /// `row` 在 `layer` 的邻居表依次加入 `news` 后的结果：未满则追加，满则按启发式重选。距离都从 `row` 一侧
+    /// 计算：COSINE 的两个方向不逐位对称。
+    fn relinked(&self, vectors: Vectors<'_>, row: u32, layer: u8, news: &[u32]) -> Vec<u32> {
         let mut ids = self.neighbors(row, layer).to_vec();
-        if ids.len() < self.cap(layer) {
-            ids.push(new);
-            self.set_neighbors(row, layer, &ids);
-            return;
-        }
         let query = Query::new(self.metric, vectors.row(row));
-        let mut cands: Vec<Cand> = ids
-            .iter()
-            .map(|&id| self.cand(&query, vectors, id))
-            .collect();
-        cands.push(self.cand(&query, vectors, new));
-        cands.sort();
-        let kept = self.select(vectors, &cands, self.cap(layer));
-        let ids: Vec<u32> = kept.iter().map(|c| c.row).collect();
-        self.set_neighbors(row, layer, &ids);
+        for &new in news {
+            if ids.len() < self.cap(layer) {
+                ids.push(new);
+                continue;
+            }
+            let mut cands: Vec<Cand> = ids
+                .iter()
+                .map(|&id| self.cand(&query, vectors, id))
+                .collect();
+            cands.push(self.cand(&query, vectors, new));
+            cands.sort();
+            ids = self
+                .select(vectors, &cands, self.cap(layer))
+                .iter()
+                .map(|c| c.row)
+                .collect();
+        }
+        ids
     }
 
     /// hnswlib 的启发式：按与目标的距离升序考察，候选比任何已选邻居更接近目标时才保留。输入须已升序。
@@ -565,13 +845,20 @@ impl Graph {
             {
                 break;
             }
+            // 先标记并预取整批未访问的邻居，再按邻居表的顺序打分：顺序与逐个处理时相同，结果不变。
+            let mut fresh = std::mem::take(&mut scratch.fresh);
+            fresh.clear();
             for &next in self.neighbors(current.row, layer) {
-                if !scratch.visit(next) {
-                    continue;
+                if scratch.visit(next) {
+                    vectors.prefetch(next);
+                    fresh.push(next);
                 }
+            }
+            for &next in &fresh {
                 let cand = self.cand(query, vectors, next);
                 *evals += 1;
                 if *evals > limit {
+                    scratch.fresh = fresh;
                     return None;
                 }
                 if best.len() < ef || best.peek().is_some_and(|worst| cand < *worst) {
@@ -584,6 +871,7 @@ impl Graph {
                     }
                 }
             }
+            scratch.fresh = fresh;
         }
         let mut found = best.into_vec();
         found.sort();
@@ -917,7 +1205,7 @@ mod tests {
 
     fn build(metric: Metric, values: &[f32], norms: &[f32]) -> Graph {
         let v = vecs(values, norms);
-        Graph::build(metric, v, params(), 7, &|_| true, &|| false).expect("not cancelled")
+        Graph::build(metric, v, params(), 7, &|_| true, &|| false, &|| 3).expect("not cancelled")
     }
 
     /// FLAT 真值：对 `allowed` 的行打分，按 rank 排序、平局按行号，取前 k。
@@ -1023,9 +1311,9 @@ mod tests {
         let values = data(1500, 7);
         let n = norms(&values, DIM);
         let v = vecs(&values, &n);
-        let a = Graph::build(Metric::L2, v, params(), 11, &|_| true, &|| false);
-        let b = Graph::build(Metric::L2, v, params(), 11, &|_| true, &|| false);
-        let c = Graph::build(Metric::L2, v, params(), 12, &|_| true, &|| false);
+        let a = Graph::build(Metric::L2, v, params(), 11, &|_| true, &|| false, &|| 3);
+        let b = Graph::build(Metric::L2, v, params(), 11, &|_| true, &|| false, &|| 3);
+        let c = Graph::build(Metric::L2, v, params(), 12, &|_| true, &|| false, &|| 3);
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -1038,23 +1326,389 @@ mod tests {
         let n = norms(&values, DIM);
         let mut digest = 0xcbf2_9ce4_8422_2325u64;
         for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
-            let g = build(metric, &values, &n);
-            let mut words: Vec<u32> = vec![g.entry.unwrap_or(u32::MAX), g.max_level.into()];
-            words.extend(g.levels.iter().map(|&l| u32::from(l)));
-            words.extend(&g.layer0);
-            words.extend(&g.upper_start);
-            words.extend(&g.upper);
-            for w in words {
-                for b in w.to_le_bytes() {
-                    digest ^= u64::from(b);
-                    digest = digest.wrapping_mul(0x0100_0000_01b3);
-                }
+            fold(&mut digest, &build(metric, &values, &n));
+        }
+        assert_eq!(
+            digest, 0x39e74349c62af0a4,
+            "update the pinned digest only after checking both architectures"
+        );
+    }
+
+    /// 同上，规模足以走到批上限 256、M=3 使层数多、批内常有行高于冻结图的最高层，并含不在图中的行。
+    #[test]
+    fn large_graph_is_identical_across_platforms() {
+        let values = data(6000, 51);
+        let n = norms(&values, DIM);
+        let v = vecs(&values, &n);
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        for metric in [Metric::L2, Metric::Cosine] {
+            let g = Graph::build(metric, v, small(), 5, &|r| r % 11 != 4, &|| false, &|| 4)
+                .expect("built");
+            assert!(g.max_level >= 5, "{}", g.max_level);
+            fold(&mut digest, &g);
+        }
+        assert_eq!(
+            digest, 0x9466f9d67fbee1e7,
+            "update the pinned digest only after checking both architectures"
+        );
+    }
+
+    fn fold(digest: &mut u64, g: &Graph) {
+        let mut words: Vec<u32> = vec![g.entry.unwrap_or(u32::MAX), g.max_level.into()];
+        words.extend(g.levels.iter().map(|&l| u32::from(l)));
+        words.extend(&g.layer0);
+        words.extend(&g.upper_start);
+        words.extend(&g.upper);
+        for w in words {
+            for b in w.to_le_bytes() {
+                *digest ^= u64::from(b);
+                *digest = digest.wrapping_mul(0x0100_0000_01b3);
             }
+        }
+    }
+
+    /// 层数多、建得快的参数。
+    fn small() -> Params {
+        Params {
+            m: 3,
+            ef_construction: 40,
+        }
+    }
+
+    /// 任务再少也起线程，让小批也走并行分支。
+    const EAGER: Batching = Batching {
+        min_plans: 1,
+        min_groups: 1,
+        ..BATCHING
+    };
+
+    impl Graph {
+        /// 第 6 步之前的逐行插入（每行搜索后立即回连），作为批并行的对照。
+        fn insert_one(&mut self, vectors: Vectors<'_>, row: u32, scratch: &mut Scratch) {
+            let level = self.levels[row as usize];
+            let Some(entry) = self.entry else {
+                self.entry = Some(row);
+                self.max_level = level;
+                return;
+            };
+            let query = Query::new(self.metric, vectors.row(row));
+            let mut nearest = self.cand(&query, vectors, entry);
+            let mut layer = self.max_level;
+            while layer > level {
+                nearest = self.greedy(&query, vectors, nearest, layer, &mut 0);
+                layer -= 1;
+            }
+            let mut entries = vec![nearest];
+            for layer in (0..=level.min(self.max_level)).rev() {
+                let found = self
+                    .search_layer(
+                        &query,
+                        vectors,
+                        &entries,
+                        self.params.ef_construction,
+                        layer,
+                        None,
+                        scratch,
+                        &mut 0,
+                        u64::MAX,
+                    )
+                    .expect("no budget");
+                let selected = self.select(vectors, &found, self.params.m);
+                let ids: Vec<u32> = selected.iter().map(|c| c.row).collect();
+                self.set_neighbors(row, layer, &ids);
+                for neighbor in &selected {
+                    let linked = self.relinked(vectors, neighbor.row, layer, &[row]);
+                    self.set_neighbors(neighbor.row, layer, &linked);
+                }
+                entries = found;
+            }
+            if level > self.max_level {
+                self.max_level = level;
+                self.entry = Some(row);
+            }
+        }
+    }
+
+    fn row_by_row(
+        metric: Metric,
+        v: Vectors<'_>,
+        params: Params,
+        seed: u64,
+        present: &dyn Fn(u32) -> bool,
+    ) -> Graph {
+        let mut g = Graph::empty(metric, v, params, seed, present).expect("fits");
+        let mut scratch = Scratch::new();
+        for row in 0..g.rows {
+            if g.levels[row as usize] != ABSENT {
+                g.insert_one(v, row, &mut scratch);
+            }
+        }
+        g
+    }
+
+    /// 批大小恒为 1 时，三个阶段合起来与逐行插入逐步相同（0041 第 6 步「确定性」）：建出的图逐字节相同，
+    /// 含不在图中的行与新最高层频繁出现的小 M；第 6 步之前的固定摘要也由此复现。
+    #[test]
+    fn batches_of_one_reproduce_row_by_row_insertion() {
+        let one = Batching { max: 1, ..EAGER };
+        let values = data(3000, 41);
+        let n = norms(&values, DIM);
+        let v = vecs(&values, &n);
+        let present = |r: u32| r % 5 != 2;
+        for (metric, params) in [
+            (Metric::L2, params()),
+            (Metric::Ip, small()),
+            (
+                Metric::Cosine,
+                Params {
+                    m: 2,
+                    ef_construction: 16,
+                },
+            ),
+        ] {
+            let batched = Graph::build_with(metric, v, params, 9, &present, &|| false, &|| 3, one)
+                .expect("built");
+            assert_eq!(
+                batched,
+                row_by_row(metric, v, params, 9, &present),
+                "{metric:?}"
+            );
+        }
+        let values = data(800, 9);
+        let n = norms(&values, DIM);
+        let v = vecs(&values, &n);
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
+            let g = Graph::build_with(metric, v, params(), 7, &|_| true, &|| false, &|| 2, one)
+                .expect("built");
+            fold(&mut digest, &g);
         }
         assert_eq!(
             digest, 0x235724962902a104,
-            "update the pinned digest only after checking both architectures"
+            "the pinned digest before batching"
         );
+    }
+
+    /// 线程数只决定工作怎么分：1、2、3、8 条线程建出同一张图。规模走到批上限，含不在图中的行、多块布局、
+    /// 三种度量与多层。
+    #[test]
+    fn any_worker_count_builds_the_same_graph() {
+        let values = data(6000, 43);
+        let n = norms(&values, DIM);
+        let cuts = [0, 2500, 4001, 6000];
+        let parts: Vec<Part> = cuts
+            .windows(2)
+            .map(|w| Part {
+                start: w[0],
+                values: &values[w[0] * DIM..w[1] * DIM],
+                norms: &n[w[0]..w[1]],
+            })
+            .collect();
+        let v = Vectors::new(&parts, DIM, 1, 0).expect("valid layout");
+        let present = |r: u32| r % 9 != 1;
+        for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
+            let build = |workers: usize| {
+                Graph::build_with(
+                    metric,
+                    v,
+                    small(),
+                    3,
+                    &present,
+                    &|| false,
+                    &|| workers,
+                    EAGER,
+                )
+                .expect("built")
+            };
+            let one = build(1);
+            assert!(one.is_well_formed());
+            assert!(one.max_level >= 5, "{}", one.max_level);
+            let counts: &[usize] = if metric == Metric::L2 {
+                &[2, 3, 8]
+            } else {
+                &[3]
+            };
+            for &workers in counts {
+                assert_eq!(build(workers), one, "{metric:?} {workers}");
+            }
+        }
+    }
+
+    fn gauss(rng: &mut SplitMix) -> f32 {
+        let (u1, u2) = (rng.unit(), rng.unit());
+        ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+    }
+
+    /// 按簇连续写入（每簇 100 行，远小于批上限）：批内行彼此是真近邻。批并行若不并入本批行号更小的行，
+    /// recall@10 从 1.0 降到约 0.66（0041 第 6 步「算法」），这里要求不低于逐行插入减 0.02。
+    #[test]
+    fn clustered_rows_written_in_order_keep_recall() {
+        let (rows, clusters) = (8000, 80);
+        let mut rng = SplitMix(61);
+        let centers: Vec<f32> = (0..clusters * DIM).map(|_| gauss(&mut rng) * 3.0).collect();
+        let mut values = Vec::with_capacity(rows * DIM);
+        for i in 0..rows {
+            let c = i * clusters / rows;
+            values.extend((0..DIM).map(|d| centers[c * DIM + d] + gauss(&mut rng) * 0.7));
+        }
+        let mut queries = Vec::new();
+        for _ in 0..100 {
+            let c = (rng.next() as usize) % clusters;
+            queries.extend((0..DIM).map(|d| centers[c * DIM + d] + gauss(&mut rng) * 0.7));
+        }
+        let n = norms(&values, DIM);
+        let v = vecs(&values, &n);
+        let params = Params {
+            m: 16,
+            ef_construction: 100,
+        };
+        let recall = |g: &Graph| {
+            let mut scratch = Scratch::new();
+            let mut hit = 0;
+            for q in queries.chunks(DIM) {
+                let query = Query::new(Metric::L2, q);
+                let got = hits(g.search(&query, v, 10, 64, None, None, &mut scratch));
+                let want = exact(Metric::L2, &values, &n, q, 10, &|_| true);
+                hit += got
+                    .iter()
+                    .filter(|h| want.iter().any(|w| w.1 == h.1))
+                    .count();
+            }
+            hit as f64 / 1000.0
+        };
+        let batched =
+            Graph::build(Metric::L2, v, params, 1, &|_| true, &|| false, &|| 3).expect("built");
+        let base = recall(&row_by_row(Metric::L2, v, params, 1, &|_| true));
+        let got = recall(&batched);
+        assert!(got >= base - 0.02, "batched {got} row by row {base}");
+    }
+
+    /// 每批可用的线程数在批之间变化（在建的图数变化时），图不变；第一个在图中的行不是 0 号、只有一两行、
+    /// 全不在图中，都与逐行插入相同。
+    #[test]
+    fn varying_workers_and_leading_absent_rows_do_not_change_the_graph() {
+        let values = data(3000, 53);
+        let n = norms(&values, DIM);
+        let v = vecs(&values, &n);
+        let present = |r: u32| r >= 3 && r % 7 != 5;
+        let turns = std::cell::Cell::new(0usize);
+        let varying = || {
+            turns.set(turns.get() + 1);
+            [1, 8, 2, 5, 3][turns.get() % 5]
+        };
+        let a = Graph::build_with(
+            Metric::Ip,
+            v,
+            small(),
+            6,
+            &present,
+            &|| false,
+            &varying,
+            EAGER,
+        )
+        .expect("built");
+        let b = Graph::build_with(Metric::Ip, v, small(), 6, &present, &|| false, &|| 1, EAGER)
+            .expect("built");
+        assert!(turns.get() > 5);
+        assert_eq!(a, b);
+        let one = Batching { max: 1, ..EAGER };
+        for present in [
+            &present as &dyn Fn(u32) -> bool,
+            &|r: u32| r == 17 || r == 2900,
+            &|r: u32| r == 1234,
+            &|_: u32| false,
+        ] {
+            let g = Graph::build_with(Metric::L2, v, small(), 6, present, &|| false, &|| 3, one)
+                .expect("built");
+            assert_eq!(g, row_by_row(Metric::L2, v, small(), 6, present));
+        }
+    }
+
+    /// 全不在图中时也先检查取消，与此前逐行插入一致。
+    #[test]
+    fn cancellation_is_checked_even_without_rows() {
+        let values = data(10, 55);
+        let n = norms(&values, DIM);
+        let v = vecs(&values, &n);
+        assert!(Graph::build(Metric::L2, v, params(), 1, &|_| false, &|| true, &|| 2).is_none());
+        assert!(Graph::build(Metric::L2, v, params(), 1, &|_| false, &|| false, &|| 2).is_some());
+    }
+
+    #[test]
+    fn prefetch_covers_every_cache_line_of_the_row() {
+        assert_eq!(cache_lines(0, 512), (0, 8));
+        assert_eq!(cache_lines(4, 512), (4, 9));
+        assert_eq!(cache_lines(60, 4), (60, 1));
+        assert_eq!(cache_lines(60, 8), (60, 2));
+        assert_eq!(cache_lines(128, 64), (0, 1));
+        assert_eq!(cache_lines(65, 0), (1, 1));
+    }
+
+    /// 调用线程自己 panic 时，作用域等其余线程汇合后再传播。
+    #[test]
+    fn a_panicking_caller_waits_for_the_helpers() {
+        for _ in 0..20 {
+            let finished = AtomicUsize::new(0);
+            let caller = std::thread::current().id();
+            let mut scratches = vec![Scratch::new()];
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                par_map(4, 64, 1, &mut scratches, &|i, _| {
+                    if std::thread::current().id() == caller && i >= 3 {
+                        panic!("injected caller panic");
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    finished.fetch_add(1, AtomicOrdering::SeqCst);
+                })
+            }));
+            assert!(outcome.is_err());
+            let settled = finished.load(AtomicOrdering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert_eq!(finished.load(AtomicOrdering::SeqCst), settled);
+        }
+    }
+
+    /// 工作线程 panic：其余线程汇合后在调用线程继续传播，不挂住。
+    #[test]
+    fn a_panicking_worker_propagates_after_the_others_join() {
+        for bad in [0, 37, 99] {
+            let mut scratches = vec![Scratch::new()];
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                par_map(4, 100, 1, &mut scratches, &|i, _| {
+                    assert_ne!(i, bad, "injected worker panic");
+                    i
+                })
+            }));
+            assert!(outcome.is_err(), "{bad}");
+        }
+        let mut scratches = vec![Scratch::new()];
+        let squares = par_map(4, 100, 1, &mut scratches, &|i, _| i * i);
+        assert_eq!(squares, (0..100).map(|i| i * i).collect::<Vec<_>>());
+    }
+
+    /// 创建线程失败时由调用线程独自完成，建出的图不变。
+    #[test]
+    fn refused_worker_threads_fall_back_without_changing_the_graph() {
+        let values = data(2000, 47);
+        let n = norms(&values, DIM);
+        let v = vecs(&values, &n);
+        let build = || {
+            Graph::build_with(
+                Metric::L2,
+                v,
+                small(),
+                2,
+                &|_| true,
+                &|| false,
+                &|| 8,
+                EAGER,
+            )
+            .expect("built")
+        };
+        let normal = build();
+        REFUSE_SPAWN.with(|r| r.set(true));
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build));
+        REFUSE_SPAWN.with(|r| r.set(false));
+        assert_eq!(refused.expect("no panic"), normal);
     }
 
     #[test]
@@ -1150,7 +1804,7 @@ mod tests {
         let n = norms(&values, DIM);
         let v = vecs(&values, &n);
         let odd = |r: u32| !r.is_multiple_of(2);
-        let g = Graph::build(Metric::L2, v, params(), 3, &odd, &|| false).expect("built");
+        let g = Graph::build(Metric::L2, v, params(), 3, &odd, &|| false, &|| 3).expect("built");
         let mut scratch = Scratch::new();
         for q in data(10, 18).chunks(DIM) {
             let query = Query::new(Metric::L2, q);
@@ -1169,7 +1823,8 @@ mod tests {
         let q = [0.5f32; DIM];
         let query = Query::new(Metric::L2, &q);
         let empty = vecs(&[], &[]);
-        let g = Graph::build(Metric::L2, empty, params(), 1, &|_| true, &|| false).expect("built");
+        let g = Graph::build(Metric::L2, empty, params(), 1, &|_| true, &|| false, &|| 3)
+            .expect("built");
         assert_eq!(
             g.search(&query, empty, 10, 64, None, None, &mut scratch),
             Search::Hits(vec![])
@@ -1225,8 +1880,16 @@ mod tests {
         values[5 * DIM..6 * DIM].fill(0.0);
         let n = norms(&values, DIM);
         let v = vecs(&values, &n);
-        let g =
-            Graph::build(Metric::Cosine, v, params(), 4, &|r| r != 9, &|| false).expect("built");
+        let g = Graph::build(
+            Metric::Cosine,
+            v,
+            params(),
+            4,
+            &|r| r != 9,
+            &|| false,
+            &|| 3,
+        )
+        .expect("built");
         let k = key(700);
         let bytes = g.encode(&k);
         assert_eq!(Graph::decode(&bytes, &k).as_ref(), Some(&g));
@@ -1334,7 +1997,8 @@ mod tests {
             norms: &interleaved,
         }];
         let v = Vectors::new(&parts, DIM, 2, 1).expect("valid layout");
-        let b = Graph::build(Metric::Cosine, v, params(), 7, &|_| true, &|| false).expect("built");
+        let b = Graph::build(Metric::Cosine, v, params(), 7, &|_| true, &|| false, &|| 3)
+            .expect("built");
         assert_eq!(a, b);
     }
 
@@ -1358,8 +2022,8 @@ mod tests {
                 })
                 .collect();
             let v = Vectors::new(&parts, DIM, 1, 0).expect("valid layout");
-            let g =
-                Graph::build(Metric::Cosine, v, params(), 7, &|_| true, &|| false).expect("built");
+            let g = Graph::build(Metric::Cosine, v, params(), 7, &|_| true, &|| false, &|| 3)
+                .expect("built");
             assert_eq!(g, whole, "{cuts:?}");
             let q = &data(1, 38)[..];
             let query = Query::new(Metric::Cosine, q);
@@ -1402,7 +2066,7 @@ mod tests {
             calls.set(calls.get() + 1);
             calls.get() > 2
         };
-        assert!(Graph::build(Metric::L2, v, params(), 1, &|_| true, &cancel).is_none());
+        assert!(Graph::build(Metric::L2, v, params(), 1, &|_| true, &cancel, &|| 3).is_none());
         assert_eq!(calls.get(), 3);
     }
 }

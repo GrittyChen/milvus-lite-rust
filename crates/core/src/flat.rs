@@ -41,11 +41,17 @@ pub(crate) struct Query<'a> {
 
 impl<'a> Query<'a> {
     pub(crate) fn new(metric: Metric, vector: &'a [f32]) -> Self {
-        let norm = norm(vector);
+        // 范数只有 COSINE 使用；HNSW 建图时每个候选都要建一次 Query，其余度量省掉这一遍。
+        let inv_norm = if metric == Metric::Cosine {
+            let norm = norm(vector);
+            if norm == 0.0 { 0.0 } else { 1.0 / norm }
+        } else {
+            0.0
+        };
         Self {
             metric,
             vector,
-            inv_norm: if norm == 0.0 { 0.0 } else { 1.0 / norm },
+            inv_norm,
         }
     }
 

@@ -51,7 +51,7 @@
 | [0038](decisions/0038-nullable-dense-vectors.md) | nullable 稠密向量：3.x 写入时换成零向量的实测、按真实 Milvus 语义存为 Arrow null 的决策、pyarrow 低于 26 时 3.x 打不开的互通代价、解码三种形态与整批为空、检索排除、紧凑输出、`ref26` 互通环境 | |
 | [0039](decisions/0039-release-speedup.md) | 发行提速（决策 A 已由 0044 取代）：签发路径（头部、最后两个 job、签发工具的 import 闭包）相对已发布基线未变时演练可选、基线规则、候选结果格式 2 的 `dry_run_basis`；测试 job 直接取构建产物与已测摘要交叉核对；macOS 按平台限流；差分会话组只测量 | [试点](testing/0039-release-speedup-pilot.md) |
 | [0040](decisions/0040-reclaim-superseded-rows.md) | （搁置）回收被已提交新版本或已提交删除覆盖的旧版本行：写删负载下内存增长的定位与 3.x 对照、单文件重写的设计与原型数据、三方写删基线（本实现已低于 2.5.1）、重启条件与重启前须处理的评审事项 | |
-| [0041](decisions/0041-hnsw.md) | HNSW 向量索引：3.x（faiss）的行为真值与已登记的差异（AUTOINDEX 仍按 FLAT、`max(ef, 窗口)`、过滤回退）、自写纯 Rust 实现的理由、对齐口径与召回门槛、落盘与生命周期、原型基准数据与据此确定的取值 | [性能对照与参数标定](testing/0041-hnsw-performance.md) |
+| [0041](decisions/0041-hnsw.md) | HNSW 向量索引：3.x（faiss）的行为真值与已登记的差异（AUTOINDEX 仍按 FLAT、`max(ef, 窗口)`、过滤回退）、自写纯 Rust 实现的理由、对齐口径与召回门槛、落盘与生命周期、原型基准数据与据此确定的取值、段内确定性并行建图（第 6 步） | [性能对照与参数标定](testing/0041-hnsw-performance.md)、[段内并行建图的性能对照](testing/0041-hnsw-build-speedup.md) |
 | [0042](decisions/0042-pypi-prerelease.md) | 发布到 PyPI：只上传已发布 Release 的同一组文件、发布后才上传、可信发布与独立上传工作流、README 与检查器的改法、首个 PyPI 版本、只 yank 不删、TestPyPI 演练 | [TestPyPI 演练](testing/0042-pypi-pilot.md) |
 | [0043](decisions/0043-version-and-compatibility-commitments.md) | 1.0 起的版本与兼容承诺（自 1.0.0 起生效）：版本号规则、与 3.x 的行为、数据目录的升降级、pymilvus / Python / 平台的支持与预告、不在承诺内的项 | [macOS x86_64 升级矩阵](testing/upgrade-matrix-macos-x86_64.md) |
 | [0044](decisions/0044-release-and-iteration-process.md) | 日常迭代与发版流程：按路径分类跑 CI / Compare、取消重新计数、失败记录与偶发规则、从 `main` 打 tag 触发、正式运行范围、签发后自动发布与上传 PyPI、版本是否已用、停服段错误的停止条件；取代 0020、0021、0039、0042 的部分条款与 0022 | [失败记录](testing/failure-log.md)、[迁移验收](testing/0044-migration-acceptance.md) |

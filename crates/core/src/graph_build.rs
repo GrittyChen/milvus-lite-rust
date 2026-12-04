@@ -1,5 +1,6 @@
-//! 每个 Db 的 HNSW 后台构建（0041 第 3 步）：独立线程、不占维护线程与计算池；任务只持弱引用，构建全程不持锁，
-//! 发布交给 [`Db::publish_graph`]（许可 → flush 锁 → 状态读锁，与 compaction 相同）。失败按退避重新排队。
+//! 每个 Db 的 HNSW 后台构建（0041 第 3、6 步）：独立线程，段内建图另起作用域线程，都不占维护线程与计算池；
+//! 任务只持弱引用，构建全程不持锁，发布交给 [`Db::publish_graph`]（许可 → flush 锁 → 状态读锁，与 compaction
+//! 相同）。失败按退避重新排队。
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -141,11 +142,13 @@ pub(crate) fn is_graph_file(name: &str) -> bool {
     name.ends_with(GRAPH_SUFFIX) || name.contains(GRAPH_TMP_MARKER)
 }
 
-/// 在段的各块上建图。空向量的行（nullable，0038）不进图。被取消返回 Ok(None)。
+/// 在段的各块上建图。空向量的行（nullable，0038）不进图。被取消返回 Ok(None)。`workers` 每批给出可用的
+/// 线程数，不影响建出的图。
 pub(crate) fn build(
     task: &GraphTask,
     chunks: &[(usize, Arc<ChunkData>)],
     stop: &AtomicBool,
+    workers: &dyn Fn() -> usize,
 ) -> Result<Option<Graph>> {
     let mut parts = Vec::with_capacity(chunks.len());
     let mut columns = Vec::with_capacity(chunks.len());
@@ -178,6 +181,11 @@ pub(crate) fn build(
         !column.is_null(row - start)
     };
     let cancelled = || stop.load(Ordering::Acquire) || task.cancelled();
+    #[cfg(test)]
+    let workers = &|| {
+        crate::db::graph_panic(task);
+        workers()
+    };
     let graph = Graph::build(
         task.metric,
         vectors,
@@ -185,6 +193,7 @@ pub(crate) fn build(
         task.seed()?,
         &present,
         &cancelled,
+        workers,
     );
     if graph.is_none() && !cancelled() {
         return Err(EngineError::Storage(
@@ -224,7 +233,12 @@ pub(crate) fn attach_file(
 }
 
 /// 建图期间只持有块与 collection，不持有 Db；发布时才短暂升级 Db 的弱引用。
-fn run_task(owner: &Weak<Db>, task: &GraphTask, stop: &AtomicBool) -> Result<()> {
+fn run_task(
+    owner: &Weak<Db>,
+    task: &GraphTask,
+    stop: &AtomicBool,
+    workers: &dyn Fn() -> usize,
+) -> Result<()> {
     let (Some(chunks), Some(collection)) = (task.upgrade(), task.collection.upgrade()) else {
         return Ok(());
     };
@@ -240,7 +254,7 @@ fn run_task(owner: &Weak<Db>, task: &GraphTask, stop: &AtomicBool) -> Result<()>
     if attach_file(&collection, task, &chunks) {
         return Ok(());
     }
-    let Some(graph) = build(task, &chunks, stop)? else {
+    let Some(graph) = build(task, &chunks, stop, workers)? else {
         return Ok(());
     };
     let db = owner.upgrade().ok_or(EngineError::Closed)?;
@@ -266,6 +280,8 @@ pub(crate) struct GraphBuilder {
     idle: Condvar,
     stop: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// 段内建图的线程总预算 P：可用核数的一半，限制在 1 到 16，由在建的图平分（0041 第 6 步）。
+    budget: usize,
 }
 
 impl std::fmt::Debug for GraphBuilder {
@@ -282,6 +298,7 @@ impl GraphBuilder {
             idle: Condvar::new(),
             stop: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
+            budget: (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 16),
         })
     }
 
@@ -294,7 +311,8 @@ impl GraphBuilder {
         self.threads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 线程数为可用核数的 1/8，限制在 1 到 4（0041 第 3 步设计第 2 条）。
+    /// 构建线程数为可用核数的 1/8，限制在 1 到 4（0041 第 3 步设计第 2 条）；多张图之间并行，每张图在段内再用
+    /// [`GraphBuilder::workers`] 条线程（第 6 步）。
     pub(crate) fn start(self: &Arc<Self>, owner: Weak<Db>) -> Result<()> {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let count = (cores / 8).clamp(1, 4);
@@ -422,10 +440,15 @@ impl GraphBuilder {
         }
     }
 
+    /// 一张图每批可用的线程数（含构建线程自己）：预算由当前在建的图平分，只积压一个段时它独用全部预算。
+    fn workers(&self) -> usize {
+        (self.budget / self.state().running.max(1)).max(1)
+    }
+
     fn run(&self, owner: &Weak<Db>) {
         while let Some(mut task) = self.next() {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_task(owner, &task, &self.stop)
+                run_task(owner, &task, &self.stop, &|| self.workers())
             }))
             .unwrap_or_else(|payload| {
                 Err(EngineError::Storage(format!(

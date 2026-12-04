@@ -838,6 +838,24 @@ fn graph_pause(task: &crate::graph_build::GraphTask) {
     }
 }
 
+/// 测试用：`indexes_dir` 位于给定目录之下的下一次构建在建图中途 panic 一次（并行运行的其他测试不受影响）。
+#[cfg(test)]
+static GRAPH_PANIC: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn graph_panic(task: &crate::graph_build::GraphTask) {
+    let hit = {
+        let mut hooks = GRAPH_PANIC.lock().unwrap_or_else(|e| e.into_inner());
+        hooks
+            .iter()
+            .position(|root| task.indexes_dir.starts_with(root))
+            .map(|i| hooks.remove(i))
+    };
+    if hit.is_some() {
+        panic!("injected graph build panic");
+    }
+}
+
 impl Drop for Db {
     fn drop(&mut self) {
         self.graphs.stop();
@@ -7000,6 +7018,24 @@ mod tests {
                     "query {i}"
                 );
             }
+            db.close();
+        }
+
+        /// 建图中途 panic：构建线程捕获后按退避重排，重建成功；关闭不挂住（0041 第 6 步「取消、关闭与失败」）。
+        #[test]
+        fn a_panicking_build_is_retried_and_close_does_not_hang() {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let handle = hnsw_collection(&db);
+            let path = graph_file(root.path());
+            handle.write().release();
+            std::fs::remove_file(&path).unwrap();
+            GRAPH_PANIC.lock().unwrap().push(root.path().to_path_buf());
+            db.load_collection(&handle).unwrap();
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert!(GRAPH_PANIC.lock().unwrap().is_empty(), "the hook fired");
+            assert_eq!(handle.read().graph_count(), 1);
+            assert!(path.exists());
             db.close();
         }
 

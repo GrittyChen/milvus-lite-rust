@@ -215,10 +215,22 @@ def main():
         client.release_collection("c")
         client.load_collection("c")
     elif TAG == "rs" and IDX == "HNSW":
-        while not graphs_ready(db):
-            if time.perf_counter() - s > 3600:
+        # 等图期间单个客户端连续做 nq1，供 0041 第 6 步的实测关口与 FLAT 臂的 nq1 比较（未建完的段按 FLAT 检索）。
+        during, checked = [], 0.0
+        qs = queries.tolist()
+        while True:
+            now = time.perf_counter()
+            if now - checked >= 0.5:
+                if graphs_ready(db):
+                    break
+                checked = now
+            if now - s > 3600:
                 raise RuntimeError("图在一小时内没有建完")
-            time.sleep(0.5)
+            client.search("c", data=[qs[len(during) % len(qs)]], limit=K, output_fields=["id"],
+                          search_params=SEARCH_PARAMS)
+            during.append((time.perf_counter() - now) * 1000)
+        if during:
+            out["during_build_nq1"] = {"p50_ms": pctl(during, 0.5), "p99_ms": pctl(during, 0.99), "n": len(during)}
     out["ready_s"] = round(time.perf_counter() - s, 2)
     if TAG == "rs":
         out["segments"] = segments(db)
