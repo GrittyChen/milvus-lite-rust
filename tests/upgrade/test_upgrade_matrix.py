@@ -22,8 +22,8 @@ def test_release_list_rule_excludes_pilots():
 
 
 @pytest.mark.parametrize("tags, message", [
-    ([f"v{v}" for v in sc.VERSIONS[:-1]], "missing \\['1.0.0'\\]"),
-    ([f"v{v}" for v in sc.VERSIONS] + ["v1.0.1"], "extra \\['1.0.1'\\]"),
+    ([f"v{v}" for v in sc.VERSIONS[:-1]], "missing \\['1.0.1'\\]"),
+    ([f"v{v}" for v in sc.VERSIONS] + ["v1.0.2"], "extra \\['1.0.2'\\]"),
 ])
 def test_release_list_mismatch_fails(tags, message):
     with pytest.raises(SystemExit, match=message):
@@ -470,7 +470,9 @@ def test_sums_and_native_digest(tmp_path):
 
 def test_wheel_names():
     assert um.wheel_name("0.1.0rc1", "linux-x86_64") == "milvus_lite_rust-0.1.0rc1-cp310-abi3-manylinux_2_28_x86_64.whl"
+    assert um.wheel_name("1.0.1", "macos-x86_64") == "milvus_lite_rust-1.0.1-cp310-abi3-macosx_11_0_x86_64.whl"
     assert set(um.DOCKER_PLATFORMS) < set(um.PLATFORM_TAGS)
+    assert set(um.PYTHON_REQUESTS) <= set(um.PLATFORM_TAGS) - set(um.DOCKER_PLATFORMS)
 
 
 def test_container_records_missing_image_id(tmp_path):

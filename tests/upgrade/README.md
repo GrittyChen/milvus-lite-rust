@@ -75,7 +75,8 @@
 python tests/upgrade/upgrade_matrix.py prepare --out <inputs> --platforms macos-arm64 linux-aarch64 linux-x86_64 \
     --new-wheel <wheel>... --new-sha256 <sha256>...
 
-# macOS arm64：在本机执行输入目录中的工具副本
+# macOS：在本机执行输入目录中的工具副本。macOS x86_64 把 --platform 换成 macos-x86_64：
+# venv 使用 x86_64 的 CPython，在 Apple 芯片上经 Rosetta 执行
 python <inputs>/tool/upgrade_matrix.py run --inputs <inputs> --work <work> --platform macos-arm64 \
     --new-version <版本> --new-sha256 <sha256>
 
@@ -88,7 +89,7 @@ python <inputs>/tool/upgrade_matrix.py container --inputs <inputs> --platform li
 
 `--versions` 与 `--states` 只用于调试单格，正式结果须覆盖全部版本与状态。`--remote-dir` 须为远端尚不存在的绝对路径（结束后整个删除）；`--uv-version` 是容器中安装的 uv 版本。取回结果失败时容器与远端目录都保留，并打印其位置。
 
-每个版本一个 venv（CPython 3.12），装该版本的 wheel 与 [sdk30.txt](../../.github/ci/requirements/sdk30.txt) 固定的 pymilvus；安装后核对版本号与原生模块哈希。`--index-url` 只用于 PyPI 依赖，本项目的 wheel 一律来自 Release 并按 `SHA256SUMS` 核对。镜像按多架构 manifest list 的 digest 引用。
+每个版本一个 venv（CPython 3.12，汇总记录其架构），装该版本的 wheel 与 [sdk30.txt](../../.github/ci/requirements/sdk30.txt) 固定的 pymilvus；安装后核对版本号与原生模块哈希。`--index-url` 只用于 PyPI 依赖，本项目的 wheel 一律来自 Release 并按 `SHA256SUMS` 核对。镜像按多架构 manifest list 的 digest 引用。
 
 结果目录的 `summary.json` 记录：工具与约束文件的哈希、uv 版本、新旧 wheel 与原生模块的哈希、每个 venv 的 Python 版本、`pip freeze` 与包索引、平台与主机、白名单、每格结果（含实际核对的集合与探针 `checked`、数据文件数）、停服崩溃、HNSW recall 与图文件比较；容器执行时另有 `container.json` 记录镜像引用与镜像 ID。失败、无法构造或有崩溃的格逐格连同数据目录保留，各步骤日志逐格保存在 `logs/` 下。验收记录按[证据的存放与复核范围](../../docs/testing/README.md)写作本地留存。
 

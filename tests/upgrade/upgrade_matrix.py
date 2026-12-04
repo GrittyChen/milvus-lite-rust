@@ -30,8 +30,10 @@ import scenario as sc  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 CONSTRAINTS = REPO / ".github/ci/requirements/sdk30.txt"
-PLATFORM_TAGS = {"macos-arm64": "macosx_11_0_arm64", "linux-aarch64": "manylinux_2_28_aarch64",
-                 "linux-x86_64": "manylinux_2_28_x86_64"}
+PLATFORM_TAGS = {"macos-arm64": "macosx_11_0_arm64", "macos-x86_64": "macosx_11_0_x86_64",
+                 "linux-aarch64": "manylinux_2_28_aarch64", "linux-x86_64": "manylinux_2_28_x86_64"}
+# venv 的解释器请求：默认取驱动主机的架构；macOS x86_64 显式要 x86_64 的 CPython，Apple 芯片上经 Rosetta 执行
+PYTHON_REQUESTS = {"macos-x86_64": "cpython-3.12-macos-x86_64"}
 DOCKER_PLATFORMS = {"linux-aarch64": "linux/arm64", "linux-x86_64": "linux/amd64"}
 GRAPH_REFERENCE = "0.9.0rc2"    # 为 < 0.8.0rc1 目录建图的对照版本（与新版本同样的确定性构建）
 STEP_TIMEOUT = 1800
@@ -154,15 +156,16 @@ class Env:
         pin = next(line.split("==")[1].strip() for line in constraints.read_text().splitlines()
                    if line.startswith("pymilvus=="))
         uv = [self.uv]
-        subprocess.run(uv + ["venv", "-q", "-p", "3.12", str(venv)], check=True, env=self.uv_env())
+        subprocess.run(uv + ["venv", "-q", "-p", PYTHON_REQUESTS.get(self.label, "3.12"), str(venv)], check=True,
+                       env=self.uv_env())
         python = venv / "bin/python"
         subprocess.run(uv + ["pip", "install", "-q", "--python", str(python), "--no-deps", str(wheel)], check=True,
                        env=self.uv_env())
         subprocess.run(uv + ["pip", "install", "-q", "--python", str(python), "-c", str(constraints),
                              f"pymilvus=={pin}"], check=True, env=self.uv_env())
-        version, native, py = subprocess.run([str(python), "-B", "-c", IDENTITY + ";import platform;"
-                                              "print(platform.python_version())"], check=True, capture_output=True,
-                                             text=True).stdout.split()
+        version, native, py, machine = subprocess.run(
+            [str(python), "-B", "-c", IDENTITY + ";import platform;print(platform.python_version(), platform.machine())"],
+            check=True, capture_output=True, text=True).stdout.split()
         if (version, native) != (expected_version, native_sha256(wheel)):
             raise SystemExit(f"{key}: installed {version} with native {native}, expected {expected_version} "
                              f"with {native_sha256(wheel)}")
@@ -170,7 +173,7 @@ class Env:
                                 text=True).stdout.splitlines()
         self.venvs[key] = python
         self.info[key] = {"version": version, "wheel": Path(wheel).name, "wheel_sha256": sha256(wheel),
-                          "native_sha256": native, "python": py, "freeze": freeze,
+                          "native_sha256": native, "python": py, "machine": machine, "freeze": freeze,
                           "index": self.index_url or "default"}
         return python
 
