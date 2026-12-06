@@ -1048,12 +1048,7 @@ fn evaluate(
     n: usize,
     live: &SourceBits,
 ) -> ColumnResult<SourceBits> {
-    let mut keys = std::collections::BTreeSet::new();
-    for operand in tree.operands.iter().flatten() {
-        if let Operand::Dynamic(key) = operand {
-            keys.insert(key.as_str());
-        }
-    }
+    let keys = dynamic_keys(tree);
     let mut bound = std::collections::BTreeMap::new();
     for key in &keys {
         // 每个键只逐行查一遍 meta：推断看全部行的原始取值（含 null），物化只取存活行的非 null 值。
@@ -1084,6 +1079,30 @@ fn evaluate(
             },
         );
     }
+    evaluate_bound(tree, base, &keys, &bound, n, live)
+}
+
+/// 树引用的动态键，按键名排序：推断与绑定都按这个顺序。
+pub(super) fn dynamic_keys(tree: &Tree) -> std::collections::BTreeSet<&str> {
+    tree.operands
+        .iter()
+        .flatten()
+        .filter_map(|operand| match operand {
+            Operand::Dynamic(key) => Some(key.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 动态键已绑定成列之后的树求值；`live` 的约定同 [`evaluate`]。
+fn evaluate_bound(
+    tree: &Tree,
+    base: &[ColumnData],
+    keys: &std::collections::BTreeSet<&str>,
+    bound: &std::collections::BTreeMap<&str, Column<'_>>,
+    n: usize,
+    live: &SourceBits,
+) -> ColumnResult<SourceBits> {
     let collision = |operand: &Operand| match operand {
         Operand::Dynamic(key) => tree
             .names
@@ -1267,6 +1286,51 @@ fn evaluate(
     matching(root, n)
 }
 pub(super) fn evaluate_rows(tree: &Tree, rows: &[DynamicRow<'_>]) -> Result<SourceBits> {
+    let columns = super::dynamic::source_columns(rows, &referenced_columns(tree), true)?;
+    let meta: Vec<_> = rows.iter().map(|row| row.meta).collect();
+    match evaluate(tree, &columns, &meta, rows.len(), &all(rows.len())) {
+        Ok(mask) => Ok(mask),
+        Err(Failure::Kernel(_)) if tree.backend == Backend::Hybrid => {
+            #[cfg(test)]
+            super::dynamic::count_python_fallback();
+            super::python::evaluate_tree(tree, rows)
+        }
+        Err(Failure::Kernel(error) | Failure::Fatal(error)) => Err(error),
+    }
+}
+
+/// 整源路线分相求值的一段（0045 第 2 步），约定同 [`super::dynamic::evaluate_segment`]：各键（[`dynamic_keys`]
+/// 的顺序）的形状由整源推断得出，任何错误（含 Hybrid 回退 Python 的内核错误）都返回 `None`。
+pub(super) fn evaluate_segment(
+    tree: &Tree,
+    rows: &[DynamicRow<'_>],
+    shapes: &[Shape],
+    values: &[Vec<Option<&serde_json::Value>>],
+) -> Option<SourceBits> {
+    let columns = super::dynamic::source_columns(rows, &referenced_columns(tree), true).ok()?;
+    let keys = dynamic_keys(tree);
+    if keys.len() != shapes.len() || keys.len() != values.len() {
+        return None;
+    }
+    let mut bound = std::collections::BTreeMap::new();
+    for ((key, &shape), values) in keys.iter().zip(shapes).zip(values) {
+        let (data, valid) = materialize_values(values, shape).ok()?;
+        bound.insert(
+            *key,
+            Column {
+                data: Cow::Owned(data),
+                valid,
+                shape,
+                scalar: false,
+                temporal: Temporal::None,
+            },
+        );
+    }
+    evaluate_bound(tree, &columns, &keys, &bound, rows.len(), &all(rows.len())).ok()
+}
+
+/// 树引用的 schema 列：整源路线只物化这些列。
+fn referenced_columns(tree: &Tree) -> std::collections::BTreeSet<usize> {
     // text_match 的字段只在逐行回退里读取，不必物化；按节点排除，同一列被别的节点引用时仍要保留。
     let text_fields: HashSet<usize> = tree
         .ast
@@ -1277,8 +1341,7 @@ pub(super) fn evaluate_rows(tree: &Tree, rows: &[DynamicRow<'_>]) -> Result<Sour
             _ => None,
         })
         .collect();
-    let referenced = tree
-        .operands
+    tree.operands
         .iter()
         .enumerate()
         .filter(|(id, _)| !text_fields.contains(id))
@@ -1290,16 +1353,7 @@ pub(super) fn evaluate_rows(tree: &Tree, rows: &[DynamicRow<'_>]) -> Result<Sour
                 None
             }
         })
-        .collect();
-    let columns = super::dynamic::source_columns(rows, &referenced, true)?;
-    let meta: Vec<_> = rows.iter().map(|row| row.meta).collect();
-    match evaluate(tree, &columns, &meta, rows.len(), &all(rows.len())) {
-        Ok(mask) => Ok(mask),
-        Err(Failure::Kernel(_)) if tree.backend == Backend::Hybrid => {
-            super::python::evaluate_tree(tree, rows)
-        }
-        Err(Failure::Kernel(error) | Failure::Fatal(error)) => Err(error),
-    }
+        .collect()
 }
 
 /// 在一个块的原列上求值，只用于 [`Tree::chunk_local`] 的树：列式路线上每行的结果只取决于本行，与整源路径

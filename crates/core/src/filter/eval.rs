@@ -552,6 +552,53 @@ impl Predicate {
         }
     }
 
+    /// 整源路线能否分相求值（0045 第 2 步）：能时返回引用的动态键，顺序即 [`Self::evaluate_segment`] 的
+    /// `types` 与 `values` 的顺序。Python 路线的树与含 text_match 的树（列式路线必定回退 Python）不分相。
+    pub(crate) fn staged_keys(&self) -> Option<Vec<&str>> {
+        self.field_names.as_ref()?;
+        match &self.tree {
+            Some(tree) => {
+                let text_match = tree
+                    .ast
+                    .nodes
+                    .iter()
+                    .any(|node| matches!(node.kind, super::parser::Kind::TextMatch { .. }));
+                (tree.backend != super::tree::Backend::Python && !text_match)
+                    .then(|| super::columns::dynamic_keys(tree).into_iter().collect())
+            }
+            None => Some(super::dynamic::dynamic_keys(self).into_iter().collect()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uses_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
+    /// 在源内存活行序列的一段上求值：`types` 是整源推断出的各键类型，`values` 是这一段上各键按行对齐的
+    /// 非 null 取值。先做这一段的转换检查，再物化、求值。整源路线在这里会回退 Python 或报错的一律返回
+    /// `None`：报错与回退取决于整个源，由调用方回到串行路径重跑。
+    pub(crate) fn evaluate_segment<'a>(
+        &self,
+        rows: &[super::dynamic::DynamicRow<'a>],
+        types: &[super::dynamic::KeyType<'a>],
+        values: &[Vec<Option<&'a serde_json::Value>>],
+    ) -> Option<SourceBits> {
+        if types.len() != values.len()
+            || !types
+                .iter()
+                .zip(values)
+                .all(|(ty, values)| ty.converts(values))
+        {
+            return None;
+        }
+        let shapes: Vec<_> = types.iter().map(|ty| ty.shape()).collect();
+        match &self.tree {
+            Some(tree) => super::columns::evaluate_segment(tree, rows, &shapes, values),
+            None => super::dynamic::evaluate_segment(self, rows, &shapes, values),
+        }
+    }
+
     pub(crate) fn evaluate(&self, columns: &[ColumnData], live: &SourceBits) -> Result<SourceBits> {
         self.evaluate_columns(columns, live)
     }

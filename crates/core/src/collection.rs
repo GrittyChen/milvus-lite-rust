@@ -2294,15 +2294,20 @@ impl<'a> Filtering<'a> {
     }
 }
 
-/// 块级并行的粒度。叶子任务的行数取 `max(min_leaf_rows, ⌈可并行行数 / (线程数 × leaves_per_thread)⌉)`：
+/// 并行过滤的粒度。叶子任务的行数取 `max(min_leaf_rows, ⌈可并行行数 / (线程数 × leaves_per_thread)⌉)`：
 /// 每个请求压进计算池的叶子数随线程数封顶、不随数据量增长：并发过滤时检索的叶子排在过滤叶子之后，
-/// 叶子越多检索 p99 越高（标定见 0045）。可并行的行数低于 `min_rows` 或叶子少于 `min_leaves` 时不走批量入口，直接串行。
+/// 叶子越多检索 p99 越高（标定见 0045）。按块路线与整源路线各自计算：可并行的行数低于 `min_rows` 或叶子
+/// 少于 `min_leaves` 的那一部分在调用线程上串行，两部分都如此时不走批量入口。整源路线按源分批，每批的
+/// 存活行不超过 `batch_rows`（单个源超过时自成一批），限制跨相保留的定位与取值的峰值。同一计算池上
+/// 至多 `max_requests` 个请求同时并行，其余请求不走批量入口（[`Compute::admit_filter`]）。
 #[derive(Debug, Clone, Copy)]
 struct FilterGrain {
     leaves_per_thread: usize,
     min_leaf_rows: usize,
     min_rows: usize,
     min_leaves: usize,
+    batch_rows: usize,
+    max_requests: usize,
 }
 
 impl FilterGrain {
@@ -2312,15 +2317,20 @@ impl FilterGrain {
         min_leaf_rows: 2048,
         min_rows: 16384,
         min_leaves: 2,
+        batch_rows: 1 << 22,
+        max_requests: 1,
     };
-    /// 端到端与差分用例的数据量都低于生产门槛；测试构建取最小粒度（每块一个叶子），单个叶子也走批量
-    /// 入口（在调用线程上执行），使打包、写回与出错重跑都被走到。
+    /// 端到端与差分用例的数据量都低于生产门槛；测试构建取最小粒度（按块路线每块一个叶子、整源路线每行
+    /// 一个叶子、每个源一批、不限并发请求数），单个叶子也走批量入口（在调用线程上执行），使打包、分段推断、写回与出错
+    /// 重跑都被走到。
     #[cfg(feature = "filter-parallel-test")]
     const SERVICE: Self = Self {
         leaves_per_thread: usize::MAX,
         min_leaf_rows: 1,
         min_rows: 0,
         min_leaves: 1,
+        batch_rows: 1,
+        max_requests: usize::MAX,
     };
 
     fn leaf_rows(&self, total: usize, threads: usize) -> usize {
@@ -2396,10 +2406,11 @@ fn plan_leaves(
     }
 }
 
-/// 按块路线的块级并行（0045 第 1 步）。可逐块求值的源（谓词为 `chunk_local`、存活行不少于一半）中
-/// 有存活行的块跨源平铺、打包成叶子，一次 `for_each`；其余源在调用线程上按源序走整源路线。按块结果与
-/// 整源求值在成功时逐位相同，但报错的文案与先后取决于串行的遍历顺序与按块失败后的整源回落，
-/// 因此任何失败（含整源路线的源出错）都不返回错误，由调用方整体回到串行路径重跑。
+/// 并行过滤（0045）。可逐块求值的源（谓词为 `chunk_local`、存活行不少于一半）中有存活行的块跨源平铺、
+/// 打包成叶子，一次 `for_each`（第 1 步）；其余源走整源路线，能分相时跨源分相并行（第 2 步，见
+/// [`filter_staged`]），否则在调用线程上按源序串行。成功时结果与串行逐位相同，但报错的文案与先后取决于
+/// 串行的遍历顺序、按块失败后的整源回落与整源的类型推断，因此任何失败（含整源路线的源出错或回退
+/// Python）都不返回错误，由调用方整体回到串行路径重跑。并行前先取并发准入的名额，取不到时不走批量入口。
 fn filter_parallel(
     chunks: &mut [Chunk],
     predicate: &crate::filter::Predicate,
@@ -2409,44 +2420,272 @@ fn filter_parallel(
     if !predicate.requires_source_rows() {
         return Batch::NotTried;
     }
-    let plan = plan_leaves(chunks, predicate.chunk_local(), grain, compute.threads());
-    if plan.total < grain.min_rows || plan.leaves.len() < grain.min_leaves.max(1) {
+    let threads = compute.threads();
+    let plan = plan_leaves(chunks, predicate.chunk_local(), grain, threads);
+    let chunked = plan.total >= grain.min_rows && plan.leaves.len() >= grain.min_leaves.max(1);
+    let staged = predicate
+        .staged_keys()
+        .and_then(|keys| Some((keys, plan_staged(chunks, &plan.whole, grain, threads)?)));
+    if !chunked && staged.is_none() {
         return Batch::NotTried;
     }
+    // 名额绑定到具名变量、持有到返回；写成 `_` 会立即归还。
+    let Some(_admission) = compute.admit_filter(grain.max_requests) else {
+        return Batch::NotTried;
+    };
     let FilterPlan {
         tasks,
         whole,
         leaves,
         ..
     } = plan;
-    let mut leaves: Vec<FilterLeaf> = leaves
-        .into_iter()
-        .map(|tasks| FilterLeaf { tasks, masks: None })
-        .collect();
-    {
-        let chunks: &[Chunk] = chunks;
-        let tasks = &tasks;
-        compute.for_each(&mut leaves, |leaf| {
-            leaf.masks = tasks[leaf.tasks.clone()]
-                .iter()
-                .map(|&i| predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live))
-                .collect();
-        });
-    }
-    for leaf in leaves {
-        let Some(masks) = leaf.masks else {
-            return Batch::Failed;
-        };
-        for (&i, mask) in tasks[leaf.tasks].iter().zip(masks) {
+    if chunked {
+        let mut leaves: Vec<FilterLeaf> = leaves
+            .into_iter()
+            .map(|tasks| FilterLeaf { tasks, masks: None })
+            .collect();
+        {
+            let chunks: &[Chunk] = chunks;
+            let tasks = &tasks;
+            compute.for_each(&mut leaves, |leaf| {
+                leaf.masks = tasks[leaf.tasks.clone()]
+                    .iter()
+                    .map(|&i| predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live))
+                    .collect();
+            });
+        }
+        for leaf in leaves {
+            let Some(masks) = leaf.masks else {
+                return Batch::Failed;
+            };
+            for (&i, mask) in tasks[leaf.tasks].iter().zip(masks) {
+                chunks[i].live = mask;
+            }
+        }
+    } else {
+        for i in tasks {
+            let Some(mask) = predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live) else {
+                return Batch::Failed;
+            };
             chunks[i].live = mask;
         }
     }
-    for range in whole {
-        if filter_whole_source(&mut chunks[range], predicate).is_err() {
-            return Batch::Failed;
+    match staged {
+        Some((keys, plan)) => {
+            if !filter_staged(chunks, &plan, &keys, predicate, compute) {
+                return Batch::Failed;
+            }
+        }
+        None => {
+            for range in whole {
+                if filter_whole_source(&mut chunks[range], predicate).is_err() {
+                    return Batch::Failed;
+                }
+            }
         }
     }
+    #[cfg(test)]
+    ADMISSION_HELD_AT_END.with(|held| held.set(compute.admit_filter(grain.max_requests).is_none()));
     Batch::Adopted
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 批量入口采用前名额是否仍被占用：名额误绑到 `_` 时取得即归还，结果不变，只能由此观察。
+    static ADMISSION_HELD_AT_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 整源路线分相并行的分工：有存活行的源（块区间、存活行数），按 `batch_rows` 分成的批（`sources` 的
+/// 相邻区间），以及每个叶子的行数。
+#[derive(Debug)]
+struct StagedPlan {
+    sources: Vec<(std::ops::Range<usize>, usize)>,
+    batches: Vec<std::ops::Range<usize>>,
+    leaf_rows: usize,
+}
+
+/// 存活行为 0 的源不进计划，与串行一样不推断、不校验字面量、不求值。存活行总数低于 `min_rows` 或叶子
+/// 少于 `min_leaves` 时返回 `None`，由调用方串行走整源路线。
+fn plan_staged(
+    chunks: &[Chunk],
+    whole: &[std::ops::Range<usize>],
+    grain: FilterGrain,
+    threads: usize,
+) -> Option<StagedPlan> {
+    let sources: Vec<_> = whole
+        .iter()
+        .map(|range| {
+            let live: usize = chunks[range.clone()]
+                .iter()
+                .map(|c| c.live.count_live())
+                .sum();
+            (range.clone(), live)
+        })
+        .filter(|&(_, live)| live > 0)
+        .collect();
+    let total: usize = sources.iter().map(|&(_, live)| live).sum();
+    let leaf_rows = grain.leaf_rows(total, threads);
+    let leaves: usize = sources
+        .iter()
+        .map(|&(_, live)| live.div_ceil(leaf_rows))
+        .sum();
+    if total < grain.min_rows || leaves < grain.min_leaves.max(1) {
+        return None;
+    }
+    let mut batches = Vec::new();
+    let (mut start, mut rows) = (0, 0);
+    for (i, &(_, live)) in sources.iter().enumerate() {
+        if i > start && rows + live > grain.batch_rows {
+            batches.push(start..i);
+            (start, rows) = (i, 0);
+        }
+        rows += live;
+    }
+    if start < sources.len() {
+        batches.push(start..sources.len());
+    }
+    Some(StagedPlan {
+        sources,
+        batches,
+        leaf_rows,
+    })
+}
+
+/// 分相的叶子：一个源（批内下标 `source`）存活行序列的一段 `rows`，及这一段上各键的取值与推断统计、
+/// 求值结果。
+struct StagedLeaf<'a> {
+    source: usize,
+    rows: std::ops::Range<usize>,
+    values: Vec<Vec<Option<&'a serde_json::Value>>>,
+    scans: Vec<crate::filter::KeyScan<'a>>,
+    mask: Option<SourceBits>,
+}
+
+/// 整源路线的分相并行（0045 第 2 步），逐批执行：列出各源的存活行（按 3.x 的遍历先后）→ 并行收集各段
+/// 引用的动态键取值并各自统计推断 → 逐源按段序合并推断、定类型 → 并行做转换检查、物化与求值 → 写回。
+/// 各相对一批中的全部源一次 `for_each`。任何一段推断回退、转换失败或求值出错都返回 false，块表可能已
+/// 部分改动。
+fn filter_staged(
+    chunks: &mut [Chunk],
+    plan: &StagedPlan,
+    keys: &[&str],
+    predicate: &crate::filter::Predicate,
+    compute: &Compute,
+) -> bool {
+    for batch in plan.batches.iter().cloned() {
+        let sources = &plan.sources[batch];
+        let Some((locations, leaves)) =
+            staged_masks(chunks, sources, keys, predicate, compute, plan.leaf_rows)
+        else {
+            return false;
+        };
+        for (source, rows, mask) in leaves {
+            let base = sources[source].0.start;
+            for (j, &(chunk, row)) in locations[source][rows].iter().enumerate() {
+                if !mask.get(j) {
+                    chunks[base + chunk].live.set(row, false);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 一个源按行序排列的存活行定位（源内块下标、块内行号）。
+type LiveRows = Vec<(usize, usize)>;
+
+/// 一段的求值结果：所属源、在该源定位中的区间、该段各行是否命中。
+type SegmentMask = (usize, std::ops::Range<usize>, SourceBits);
+
+/// 一批源的分相求值，返回各源的存活行定位与各段结果。
+fn staged_masks(
+    chunks: &[Chunk],
+    sources: &[(std::ops::Range<usize>, usize)],
+    keys: &[&str],
+    predicate: &crate::filter::Predicate,
+    compute: &Compute,
+    leaf_rows: usize,
+) -> Option<(Vec<LiveRows>, Vec<SegmentMask>)> {
+    let locations: Vec<LiveRows> = sources
+        .iter()
+        .map(|(range, _)| ordered_live_rows(&chunks[range.clone()]))
+        .collect();
+    let mut leaves: Vec<StagedLeaf> = Vec::new();
+    for (source, rows) in locations.iter().enumerate() {
+        for start in (0..rows.len()).step_by(leaf_rows.max(1)) {
+            leaves.push(StagedLeaf {
+                source,
+                rows: start..rows.len().min(start + leaf_rows.max(1)),
+                values: Vec::new(),
+                scans: Vec::new(),
+                mask: None,
+            });
+        }
+    }
+    let leaf_chunks = |leaf: &StagedLeaf| -> (&[Chunk], &[(usize, usize)]) {
+        (
+            &chunks[sources[leaf.source].0.clone()],
+            &locations[leaf.source][leaf.rows.clone()],
+        )
+    };
+    compute.for_each(&mut leaves, |leaf| {
+        let (chunks, locations) = leaf_chunks(leaf);
+        let meta: Vec<_> = locations
+            .iter()
+            .map(|&(i, row)| chunks[i].meta.as_ref().map(|m| &m[row]))
+            .collect();
+        leaf.values = keys
+            .iter()
+            .map(|key| crate::filter::key_values(&meta, key))
+            .collect();
+        leaf.scans = leaf
+            .values
+            .iter()
+            .map(|values| crate::filter::KeyScan::scan(values))
+            .collect();
+    });
+    // 推断依赖整个源的行序（顶层停止、对象字段的首次出现顺序），逐源按段序合并。
+    let mut types: Vec<Vec<crate::filter::KeyType>> = Vec::with_capacity(sources.len());
+    let mut merged: Vec<Option<crate::filter::KeyScan>> = Vec::new();
+    let mut current = None;
+    for leaf in &mut leaves {
+        if current != Some(leaf.source) {
+            if current.is_some() {
+                types.push(resolve_scans(&mut merged)?);
+            }
+            current = Some(leaf.source);
+            merged = keys.iter().map(|_| None).collect();
+        }
+        for (slot, scan) in merged.iter_mut().zip(std::mem::take(&mut leaf.scans)) {
+            *slot = Some(match slot.take() {
+                Some(done) => done.then(scan),
+                None => scan,
+            });
+        }
+    }
+    if current.is_some() {
+        types.push(resolve_scans(&mut merged)?);
+    }
+    compute.for_each(&mut leaves, |leaf| {
+        let (chunks, locations) = leaf_chunks(leaf);
+        let rows = dynamic_rows(chunks, locations);
+        leaf.mask = predicate.evaluate_segment(&rows, &types[leaf.source], &leaf.values);
+        leaf.values = Vec::new();
+    });
+    let leaves = leaves
+        .into_iter()
+        .map(|leaf| Some((leaf.source, leaf.rows, leaf.mask?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some((locations, leaves))
+}
+
+fn resolve_scans<'a>(
+    merged: &mut [Option<crate::filter::KeyScan<'a>>],
+) -> Option<Vec<crate::filter::KeyType<'a>>> {
+    merged
+        .iter_mut()
+        .map(|scan| scan.take()?.resolve())
+        .collect()
 }
 
 /// 对一个数据源的块求值过滤，清掉不匹配行的有效位。需要源内全部行的表达式按 3.x 对整个
@@ -2507,8 +2746,21 @@ fn ordered_live_rows(chunks: &[Chunk]) -> Vec<(usize, usize)> {
     let mut locations: Vec<_> = (0..chunks.len())
         .flat_map(|chunk| chunks[chunk].live.live_rows().map(move |row| (chunk, row)))
         .collect();
-    locations.sort_unstable_by_key(|&(i, row)| row_order(&chunks[i], row));
+    if !physical_order(chunks) {
+        locations.sort_unstable_by_key(|&(i, row)| row_order(&chunks[i], row));
+    }
     locations
+}
+
+/// 各块都是原始代（位次 = 段内起始行 + 行号）、按起始行先后排列且互不重叠时，按块序、块内行序收集的
+/// 存活行已按位次升序，不必排序。
+fn physical_order(chunks: &[Chunk]) -> bool {
+    let mut end = 0;
+    chunks.iter().all(|chunk| {
+        let ok = chunk.generation == 0 && chunk.row_start >= end;
+        end = chunk.row_start + chunk.live.len;
+        ok
+    })
 }
 
 fn row_order(chunk: &Chunk, row: usize) -> u64 {

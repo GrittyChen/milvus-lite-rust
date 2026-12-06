@@ -34,6 +34,47 @@ pub(super) fn evaluate_rows(predicate: &Predicate, rows: &[DynamicRow<'_>]) -> R
     if rows.is_empty() {
         return Ok(SourceBits::new(0));
     }
+    let columns = source_columns(rows, &referenced_columns(predicate), false)?;
+    let meta: Vec<_> = rows.iter().map(|row| row.meta).collect();
+    evaluate(
+        predicate,
+        &columns,
+        &meta,
+        &SourceBits::from_live(&vec![true; rows.len()]),
+    )
+}
+
+/// 整源路线分相求值的一段（0045 第 2 步）：`rows` 是源内存活行序列的一段，各键的形状已由整源推断得出，
+/// `values` 是这一段上各键（[`dynamic_keys`] 的顺序）按行对齐的非 null 取值。整源路线在这里会回退
+/// Python 或报错的，一律返回 `None`，由调用方回到串行路径重跑。
+pub(super) fn evaluate_segment(
+    predicate: &Predicate,
+    rows: &[DynamicRow<'_>],
+    shapes: &[Shape],
+    values: &[Vec<Option<&Value>>],
+) -> Option<SourceBits> {
+    let columns = source_columns(rows, &referenced_columns(predicate), false).ok()?;
+    let keys = dynamic_keys(predicate);
+    if keys.len() != shapes.len() || keys.len() != values.len() {
+        return None;
+    }
+    let bound = shapes
+        .iter()
+        .zip(values)
+        .map(|(&shape, values)| {
+            let (column, valid) = materialize_values(values, shape)?;
+            Ok((column, shape, valid))
+        })
+        .collect::<Result<Vec<_>>>()
+        .ok()?;
+    let live = SourceBits::from_live(&vec![true; rows.len()]);
+    evaluate_bound(predicate, &columns, &keys, bound, &live)
+        .ok()
+        .flatten()
+}
+
+/// 比较项引用的 schema 列：整源路线只物化这些列。
+fn referenced_columns(predicate: &Predicate) -> BTreeSet<usize> {
     let mut referenced = BTreeSet::new();
     for term in &predicate.terms {
         let operands = match term {
@@ -46,14 +87,31 @@ pub(super) fn evaluate_rows(predicate: &Predicate, rows: &[DynamicRow<'_>]) -> R
             }
         }
     }
-    let columns = source_columns(rows, &referenced, false)?;
-    let meta: Vec<_> = rows.iter().map(|row| row.meta).collect();
-    evaluate(
-        predicate,
-        &columns,
-        &meta,
-        &SourceBits::from_live(&vec![true; rows.len()]),
-    )
+    referenced
+}
+
+/// 比较项引用的动态键，按键名排序：推断与绑定都按这个顺序。
+pub(super) fn dynamic_keys(predicate: &Predicate) -> BTreeSet<&str> {
+    let mut keys = BTreeSet::new();
+    for term in &predicate.terms {
+        match term {
+            Term::Compare { left, right, .. } => {
+                for operand in [left, right] {
+                    if let Operand::Dynamic(key) = operand {
+                        keys.insert(key.as_str());
+                    }
+                }
+            }
+            Term::In {
+                operand: Operand::Dynamic(key),
+                ..
+            } => {
+                keys.insert(key.as_str());
+            }
+            _ => {}
+        }
+    }
+    keys
 }
 
 pub(super) fn source_columns(
@@ -199,10 +257,40 @@ impl<'a> Inferrer<'a> {
         true
     }
 
-    fn visit_sequence(&mut self, values: impl IntoIterator<Item = &'a Value>) {
+    /// 返回是否访问完了全部元素（没有遇到使访问停止的值）。
+    fn visit_sequence(&mut self, values: impl IntoIterator<Item = &'a Value>) -> bool {
         for value in values {
             if !self.visit(value) {
-                break;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 把同一序列中紧随其后的一段的统计并进来：计数相加，对象字段按首次出现的顺序，只追加本段没有的字段。
+    /// 嵌套列表的停止只在单个列表值之内，各段的子推断器可以直接相加；顶层的停止由 [`KeyScan`] 处理。
+    fn absorb(&mut self, next: Inferrer<'a>) {
+        self.total += next.total;
+        self.nulls += next.nulls;
+        self.bools += next.bools;
+        self.ints += next.ints;
+        self.floats += next.floats;
+        self.strings += next.strings;
+        self.lists += next.lists;
+        self.objects += next.objects;
+        if let Some(list) = next.list {
+            match &mut self.list {
+                Some(mine) => mine.absorb(*list),
+                None => self.list = Some(list),
+            }
+        }
+        for (key, field) in next.fields {
+            match self.index.get(key) {
+                Some(&i) => self.fields[i].1.absorb(field),
+                None => {
+                    self.index.insert(key, self.fields.len());
+                    self.fields.push((key, field));
+                }
             }
         }
     }
@@ -248,6 +336,17 @@ impl<'a> Inferrer<'a> {
 }
 
 impl Type<'_> {
+    fn shape(&self) -> Shape {
+        match self {
+            Type::Null => Shape::Null,
+            Type::Bool => Shape::Bool,
+            Type::Int => Shape::Int,
+            Type::Float => Shape::Float,
+            Type::String => Shape::String,
+            Type::List(_) | Type::Object(_) => Shape::Complex,
+        }
+    }
+
     /// pyarrow 逐元素转换的成败；第一个失败的元素决定回退还是 OverflowError。
     fn convert(&self, value: &Value) -> std::result::Result<(), Failure> {
         let ok = match (self, value) {
@@ -305,14 +404,59 @@ fn infer_with<const SORTED: bool>(values: &[&Value]) -> Result<Option<Shape>> {
             Err(Failure::Overflow) => return Err(overflow()),
         }
     }
-    Ok(Some(match ty {
-        Type::Null => Shape::Null,
-        Type::Bool => Shape::Bool,
-        Type::Int => Shape::Int,
-        Type::Float => Shape::Float,
-        Type::String => Shape::String,
-        Type::List(_) | Type::Object(_) => Shape::Complex,
-    }))
+    Ok(Some(ty.shape()))
+}
+
+/// 一个动态键在存活行序列一段上的推断统计（0045 第 2 步）：各段并行统计，按段序用 [`Self::then`] 合并，
+/// 与对整个源顺序推断相同。
+pub(crate) struct KeyScan<'a> {
+    inferrer: Inferrer<'a>,
+    /// 本段在顶层遇到了 bool、float 或字符串：pyarrow 在这里停止访问，后面的值（含后续各段）都不计入。
+    stopped: bool,
+}
+
+impl<'a> KeyScan<'a> {
+    /// `values` 按行对齐，`None` 是 null、缺键或没有 meta，与 [`infer`] 的输入一样不参与推断。
+    pub(crate) fn scan(values: &[Option<&'a Value>]) -> Self {
+        let mut inferrer = Inferrer::default();
+        let stopped = !inferrer.visit_sequence(values.iter().flatten().copied());
+        Self { inferrer, stopped }
+    }
+
+    /// 合并紧随其后的一段；本段已停止时后面的段整段丢弃。
+    pub(crate) fn then(mut self, next: Self) -> Self {
+        if !self.stopped {
+            self.inferrer.absorb(next.inferrer);
+            self.stopped = next.stopped;
+        }
+        self
+    }
+
+    /// 混排校验并定类型；`None` 即 [`infer`] 的回退。
+    pub(crate) fn resolve(self) -> Option<KeyType<'a>> {
+        let ty = self.inferrer.resolve::<false>()?;
+        Some(KeyType {
+            shape: ty.shape(),
+            ty,
+        })
+    }
+}
+
+/// 整源推断出的类型，逐段做转换检查与物化。
+pub(crate) struct KeyType<'a> {
+    ty: Type<'a>,
+    shape: Shape,
+}
+
+impl KeyType<'_> {
+    /// 这一段的取值都能按类型转换：任何一个失败（回退或溢出）整源都不按这个类型求值。
+    pub(super) fn converts(&self, values: &[Option<&Value>]) -> bool {
+        values.iter().flatten().all(|v| self.ty.convert(v).is_ok())
+    }
+
+    pub(super) fn shape(&self) -> Shape {
+        self.shape
+    }
 }
 
 /// 与 `Map::get` 相同（键唯一）。键少时按序比较：长度不同的键不读内容，也省掉哈希与索引表的访存。
@@ -326,6 +470,14 @@ pub(super) fn get_key<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a 
     } else {
         map.get(key)
     }
+}
+
+/// 一个键在各行上的非 null 取值（null、缺键或没有 meta 为 `None`），按行对齐，与整源路线逐行查 meta 相同。
+pub(crate) fn key_values<'a>(
+    meta: &[Option<&'a Map<String, Value>>],
+    key: &str,
+) -> Vec<Option<&'a Value>> {
+    (0..meta.len()).map(|row| meta_at(meta, key, row)).collect()
 }
 
 fn meta_at<'a>(
@@ -433,36 +585,36 @@ fn evaluate(
     if !live.any_live() {
         return Ok(live.clone());
     }
-    let mut keys = BTreeSet::new();
-    for term in &predicate.terms {
-        match term {
-            Term::Compare { left, right, .. } => {
-                for operand in [left, right] {
-                    if let Operand::Dynamic(key) = operand {
-                        keys.insert(key.as_str());
-                    }
-                }
-            }
-            Term::In {
-                operand: Operand::Dynamic(key),
-                ..
-            } => {
-                keys.insert(key.as_str());
-            }
-            _ => {}
-        }
-    }
-    let mut view = Columns {
-        base: columns,
-        extra: Vec::new(),
-    };
-    let mut bindings = BTreeMap::new();
+    let keys = dynamic_keys(predicate);
+    let mut bound = Vec::with_capacity(keys.len());
     for key in &keys {
         let values = live_values(meta, key, live);
         let Some(shape) = infer(&values.iter().flatten().copied().collect::<Vec<_>>())? else {
             return evaluate_python(predicate, columns, meta, live);
         };
         let (column, valid) = materialize_values(&values, shape)?;
+        bound.push((column, shape, valid));
+    }
+    match evaluate_bound(predicate, columns, &keys, bound, live)? {
+        Some(out) => Ok(out),
+        None => evaluate_python(predicate, columns, meta, live),
+    }
+}
+
+/// 各键已按 `keys` 的顺序绑定成列（列、形状、有效位）后逐项求值；`Ok(None)` 表示这个源整体回退 Python。
+fn evaluate_bound(
+    predicate: &Predicate,
+    columns: &[ColumnData],
+    keys: &BTreeSet<&str>,
+    bound: Vec<(ColumnData, Shape, SourceBits)>,
+    live: &SourceBits,
+) -> Result<Option<SourceBits>> {
+    let mut view = Columns {
+        base: columns,
+        extra: Vec::new(),
+    };
+    let mut bindings = BTreeMap::new();
+    for (key, (column, shape, valid)) in keys.iter().zip(bound) {
         let index = columns.len() + view.extra.len();
         view.extra.push(column);
         bindings.insert(
@@ -531,7 +683,7 @@ fn evaluate(
         // Arrow 先访问左操作数，再访问右操作数；同名合成列失败不能掩盖更早的整数溢出。
         for operand in operands {
             if collision(operand) {
-                return evaluate_python(predicate, columns, meta, live);
+                return Ok(None);
             }
             validate_literal(operand)?;
         }
@@ -541,12 +693,12 @@ fn evaluate(
         let bound = dynamic.and_then(|key| bindings.get(key));
         let converted = if let Term::In { values, .. } = term {
             if values.iter().any(|v| matches!(v, Literal::Float(_))) && values.iter().any(|v| matches!(v, Literal::Int(text) if text.parse::<i64>().is_ok_and(|i| !(-9_007_199_254_740_992..=9_007_199_254_740_992).contains(&i)))) {
-                return evaluate_python(predicate, columns, meta, live);
+                return Ok(None);
             }
             if let Some(bound) = bound {
                 match members(bound.shape, values) {
                     Some(values) => Some(values),
-                    None => return evaluate_python(predicate, columns, meta, live),
+                    None => return Ok(None),
                 }
             } else {
                 None
@@ -575,7 +727,7 @@ fn evaluate(
                     )
                 });
             if !compatible {
-                return evaluate_python(predicate, columns, meta, live);
+                return Ok(None);
             }
         }
         let term = match term {
@@ -599,13 +751,13 @@ fn evaluate(
             Ok(mask) => mask,
             // 字面量已验证，支持列类型已绑定；此边界的 InvalidArgument 仅来自 Arrow 安全数值转换。
             Err(EngineError::InvalidArgument(_)) => {
-                return evaluate_python(predicate, columns, meta, live);
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
         out.intersect_matching(live, |row| matching.get(row));
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn int_string(raw: &str) -> Option<i64> {
@@ -663,12 +815,25 @@ pub(super) fn members(shape: Shape, values: &[Literal]) -> Option<Vec<Literal>> 
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 当前线程上整源路线回退 Python 的次数：测试据此区分「串行回退后成功」与「列式路线直接成功」。
+    pub(crate) static PYTHON_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_python_fallback() {
+    PYTHON_FALLBACKS.with(|n| n.set(n.get() + 1));
+}
+
 fn evaluate_python(
     predicate: &Predicate,
     columns: &[ColumnData],
     meta: &[Option<&Map<String, Value>>],
     live: &SourceBits,
 ) -> Result<SourceBits> {
+    #[cfg(test)]
+    count_python_fallback();
     let rows: Vec<_> = live
         .live_rows()
         .map(|row| DynamicRow {
@@ -807,6 +972,134 @@ mod tests {
             arrow15_cases, 4,
             "Arrow 15 differs only in the registered field-order cases"
         );
+    }
+
+    /// 推断统计的完整内容（计数、嵌套、对象字段顺序），用于比较分段合并与顺序推断。
+    fn describe(inferrer: &Inferrer<'_>) -> String {
+        let list = inferrer.list.as_ref().map(|list| describe(list));
+        let fields: Vec<String> = inferrer
+            .fields
+            .iter()
+            .map(|(key, field)| format!("{key}:{}", describe(field)))
+            .collect();
+        format!(
+            "t{} n{} b{} i{} f{} s{} l{} o{} [{list:?}] {{{}}}",
+            inferrer.total,
+            inferrer.nulls,
+            inferrer.bools,
+            inferrer.ints,
+            inferrer.floats,
+            inferrer.strings,
+            inferrer.lists,
+            inferrer.objects,
+            fields.join(",")
+        )
+    }
+
+    fn step(state: &mut u64, n: u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state % n
+    }
+
+    fn random_value(state: &mut u64, depth: u32) -> Value {
+        match step(state, if depth == 0 { 7 } else { 9 }) {
+            0 => Value::Null,
+            1 => Value::Bool(step(state, 2) == 0),
+            2 => serde_json::json!(
+                [0_i64, 1, -7, 9_223_372_036_854_775_807][step(state, 4) as usize]
+            ),
+            3 => serde_json::json!(9_223_372_036_854_775_808_u64),
+            4 => serde_json::json!([1.5_f64, 0.0, -2.0][step(state, 3) as usize]),
+            5 => serde_json::json!(9_007_199_254_740_993_i64),
+            6 => Value::String(["a", "", "1"][step(state, 3) as usize].into()),
+            7 => Value::Array(
+                (0..step(state, 4))
+                    .map(|_| random_value(state, depth - 1))
+                    .collect(),
+            ),
+            _ => {
+                let mut map = Map::new();
+                for key in ["c", "a", "b"] {
+                    if step(state, 2) == 0 {
+                        map.insert(key.into(), random_value(state, depth - 1));
+                    }
+                }
+                Value::Object(map)
+            }
+        }
+    }
+
+    /// 0045 第 2 步：存活行序列切成若干段各自统计，按段序合并后与整个序列顺序推断相同，包括顶层遇到
+    /// bool / float / 字符串后停止（停止所在段之后的段整段丢弃）、对象字段的首次出现顺序、嵌套列表；
+    /// 类型与逐段转换检查的结论也与 [`infer`] 相同。
+    #[test]
+    fn segmented_inference_matches_sequential() {
+        let fixture: Value = crate::json_text::value_str(include_str!(
+            "../../tests/fixtures/filter_dynamic_infer.json"
+        ))
+        .unwrap();
+        let mut sequences: Vec<Vec<Value>> = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| case["values"].as_array().unwrap().clone())
+            .collect();
+        let mut state = 0x5851_f42d_4c95_7f2d_u64;
+        for _ in 0..20_000 {
+            let n = step(&mut state, 9) as usize;
+            sequences.push((0..n).map(|_| random_value(&mut state, 2)).collect());
+        }
+        let mut next = |n: usize| step(&mut state, n as u64) as usize;
+        let mut stops_after_first = 0;
+        for values in &sequences {
+            // 缺键行（None）夹在中间，与整源路线一样不参与推断。
+            let rows: Vec<Option<&Value>> = values
+                .iter()
+                .flat_map(|v| {
+                    if next(4) == 0 {
+                        vec![None, Some(v)]
+                    } else {
+                        vec![Some(v)]
+                    }
+                })
+                .collect();
+            let mut cuts: Vec<usize> = (0..next(4)).map(|_| next(rows.len() + 1)).collect();
+            cuts.push(0);
+            cuts.push(rows.len());
+            cuts.sort_unstable();
+            let segments: Vec<&[Option<&Value>]> =
+                cuts.windows(2).map(|w| &rows[w[0]..w[1]]).collect();
+            let mut sequential = Inferrer::default();
+            sequential.visit_sequence(rows.iter().flatten().copied());
+            let merged = segments
+                .iter()
+                .map(|segment| KeyScan::scan(segment))
+                .reduce(KeyScan::then)
+                .unwrap();
+            assert_eq!(
+                describe(&merged.inferrer),
+                describe(&sequential),
+                "{values:?} cut at {cuts:?}"
+            );
+            stops_after_first += usize::from(
+                segments.len() > 1 && !KeyScan::scan(segments[0]).stopped && merged.stopped,
+            );
+            let expected = infer(&rows.iter().flatten().copied().collect::<Vec<_>>());
+            let staged = merged.resolve().and_then(|ty| {
+                segments
+                    .iter()
+                    .all(|segment| ty.converts(segment))
+                    .then_some(ty.shape())
+            });
+            match expected {
+                Ok(Some(shape)) => assert_eq!(staged, Some(shape), "{values:?}"),
+                Ok(None) | Err(_) => assert_eq!(staged, None, "{values:?}"),
+            }
+        }
+        // 停止出现在第一段之后的情形要足够多，合并时的丢弃才被检验到。
+        assert!(stops_after_first > 2_000, "{stops_after_first}");
     }
 
     #[test]

@@ -39,7 +39,7 @@
 | 组件 | 构建 | 对照 |
 | --- | --- | --- |
 | ISO 时间 | `cargo build -p milvus-lite-core --example filter_parse_probe` | `<3.x 的 venv>/bin/python tests/differential/fuzz_temporal.py --cases 200000 --seed 29 --output <work_dir>/temporal.json` |
-| 过滤算术（随机表与表达式覆盖三条路线；改了过滤的块级并行（0045）时再以 `--features filter-parallel-test` 构建探针跑一遍，才走到批量入口） | `cargo build -p milvus-lite-core --example filter_arith_probe` | `<3.x 的 venv>/bin/python tests/differential/fuzz_arith.py --output <work_dir>/arith.json` |
+| 过滤算术（随机表与表达式覆盖三条路线；改了过滤并行（0045）时再以 `--features filter-parallel-test` 构建探针跑一遍，才走到批量入口） | `cargo build -p milvus-lite-core --example filter_arith_probe` | `<3.x 的 venv>/bin/python tests/differential/fuzz_arith.py --output <work_dir>/arith.json` |
 | standard 分词 | `cargo build -p milvus-lite-core --example analyzer_probe` | `<3.x 的 venv>/bin/python tests/differential/fuzz_analyzer.py --cases 200000 --seed 29` |
 | jieba（含用户词） | `cargo build -p milvus-lite-core --release --example jieba_probe` | `<3.x 的 venv>/bin/python tests/differential/fuzz_jieba.py --cases 200000 --groups 150 --seed 36 --output <work_dir>/jieba.json` |
 | GEOMETRY（WKT 解析、五个谓词与 `hypot`；验收用种子 34 与 35 各跑一次） | `cargo build -p milvus-lite-core --example geometry_probe` | `<3.x 的 venv>/bin/python tests/differential/fuzz_geometry.py --cases 200000 --seed 34 --output <work_dir>/geometry.json` |
