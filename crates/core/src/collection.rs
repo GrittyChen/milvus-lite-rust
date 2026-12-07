@@ -2409,8 +2409,9 @@ fn plan_leaves(
 /// 并行过滤（0045）。可逐块求值的源（谓词为 `chunk_local`、存活行不少于一半）中有存活行的块跨源平铺、
 /// 打包成叶子，一次 `for_each`（第 1 步）；其余源走整源路线，能分相时跨源分相并行（第 2 步，见
 /// [`filter_staged`]），否则在调用线程上按源序串行。成功时结果与串行逐位相同，但报错的文案与先后取决于
-/// 串行的遍历顺序、按块失败后的整源回落与整源的类型推断，因此任何失败（含整源路线的源出错或回退
-/// Python）都不返回错误，由调用方整体回到串行路径重跑。并行前先取并发准入的名额，取不到时不走批量入口。
+/// 串行的遍历顺序、按块失败后的整源回落与整源的类型推断，因此任何失败（含整源路线的源出错）都不返回
+/// 错误，由调用方整体回到串行路径重跑；整源判回退 Python 不是失败，分相时同样并行求值。并行前先取
+/// 并发准入的名额，取不到时不走批量入口。
 fn filter_parallel(
     chunks: &mut [Chunk],
     predicate: &crate::filter::Predicate,
@@ -2552,19 +2553,62 @@ fn plan_staged(
 }
 
 /// 分相的叶子：一个源（批内下标 `source`）存活行序列的一段 `rows`，及这一段上各键的取值与推断统计、
-/// 求值结果。
+/// 列式求值的结论与最终的掩码。
 struct StagedLeaf<'a> {
     source: usize,
     rows: std::ops::Range<usize>,
     values: Vec<Vec<Option<&'a serde_json::Value>>>,
     scans: Vec<crate::filter::KeyScan<'a>>,
+    staged: crate::filter::Staged,
     mask: Option<SourceBits>,
 }
 
+/// 一个源的裁决（0045 第 2 步补充）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Columnar,
+    Python,
+    Failed,
+}
+
+/// 由一个源各段（按段序）的结论裁决，按串行的先后：
+/// 1. 任何一段取列出错：串行在推断之前报错。
+/// 2. 第一个有段未通过转换的键，按段序第一个未通过的段决定：溢出即出错、回退即 Python。这正是串行按
+///    键序推断、键内按行序转换遇到的第一个失败；串行在这里定论，不会走到求值，其余段的求值结论无关。
+/// 3. 各段都通过转换（或只差推断回退的键）时：任何一段求值出错即出错。这一条是保守的：一段在前一项
+///    回退、另一段在后一项出错时串行判回退，这里交给串行，结果仍由串行给出。
+/// 4. 否则任何一段判回退（推断回退或列式求值回退）整源走 Python，全部列式成功则拼回掩码。
+fn verdict<'a>(segments: impl Iterator<Item = &'a crate::filter::Staged>) -> Verdict {
+    use crate::filter::Staged;
+    let mut first: Option<(usize, bool)> = None;
+    let (mut unread, mut failed, mut python) = (false, false, false);
+    for staged in segments {
+        match *staged {
+            Staged::Unread => unread = true,
+            Staged::Unconverted { key, overflow } => {
+                if first.is_none_or(|(k, _)| key < k) {
+                    first = Some((key, overflow));
+                }
+            }
+            Staged::Matched(_) => {}
+            Staged::Python => python = true,
+            Staged::Failed => failed = true,
+        }
+    }
+    match first {
+        _ if unread => Verdict::Failed,
+        Some((_, true)) => Verdict::Failed,
+        Some((_, false)) => Verdict::Python,
+        None if failed => Verdict::Failed,
+        None if python => Verdict::Python,
+        None => Verdict::Columnar,
+    }
+}
+
 /// 整源路线的分相并行（0045 第 2 步），逐批执行：列出各源的存活行（按 3.x 的遍历先后）→ 并行收集各段
-/// 引用的动态键取值并各自统计推断 → 逐源按段序合并推断、定类型 → 并行做转换检查、物化与求值 → 写回。
-/// 各相对一批中的全部源一次 `for_each`。任何一段推断回退、转换失败或求值出错都返回 false，块表可能已
-/// 部分改动。
+/// 引用的动态键取值并各自统计推断 → 逐源按段序合并推断、定类型 → 并行做转换检查、物化与求值 → 逐源
+/// 裁决 → 判回退 Python 的源并行做 Python 求值 → 写回。各相对一批中的全部源一次 `for_each`。任何源裁决
+/// 为出错、或 Python 求值出错都返回 false，块表可能已部分改动。
 fn filter_staged(
     chunks: &mut [Chunk],
     plan: &StagedPlan,
@@ -2618,6 +2662,7 @@ fn staged_masks(
                 rows: start..rows.len().min(start + leaf_rows.max(1)),
                 values: Vec::new(),
                 scans: Vec::new(),
+                staged: crate::filter::Staged::Failed,
                 mask: None,
             });
         }
@@ -2651,7 +2696,7 @@ fn staged_masks(
     for leaf in &mut leaves {
         if current != Some(leaf.source) {
             if current.is_some() {
-                types.push(resolve_scans(&mut merged)?);
+                types.push(resolve_scans(&mut merged));
             }
             current = Some(leaf.source);
             merged = keys.iter().map(|_| None).collect();
@@ -2664,27 +2709,51 @@ fn staged_masks(
         }
     }
     if current.is_some() {
-        types.push(resolve_scans(&mut merged)?);
+        types.push(resolve_scans(&mut merged));
     }
     compute.for_each(&mut leaves, |leaf| {
         let (chunks, locations) = leaf_chunks(leaf);
         let rows = dynamic_rows(chunks, locations);
-        leaf.mask = predicate.evaluate_segment(&rows, &types[leaf.source], &leaf.values);
+        leaf.staged = predicate.evaluate_segment(&rows, &types[leaf.source], &leaf.values);
         leaf.values = Vec::new();
     });
+    // 叶子按源连续排列，每个源至少一个叶子（零存活源不进计划）。
+    let verdicts: Vec<Verdict> = leaves
+        .chunk_by(|a, b| a.source == b.source)
+        .map(|segments| verdict(segments.iter().map(|leaf| &leaf.staged)))
+        .collect();
+    if verdicts.len() != sources.len() || verdicts.contains(&Verdict::Failed) {
+        return None;
+    }
+    if verdicts.contains(&Verdict::Python) {
+        compute.for_each(&mut leaves, |leaf| {
+            if verdicts[leaf.source] == Verdict::Python {
+                let (chunks, locations) = leaf_chunks(leaf);
+                leaf.mask = predicate.evaluate_python_segment(&dynamic_rows(chunks, locations));
+            }
+        });
+    }
     let leaves = leaves
         .into_iter()
-        .map(|leaf| Some((leaf.source, leaf.rows, leaf.mask?)))
+        .map(|leaf| {
+            let mask = match (verdicts[leaf.source], leaf.staged) {
+                (Verdict::Columnar, crate::filter::Staged::Matched(mask)) => mask,
+                (Verdict::Python, _) => leaf.mask?,
+                _ => return None,
+            };
+            Some((leaf.source, leaf.rows, mask))
+        })
         .collect::<Option<Vec<_>>>()?;
     Some((locations, leaves))
 }
 
+/// 按键序取推断成功的前缀：串行在第一个推断回退的键处判定回退，之后的键不再推断。
 fn resolve_scans<'a>(
     merged: &mut [Option<crate::filter::KeyScan<'a>>],
-) -> Option<Vec<crate::filter::KeyType<'a>>> {
+) -> Vec<crate::filter::KeyType<'a>> {
     merged
         .iter_mut()
-        .map(|scan| scan.take()?.resolve())
+        .map_while(|scan| scan.take().and_then(crate::filter::KeyScan::resolve))
         .collect()
 }
 

@@ -14,7 +14,7 @@ pub(crate) mod tree_tests;
 pub(crate) mod unicode;
 #[cfg(test)]
 pub(crate) use dynamic::PYTHON_FALLBACKS;
-pub(crate) use dynamic::{DynamicRow, KeyScan, KeyType, key_values};
+pub(crate) use dynamic::{DynamicRow, KeyScan, KeyType, Staged, key_values};
 pub(crate) use eval::Predicate;
 pub(crate) use python::{int_cmp, int_float_cmp};
 pub use python_json::{

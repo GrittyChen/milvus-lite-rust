@@ -708,6 +708,7 @@ fn dynamic_expr(rng: &mut Rng) -> String {
 struct StagedSeen {
     adopted_terms: usize,
     adopted_tree: usize,
+    adopted_python: usize,
     not_tried: usize,
     failed_ok: usize,
     failed_err: usize,
@@ -753,24 +754,40 @@ fn staged_filter_matches_serial_on_random_dynamic_layouts() {
         );
         let mut scratch = chunks.clone();
         match filter_parallel(&mut scratch, &predicate, compute, grain) {
-            Batch::Adopted if predicate.uses_tree() => seen.adopted_tree += 1,
-            Batch::Adopted => seen.adopted_terms += 1,
+            // 采用时与串行逐位相同；串行报错时不得采用。
+            Batch::Adopted => {
+                assert!(serial.is_ok(), "round {round}: {expr}; grain {grain:?}");
+                assert_eq!(outcome(&Ok(scratch)), serial, "round {round}: {expr}");
+                if fallbacks > 0 {
+                    seen.adopted_python += 1;
+                } else if predicate.uses_tree() {
+                    seen.adopted_tree += 1;
+                } else {
+                    seen.adopted_terms += 1;
+                }
+            }
             Batch::NotTried => seen.not_tried += 1,
+            // 串行成功而失败的只有保守的情形：一段回退、另一段在更后的位置出错（串行先判回退）。S1 项路线的
+            // 单项表达式只有一个位置，不会出现。
             Batch::Failed if serial.is_ok() => {
-                // 只有串行也回退了 Python 才允许失败：列式路线能直接成功的，分相也必须成功。
                 assert!(fallbacks > 0, "round {round}: {expr}; grain {grain:?}");
+                assert!(
+                    predicate.uses_tree() || expr.contains(" and "),
+                    "round {round}: {expr}; grain {grain:?}"
+                );
                 seen.failed_ok += 1;
             }
             Batch::Failed => seen.failed_err += 1,
         }
     }
-    // 两条路线都有采用；回退 Python（串行成功）与报错（串行失败）都要走到。种子固定，各门槛取实测的约一半，
-    // 改动语料的生成后按新的实测重定。
+    // 两条路线都有采用；回退 Python 的源以 Python 一相采用，保守的失败只有个位数；报错（串行失败）要走到。
+    // 种子固定，各门槛取实测的约一半（保守失败实测 2，上限取 20），改动语料的生成后按新的实测重定。
     assert!(
-        seen.adopted_terms > 100
-            && seen.adopted_tree > 500
-            && seen.not_tried > 500
-            && seen.failed_ok > 1000
+        seen.adopted_terms > 90
+            && seen.adopted_tree > 350
+            && seen.adopted_python > 1000
+            && seen.failed_ok < 20
+            && seen.not_tried > 750
             && seen.failed_err > 200,
         "{seen:?}"
     );
@@ -802,9 +819,9 @@ fn dynamic_predicate(expr: &str) -> Predicate {
     p
 }
 
-/// 一个源推断回退 Python，其余源正常：并行失败，由串行重跑得到结果（Python 求值成功、不报错）。
+/// 一个源推断回退 Python，其余源正常：回退是一条路线，不是失败，批量入口采用（Python 求值在行段上并行）。
 #[test]
-fn one_source_falling_back_to_python_reruns_serially() {
+fn one_source_falling_back_to_python_is_adopted() {
     use serde_json::json;
     for expr in ["x > 0", "x > 0 or d == 1"] {
         let p = dynamic_predicate(expr);
@@ -815,17 +832,232 @@ fn one_source_falling_back_to_python_reruns_serially() {
         assert!(serial.is_ok(), "{expr}: {serial:?}");
         for threads in [1, 2, 16] {
             let compute = compute(threads);
+            let mut scratch = chunks.clone();
+            assert!(matches!(
+                filter_parallel(&mut scratch, &p, &compute, MIN),
+                Batch::Adopted
+            ));
+            assert_eq!(outcome(&Ok(scratch)), serial, "{expr}");
             let parallel = outcome(&filter_chunks(
                 &chunks,
                 &p,
                 Filtering::Parallel(&compute, MIN),
             ));
             assert_eq!(parallel, serial, "{expr}");
-            let mut scratch = chunks.clone();
-            assert!(matches!(
-                filter_parallel(&mut scratch, &p, &compute, MIN),
-                Batch::Failed
-            ));
+        }
+    }
+}
+
+/// 各行取 `x`、`y` 两个动态键（`None` 为缺键）的源：一块、全部存活，原始代。
+fn meta_pairs(id: u64, rows: &[(Option<Value>, Option<Value>)]) -> Vec<Chunk> {
+    let n = rows.len();
+    let meta = rows
+        .iter()
+        .map(|(x, y)| {
+            let mut row = Map::new();
+            for (key, value) in [("x", x), ("y", y)] {
+                if let Some(value) = value {
+                    row.insert(key.into(), value.clone());
+                }
+            }
+            row
+        })
+        .collect();
+    vec![with_meta(
+        chunk(
+            random_columns(&mut Rng(1), n),
+            &vec![true; n],
+            id,
+            0,
+            0,
+            (0..n as u64).collect(),
+        ),
+        meta,
+    )]
+}
+
+/// 一行一个叶子（`MIN`）与整源一个叶子两种分段。
+fn one_leaf() -> FilterGrain {
+    FilterGrain {
+        min_leaf_rows: usize::MAX,
+        ..MIN
+    }
+}
+
+/// 并行入口的结论：采用时与串行逐位相同；串行报错时必须失败。
+fn assert_batch(chunks: &[Chunk], p: &Predicate, grain: FilterGrain, adopted: bool, what: &str) {
+    let serial = outcome(&filter_chunks(chunks, p, Filtering::Serial));
+    for threads in [1, 2, 16] {
+        let compute = compute(threads);
+        let mut scratch = chunks.to_vec();
+        match filter_parallel(&mut scratch, p, &compute, grain) {
+            Batch::Adopted => {
+                assert!(adopted, "{what}: adopted, serial {serial:?}");
+                assert_eq!(outcome(&Ok(scratch)), serial, "{what}");
+            }
+            Batch::Failed => assert!(!adopted, "{what}: failed, serial {serial:?}"),
+            Batch::NotTried => panic!("{what}: not tried"),
+        }
+        let parallel = outcome(&filter_chunks(
+            chunks,
+            p,
+            Filtering::Parallel(&compute, grain),
+        ));
+        assert_eq!(parallel, serial, "{what}");
+    }
+}
+
+/// 串行按键序推断，第一个不成功的键决定：键 `x` 溢出、键 `y` 推断回退时报溢出；反过来回退 Python。
+/// 两个键的问题落在不同的段或同一段，结论都一样。S1 项路线与布尔树路线各一。
+#[test]
+fn the_first_key_in_key_order_decides_overflow_or_python() {
+    for expr in ["x > 1 and y > 1", "(x > 1 and y > 1) or d == 1"] {
+        first_key_decides(&dynamic_predicate(expr));
+    }
+}
+
+fn first_key_decides(p: &Predicate) {
+    use serde_json::json;
+    let big = json!(9_223_372_036_854_775_808_u64);
+    let x_overflows = meta_pairs(
+        0,
+        &[
+            (Some(json!(1)), Some(json!([1]))),
+            (Some(big.clone()), Some(json!(5))),
+        ],
+    );
+    let y_overflows = meta_pairs(
+        0,
+        &[
+            (Some(json!([1])), Some(json!(1))),
+            (Some(json!(5)), Some(big.clone())),
+        ],
+    );
+    let overflow = outcome(&filter_chunks(&x_overflows, p, Filtering::Serial));
+    assert!(
+        overflow.as_ref().is_err_and(|e| e.contains("too large")),
+        "{overflow:?}"
+    );
+    assert!(outcome(&filter_chunks(&y_overflows, p, Filtering::Serial)).is_ok());
+    for grain in [MIN, one_leaf()] {
+        assert_batch(&x_overflows, p, grain, false, "x overflows");
+        assert_batch(&y_overflows, p, grain, true, "y overflows");
+    }
+    // 前一段只在后一个键溢出，后一段在前一个键回退：键序优先于段序，回退 Python。对象字段 `b` 推断为
+    // List(Float)（嵌套列表在 1.5 处停止访问），`"s"` 转换时回退。
+    let later_key_first = meta_pairs(
+        0,
+        &[
+            (Some(json!({"a": 1, "b": [1.0]})), Some(big.clone())),
+            (Some(json!({"a": 1, "b": [1, 1.5, "s"]})), Some(json!(1))),
+        ],
+    );
+    assert!(outcome(&filter_chunks(&later_key_first, p, Filtering::Serial)).is_ok());
+    assert_batch(
+        &later_key_first,
+        p,
+        MIN,
+        true,
+        "key order before segment order",
+    );
+    // 推断回退的键之后的键不再推断：`x` 推断回退时，`y` 的 Int 类型不能套到 `x` 的取值上（会在 2^63 处溢出）。
+    let x_unresolved = meta_pairs(
+        0,
+        &[
+            (Some(big.clone()), Some(json!(1))),
+            (Some(json!([1])), Some(json!(2))),
+        ],
+    );
+    assert!(outcome(&filter_chunks(&x_unresolved, p, Filtering::Serial)).is_ok());
+    for grain in [MIN, one_leaf()] {
+        assert_batch(&x_unresolved, p, grain, true, "x unresolved");
+    }
+}
+
+/// 同一个键内按行序第一个转换失败的元素决定：对象字段 `a` 推断为 Int、`b` 推断为 List(Float)（嵌套列表
+/// 在 1.5 处停止访问，`"s"` 不计入推断，转换时回退）；一行回退、一行溢出，谁在前谁决定。
+#[test]
+fn the_first_failing_row_of_a_key_decides_overflow_or_python() {
+    use serde_json::json;
+    let p = dynamic_predicate("x > 1");
+    let fallback = json!({"a": 1, "b": [1, 1.5, "s"]});
+    let overflow = json!({"a": 9_223_372_036_854_775_808_u64, "b": [1.0]});
+    let python_first = meta_source(0, &[fallback.clone(), overflow.clone()]);
+    let overflow_first = meta_source(0, &[overflow, fallback]);
+    assert!(outcome(&filter_chunks(&python_first, &p, Filtering::Serial)).is_ok());
+    assert!(outcome(&filter_chunks(&overflow_first, &p, Filtering::Serial)).is_err());
+    for grain in [MIN, one_leaf()] {
+        assert_batch(&python_first, &p, grain, true, "fallback first");
+        assert_batch(&overflow_first, &p, grain, false, "overflow first");
+    }
+}
+
+/// 列式求值只有部分段回退（`x > 0.5` 只在超出 2^53 的整数所在的段回退）时整源走 Python：`x in ["1"]` 列式
+/// 把 `"1"` 转成 1 而命中，Python 的 `1 in ["1"]` 为假，混用两种结果会不同。
+#[test]
+fn a_source_with_any_python_segment_is_evaluated_wholly_in_python() {
+    use serde_json::json;
+    let p = dynamic_predicate("x in [\"1\"] and x > 0.5");
+    let chunks = meta_source(0, &[json!(1), json!(1), json!(BAD)]);
+    let serial = outcome(&filter_chunks(&chunks, &p, Filtering::Serial)).unwrap();
+    assert_eq!(serial[0], SourceBits::new(3));
+    let only_small = meta_source(0, &[json!(1), json!(1)]);
+    assert_eq!(
+        outcome(&filter_chunks(&only_small, &p, Filtering::Serial)).unwrap()[0],
+        SourceBits::from_live(&[true, true])
+    );
+    for grain in [MIN, one_leaf()] {
+        assert_batch(&chunks, &p, grain, true, "mixed segments");
+    }
+}
+
+/// 前一批列式、后一批 Python、再一批列式（`MIN` 每源一批），以及同一批中相邻的两种源：各源按自己的裁决写回。
+#[test]
+fn columnar_and_python_sources_are_written_back_independently() {
+    use serde_json::json;
+    for expr in ["x > 1", "x > 1 or d == 1"] {
+        let p = dynamic_predicate(expr);
+        let mut chunks = meta_source(0, &[json!(1), json!(2), json!(3)]);
+        chunks.extend(meta_source(1, &[json!(true), json!(2.5), json!("a")]));
+        chunks.extend(meta_source(2, &[json!(5), json!(0)]));
+        for grain in [
+            MIN,
+            one_leaf(),
+            FilterGrain {
+                batch_rows: usize::MAX,
+                ..MIN
+            },
+        ] {
+            assert_batch(&chunks, &p, grain, true, expr);
+        }
+    }
+}
+
+/// 布尔树在推断成功后由列式内核回退（整数列没有 `like` 的内核）：Hybrid 以 Python 求值采用，与串行相同。
+#[test]
+fn hybrid_kernel_fallback_is_adopted() {
+    use serde_json::json;
+    let p = dynamic_predicate("x like \"a%\" or d == 1");
+    let chunks = meta_source(0, &[json!(1), json!(2), json!(3)]);
+    let before = crate::filter::PYTHON_FALLBACKS.with(|n| n.get());
+    assert!(outcome(&filter_chunks(&chunks, &p, Filtering::Serial)).is_ok());
+    assert!(crate::filter::PYTHON_FALLBACKS.with(|n| n.get()) > before);
+    for grain in [MIN, one_leaf()] {
+        assert_batch(&chunks, &p, grain, true, "hybrid kernel fallback");
+    }
+}
+
+/// Python 求值出错（`in` 的左侧是列表：unhashable）时交给串行，报错与串行相同。
+#[test]
+fn python_errors_fall_back_to_the_serial_path() {
+    use serde_json::json;
+    for expr in ["x in [1]", "x in [1] or d == 1"] {
+        let p = dynamic_predicate(expr);
+        let mut chunks = meta_source(0, &[json!(true), json!(2.5)]);
+        chunks.extend(meta_source(1, &[json!(1), json!([1])]));
+        assert!(outcome(&filter_chunks(&chunks, &p, Filtering::Serial)).is_err());
+        for grain in [MIN, one_leaf()] {
+            assert_batch(&chunks, &p, grain, false, expr);
         }
     }
 }
@@ -856,31 +1088,32 @@ fn dead_rows_are_not_inferred() {
     );
 }
 
-/// 失败后必须从快照重新串行：已写回的批改变了源的存活行，在它上面重新推断的结果不同。源 0 的 `[1.5, false]`
-/// 推断为 Float，`false` 转成 0.0 与 "0.0" 相等而保留；只剩 `false` 时推断为 Bool，`"0.0"` 不能转成 bool，
-/// 回退 Python 后 `False in ["0.0"]` 为假。源 1 推断回退，使第二批失败。
+/// 失败后必须从快照重新串行：已写回的批改变了源的存活行，在它上面重新推断的结果不同。源 0 的
+/// `[1.5, 2^63]` 推断为 Float，2^63 超出 ±2^53 转换回退，Python 求值只保留 2^63；只剩它时推断为 Int，转换
+/// 溢出而报错。源 1 的 Python 求值报错（`in` 的左侧是列表），使第二批失败。两次报错的文案不同。
 #[test]
 fn failure_restarts_from_the_snapshot() {
     use serde_json::json;
-    let p = dynamic_predicate("x in [\"0.0\"]");
-    let mut chunks = meta_source(0, &[json!(1.5), json!(false)]);
-    chunks.extend(meta_source(1, &[json!(true), json!(1.5)]));
-    let serial = outcome(&filter_chunks(&chunks, &p, Filtering::Serial)).unwrap();
-    assert_eq!(serial[0], SourceBits::from_live(&[false, true]));
+    let p = dynamic_predicate("x in [9223372036854775808]");
+    let mut chunks = meta_source(0, &[json!(1.5), json!(9_223_372_036_854_775_808_u64)]);
+    chunks.extend(meta_source(1, &[json!(1), json!([1])]));
+    let serial = outcome(&filter_chunks(&chunks, &p, Filtering::Serial));
+    assert!(serial.is_err());
     let mut scratch = chunks.clone();
     assert!(matches!(
         filter_parallel(&mut scratch, &p, &compute(2), MIN),
         Batch::Failed
     ));
     assert_eq!(scratch[0].live, SourceBits::from_live(&[false, true]));
-    let rerun_on_written = outcome(&filter_chunks(&scratch, &p, Filtering::Serial)).unwrap();
-    assert_ne!(rerun_on_written[0], serial[0]);
+    let rerun_on_written = outcome(&filter_chunks(&scratch, &p, Filtering::Serial));
+    assert!(rerun_on_written.is_err());
+    assert_ne!(rerun_on_written, serial);
     let parallel = outcome(&filter_chunks(
         &chunks,
         &p,
         Filtering::Parallel(&compute(2), MIN),
     ));
-    assert_eq!(parallel, Ok(serial));
+    assert_eq!(parallel, serial);
 }
 
 /// 分批：相邻源按存活行累加，不超过 `batch_rows`，单个源超过时自成一批；存活行为 0 的源不进计划；
@@ -1062,11 +1295,14 @@ fn public_parallel_entries_stage_dynamic_fields_at_service_grain() {
     collection.load().unwrap();
     let snapshot = collection.read_snapshot();
     let compute = compute(3);
+    // `h` 的取值混有字符串：推断回退的源以 Python 一相求值，同样采用。
     for (expr, tree) in [
         ("k > 500 and tag < 300", false),
         ("$meta[\"k\"] > 500", false),
         ("s == \"v7\" or tag == 3", true),
         ("not ($meta[\"k\"] > 500)", true),
+        ("h > 4", false),
+        ("h + 1 > 4 or tag == 3", true),
     ] {
         let probe =
             Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &snapshot.schema).unwrap();
@@ -1149,5 +1385,21 @@ fn requests_beyond_the_admission_limit_run_serially() {
         assert!(ADMISSION_HELD_AT_END.get());
         // 批量入口返回后名额已归还。
         assert!(compute.admit_filter(1).is_some());
+    }
+}
+
+/// 一段转换回退、另一段转换通过后求值出错（字面量超出 int64）：串行在转换处判回退、不走到求值，
+/// 分相同样以 Python 求值采用，不因另一段的求值出错而重跑。
+#[test]
+fn a_conversion_fallback_precedes_evaluation_errors_of_other_segments() {
+    use serde_json::json;
+    let p = dynamic_predicate("x in [9223372036854775808]");
+    let chunks = meta_source(0, &[json!(1.5), json!(9_223_372_036_854_775_808_u64)]);
+    assert_eq!(
+        outcome(&filter_chunks(&chunks, &p, Filtering::Serial)),
+        Ok(vec![SourceBits::from_live(&[false, true])])
+    );
+    for grain in [MIN, one_leaf()] {
+        assert_batch(&chunks, &p, grain, true, "conversion before evaluation");
     }
 }

@@ -44,33 +44,65 @@ pub(super) fn evaluate_rows(predicate: &Predicate, rows: &[DynamicRow<'_>]) -> R
     )
 }
 
-/// 整源路线分相求值的一段（0045 第 2 步）：`rows` 是源内存活行序列的一段，各键的形状已由整源推断得出，
-/// `values` 是这一段上各键（[`dynamic_keys`] 的顺序）按行对齐的非 null 取值。整源路线在这里会回退
-/// Python 或报错的，一律返回 `None`，由调用方回到串行路径重跑。
+/// 整源路线分相求值中一段的结论（0045 第 2 步补充），按串行的先后排列，由调用方逐源裁决（见
+/// collection.rs 的 `verdict`）。
+pub(crate) enum Staged {
+    /// 取表达式引用的列出错：串行在推断之前就报错。
+    Unread,
+    /// 第 `key` 个键（键序）在本段第一个转换失败的元素是溢出（`overflow`）或回退；之前的键在本段都通过。
+    Unconverted { key: usize, overflow: bool },
+    /// 列式求值的结果，按段内行序。
+    Matched(SourceBits),
+    /// 本段各键都通过转换，但整源回退 Python：有键推断回退（`types` 只到它之前），或列式求值判回退。
+    Python,
+    /// 出错，报错的文案与先后由串行重跑决定。
+    Failed,
+}
+
+/// 按键序检查本段的转换，与串行按键序逐个推断、键内按行序转换的先后一致。`types` 是整源推断成功的
+/// 前缀，比 `values` 短时下一个键推断回退：本段在它之前的键都通过时是 `Python`。各键都通过时返回 `None`。
+pub(super) fn convert_segment(
+    types: &[KeyType<'_>],
+    values: &[Vec<Option<&Value>>],
+) -> Option<Staged> {
+    for (key, (ty, values)) in types.iter().zip(values).enumerate() {
+        if let Some(overflow) = ty.unconverted(values) {
+            return Some(Staged::Unconverted { key, overflow });
+        }
+    }
+    (types.len() < values.len()).then_some(Staged::Python)
+}
+
+/// 整源路线分相求值的一段（0045 第 2 步）：`rows` 是源内存活行序列的一段，`types` 是整源按键序推断成功的
+/// 前缀，`values` 是这一段上各键（[`dynamic_keys`] 的顺序）按行对齐的非 null 取值。与串行 [`evaluate_rows`]
+/// 同序：先取引用的列，再按键序转换，最后求值。
 pub(super) fn evaluate_segment(
     predicate: &Predicate,
     rows: &[DynamicRow<'_>],
-    shapes: &[Shape],
+    types: &[KeyType<'_>],
     values: &[Vec<Option<&Value>>],
-) -> Option<SourceBits> {
-    let columns = source_columns(rows, &referenced_columns(predicate), false).ok()?;
+) -> Staged {
+    let Ok(columns) = source_columns(rows, &referenced_columns(predicate), false) else {
+        return Staged::Unread;
+    };
     let keys = dynamic_keys(predicate);
-    if keys.len() != shapes.len() || keys.len() != values.len() {
-        return None;
+    if keys.len() != values.len() || types.len() > values.len() {
+        return Staged::Failed;
     }
-    let bound = shapes
+    if let Some(staged) = convert_segment(types, values) {
+        return staged;
+    }
+    let bound: Vec<_> = types
         .iter()
         .zip(values)
-        .map(|(&shape, values)| {
-            let (column, valid) = materialize_values(values, shape)?;
-            Ok((column, shape, valid))
-        })
-        .collect::<Result<Vec<_>>>()
-        .ok()?;
+        .map(|(ty, values)| (values.as_slice(), ty.shape()))
+        .collect();
     let live = SourceBits::from_live(&vec![true; rows.len()]);
-    evaluate_bound(predicate, &columns, &keys, bound, &live)
-        .ok()
-        .flatten()
+    match evaluate_bound(predicate, &columns, &keys, &bound, &live) {
+        Ok(Some(mask)) => Staged::Matched(mask),
+        Ok(None) => Staged::Python,
+        Err(_) => Staged::Failed,
+    }
 }
 
 /// 比较项引用的 schema 列：整源路线只物化这些列。
@@ -449,9 +481,13 @@ pub(crate) struct KeyType<'a> {
 }
 
 impl KeyType<'_> {
-    /// 这一段的取值都能按类型转换：任何一个失败（回退或溢出）整源都不按这个类型求值。
-    pub(super) fn converts(&self, values: &[Option<&Value>]) -> bool {
-        values.iter().flatten().all(|v| self.ty.convert(v).is_ok())
+    /// 这一段按行序第一个不能按类型转换的取值：`Some(true)` 溢出、`Some(false)` 回退，都能转换时 `None`。
+    pub(super) fn unconverted(&self, values: &[Option<&Value>]) -> Option<bool> {
+        values
+            .iter()
+            .flatten()
+            .find_map(|v| self.ty.convert(v).err())
+            .map(|failure| matches!(failure, Failure::Overflow))
     }
 
     pub(super) fn shape(&self) -> Shape {
@@ -505,10 +541,11 @@ impl Index<usize> for Columns<'_> {
         }
     }
 }
-struct Bound {
-    index: usize,
+struct Bound<'s, 'v> {
+    values: &'s [Option<&'v Value>],
     shape: Shape,
-    live: SourceBits,
+    /// 物化后的列在 [`Columns`] 中的下标与有效位。
+    column: Option<(usize, SourceBits)>,
 }
 
 /// 存活行上这个键的非 null 取值，按行对齐；推断与物化共用，每个键只逐行查一遍 meta。
@@ -586,46 +623,52 @@ fn evaluate(
         return Ok(live.clone());
     }
     let keys = dynamic_keys(predicate);
-    let mut bound = Vec::with_capacity(keys.len());
+    let mut inferred = Vec::with_capacity(keys.len());
     for key in &keys {
         let values = live_values(meta, key, live);
         let Some(shape) = infer(&values.iter().flatten().copied().collect::<Vec<_>>())? else {
             return evaluate_python(predicate, columns, meta, live);
         };
-        let (column, valid) = materialize_values(&values, shape)?;
-        bound.push((column, shape, valid));
+        inferred.push((values, shape));
     }
-    match evaluate_bound(predicate, columns, &keys, bound, live)? {
+    let bound: Vec<_> = inferred
+        .iter()
+        .map(|(values, shape)| (values.as_slice(), *shape))
+        .collect();
+    match evaluate_bound(predicate, columns, &keys, &bound, live)? {
         Some(out) => Ok(out),
         None => evaluate_python(predicate, columns, meta, live),
     }
 }
 
-/// 各键已按 `keys` 的顺序绑定成列（列、形状、有效位）后逐项求值；`Ok(None)` 表示这个源整体回退 Python。
+/// 各键已按 `keys` 的顺序推断出形状（按行对齐的取值、形状）后逐项求值；`Ok(None)` 表示这个源整体回退
+/// Python。键在某项第一次用到、且该项的形状与字面量检查通过之后才物化：推断与转换都已通过，物化不会
+/// 失败，推迟它不改变任何报错的先后，只省掉判回退之前的物化。
 fn evaluate_bound(
     predicate: &Predicate,
     columns: &[ColumnData],
     keys: &BTreeSet<&str>,
-    bound: Vec<(ColumnData, Shape, SourceBits)>,
+    bound: &[(&[Option<&Value>], Shape)],
     live: &SourceBits,
 ) -> Result<Option<SourceBits>> {
     let mut view = Columns {
         base: columns,
         extra: Vec::new(),
     };
-    let mut bindings = BTreeMap::new();
-    for (key, (column, shape, valid)) in keys.iter().zip(bound) {
-        let index = columns.len() + view.extra.len();
-        view.extra.push(column);
-        bindings.insert(
-            *key,
-            Bound {
-                index,
-                shape,
-                live: valid,
-            },
-        );
-    }
+    let mut bindings: BTreeMap<&str, Bound<'_, '_>> = keys
+        .iter()
+        .zip(bound)
+        .map(|(key, &(values, shape))| {
+            (
+                *key,
+                Bound {
+                    values,
+                    shape,
+                    column: None,
+                },
+            )
+        })
+        .collect();
     let names = predicate
         .field_names
         .as_deref()
@@ -638,13 +681,6 @@ fn evaluate_bound(
         };
         names.iter().any(|n| n == name.as_ref())
             && keys.iter().any(|key| name == format!("__meta__{key}"))
-    };
-    let bind = |operand: &Operand| match operand {
-        Operand::Dynamic(key) => bindings
-            .get(key.as_str())
-            .map(|b| Operand::Column(b.index))
-            .ok_or_else(|| EngineError::invalid("dynamic filter binding is missing")),
-        other => Ok(other.clone()),
     };
     let mut out = live.clone();
     for term in &predicate.terms {
@@ -690,13 +726,13 @@ fn evaluate_bound(
         for literal in &literals {
             validate_literal(&Operand::Literal((*literal).clone()))?;
         }
-        let bound = dynamic.and_then(|key| bindings.get(key));
+        let shape = dynamic.and_then(|key| bindings.get(key)).map(|b| b.shape);
         let converted = if let Term::In { values, .. } = term {
             if values.iter().any(|v| matches!(v, Literal::Float(_))) && values.iter().any(|v| matches!(v, Literal::Int(text) if text.parse::<i64>().is_ok_and(|i| !(-9_007_199_254_740_992..=9_007_199_254_740_992).contains(&i)))) {
                 return Ok(None);
             }
-            if let Some(bound) = bound {
-                match members(bound.shape, values) {
+            if let Some(shape) = shape {
+                match members(shape, values) {
                     Some(values) => Some(values),
                     None => return Ok(None),
                 }
@@ -706,19 +742,19 @@ fn evaluate_bound(
         } else {
             None
         };
-        if let Some(bound) = bound {
+        if let Some(shape) = shape {
             if matches!(term, Term::In { values, .. } if values.is_empty()) {
                 out = SourceBits::new(live.len);
                 continue;
             }
-            if bound.shape == Shape::Null {
+            if shape == Shape::Null {
                 out = SourceBits::new(live.len);
                 continue;
             }
             let compatible = converted.is_some()
                 || literals.iter().all(|literal| {
                     matches!(
-                        (bound.shape, literal),
+                        (shape, literal),
                         (
                             Shape::Int | Shape::Float,
                             Literal::Int(_) | Literal::Float(_)
@@ -730,6 +766,27 @@ fn evaluate_bound(
                 return Ok(None);
             }
         }
+        let mut bind = |operand: &Operand| -> Result<Operand> {
+            match operand {
+                Operand::Dynamic(key) => {
+                    let b = bindings
+                        .get_mut(key.as_str())
+                        .ok_or_else(|| EngineError::invalid("dynamic filter binding is missing"))?;
+                    let index = match &b.column {
+                        Some((index, _)) => *index,
+                        None => {
+                            let (column, valid) = materialize_values(b.values, b.shape)?;
+                            let index = columns.len() + view.extra.len();
+                            view.extra.push(column);
+                            b.column = Some((index, valid));
+                            index
+                        }
+                    };
+                    Ok(Operand::Column(index))
+                }
+                other => Ok(other.clone()),
+            }
+        };
         let term = match term {
             Term::Compare { op, left, right } => Term::Compare {
                 op: *op,
@@ -741,7 +798,10 @@ fn evaluate_bound(
                 values: converted.unwrap_or_else(|| values.clone()),
             },
         };
-        let active = bound.map_or(live, |b| &b.live);
+        let active = dynamic
+            .and_then(|key| bindings.get(key))
+            .and_then(|b| b.column.as_ref())
+            .map_or(live, |(_, valid)| valid);
         let one = Predicate {
             terms: vec![term],
             field_names: None,
@@ -1086,17 +1146,21 @@ mod tests {
             stops_after_first += usize::from(
                 segments.len() > 1 && !KeyScan::scan(segments[0]).stopped && merged.stopped,
             );
-            let expected = infer(&rows.iter().flatten().copied().collect::<Vec<_>>());
-            let staged = merged.resolve().and_then(|ty| {
-                segments
-                    .iter()
-                    .all(|segment| ty.converts(segment))
-                    .then_some(ty.shape())
-            });
-            match expected {
-                Ok(Some(shape)) => assert_eq!(staged, Some(shape), "{values:?}"),
-                Ok(None) | Err(_) => assert_eq!(staged, None, "{values:?}"),
-            }
+            // 分段的结论与整源顺序推断逐一对应：推断回退、按段序第一个未通过的段（回退或溢出）、成功。
+            let expected = match infer(&rows.iter().flatten().copied().collect::<Vec<_>>()) {
+                Ok(Some(shape)) => Ok(Some(shape)),
+                Ok(None) => Ok(None),
+                Err(_) => Err(()),
+            };
+            let staged = match merged.resolve() {
+                None => Ok(None),
+                Some(ty) => match segments.iter().find_map(|segment| ty.unconverted(segment)) {
+                    Some(true) => Err(()),
+                    Some(false) => Ok(None),
+                    None => Ok(Some(ty.shape())),
+                },
+            };
+            assert_eq!(staged, expected, "{values:?} cut at {cuts:?}");
         }
         // 停止出现在第一段之后的情形要足够多，合并时的丢弃才被检验到。
         assert!(stops_after_first > 2_000, "{stops_after_first}");

@@ -575,27 +575,29 @@ impl Predicate {
         self.tree.is_some()
     }
 
-    /// 在源内存活行序列的一段上求值：`types` 是整源推断出的各键类型，`values` 是这一段上各键按行对齐的
-    /// 非 null 取值。先做这一段的转换检查，再物化、求值。整源路线在这里会回退 Python 或报错的一律返回
-    /// `None`：报错与回退取决于整个源，由调用方回到串行路径重跑。
+    /// 在源内存活行序列的一段上求值：`types` 是整源按键序推断成功的前缀（遇到第一个推断回退的键为止），
+    /// `values` 是这一段上各键按行对齐的非 null 取值。结论由调用方逐源裁决，见 [`super::dynamic::Staged`]。
     pub(crate) fn evaluate_segment<'a>(
         &self,
         rows: &[super::dynamic::DynamicRow<'a>],
         types: &[super::dynamic::KeyType<'a>],
         values: &[Vec<Option<&'a serde_json::Value>>],
-    ) -> Option<SourceBits> {
-        if types.len() != values.len()
-            || !types
-                .iter()
-                .zip(values)
-                .all(|(ty, values)| ty.converts(values))
-        {
-            return None;
-        }
-        let shapes: Vec<_> = types.iter().map(|ty| ty.shape()).collect();
+    ) -> super::dynamic::Staged {
         match &self.tree {
-            Some(tree) => super::columns::evaluate_segment(tree, rows, &shapes, values),
-            None => super::dynamic::evaluate_segment(self, rows, &shapes, values),
+            Some(tree) => super::columns::evaluate_segment(tree, rows, types, values),
+            None => super::dynamic::evaluate_segment(self, rows, types, values),
+        }
+    }
+
+    /// 整源裁决为回退 Python 的源，在它的一段上做 Python 求值，与串行回退时对整源的求值逐行相同：两套
+    /// Python 求值都逐行进行、没有跨行状态。出错返回 `None`，报错由串行重跑决定。
+    pub(crate) fn evaluate_python_segment(
+        &self,
+        rows: &[super::dynamic::DynamicRow<'_>],
+    ) -> Option<SourceBits> {
+        match &self.tree {
+            Some(tree) => super::python::evaluate_tree(tree, rows).ok(),
+            None => super::python::evaluate_terms(&self.terms, rows).ok(),
         }
     }
 

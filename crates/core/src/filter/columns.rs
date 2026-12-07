@@ -1,6 +1,6 @@
 //! 布尔树的列式求值；可回退的内核错误与不可回退的整数溢出分开传播。
 
-use super::dynamic::{DynamicRow, Shape, infer, materialize_values, members};
+use super::dynamic::{DynamicRow, Shape, Staged, infer, materialize_values, members};
 use super::eval::{self, Comparison, Operand, Scalar};
 use super::parser::{Kind, Literal};
 use super::tree::{Backend, Tree};
@@ -1299,22 +1299,41 @@ pub(super) fn evaluate_rows(tree: &Tree, rows: &[DynamicRow<'_>]) -> Result<Sour
     }
 }
 
-/// 整源路线分相求值的一段（0045 第 2 步），约定同 [`super::dynamic::evaluate_segment`]：各键（[`dynamic_keys`]
-/// 的顺序）的形状由整源推断得出，任何错误（含 Hybrid 回退 Python 的内核错误）都返回 `None`。
+/// 整源路线分相求值的一段（0045 第 2 步），约定同 [`super::dynamic::evaluate_segment`]，与串行
+/// [`evaluate_rows`] 同序。推断回退在串行中是内核错误：Hybrid 回退 Python，其余后端是出错（Arrow 后端的树
+/// 不含动态键，走不到）。
 pub(super) fn evaluate_segment(
     tree: &Tree,
     rows: &[DynamicRow<'_>],
-    shapes: &[Shape],
+    types: &[super::dynamic::KeyType<'_>],
     values: &[Vec<Option<&serde_json::Value>>],
-) -> Option<SourceBits> {
-    let columns = super::dynamic::source_columns(rows, &referenced_columns(tree), true).ok()?;
+) -> Staged {
+    let hybrid = tree.backend == Backend::Hybrid;
+    let Ok(columns) = super::dynamic::source_columns(rows, &referenced_columns(tree), true) else {
+        return Staged::Unread;
+    };
     let keys = dynamic_keys(tree);
-    if keys.len() != shapes.len() || keys.len() != values.len() {
-        return None;
+    if keys.len() != values.len() || types.len() > values.len() {
+        return Staged::Failed;
+    }
+    match super::dynamic::convert_segment(types, values) {
+        None => {}
+        Some(
+            Staged::Unconverted {
+                overflow: false, ..
+            }
+            | Staged::Python,
+        ) if !hybrid => {
+            return Staged::Failed;
+        }
+        Some(staged) => return staged,
     }
     let mut bound = std::collections::BTreeMap::new();
-    for ((key, &shape), values) in keys.iter().zip(shapes).zip(values) {
-        let (data, valid) = materialize_values(values, shape).ok()?;
+    for ((key, ty), values) in keys.iter().zip(types).zip(values) {
+        let shape = ty.shape();
+        let Ok((data, valid)) = materialize_values(values, shape) else {
+            return Staged::Failed;
+        };
         bound.insert(
             *key,
             Column {
@@ -1326,7 +1345,11 @@ pub(super) fn evaluate_segment(
             },
         );
     }
-    evaluate_bound(tree, &columns, &keys, &bound, rows.len(), &all(rows.len())).ok()
+    match evaluate_bound(tree, &columns, &keys, &bound, rows.len(), &all(rows.len())) {
+        Ok(mask) => Staged::Matched(mask),
+        Err(Failure::Kernel(_)) if hybrid => Staged::Python,
+        Err(_) => Staged::Failed,
+    }
 }
 
 /// 树引用的 schema 列：整源路线只物化这些列。
