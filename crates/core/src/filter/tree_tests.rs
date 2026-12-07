@@ -1121,6 +1121,171 @@ fn python_arithmetic_edge_values() {
     );
 }
 
+/// 0046 第 1 步：JSON 字段先校验整份文本再定位。同一行的多个路径、`json_contains` / `array_length`
+/// 与算术各自取值，逐行的校验结果按文本区分（两个 JSON 字段长度相同、一个有效一个无效）；
+/// 无效 UTF-8 与嵌套过深在求值到时报错，被短路时不报错；算术的计费与动态字段上的同一列表相同。
+#[test]
+fn json_field_paths_validate_then_locate() {
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let mut v = FieldSchema::new("v", DataType::FloatVector);
+    v.dim = Some(2);
+    let schema = CollectionSchema {
+        functions: Vec::new(),
+        fields: vec![
+            id,
+            v,
+            FieldSchema::new("j", DataType::Json),
+            FieldSchema::new("k", DataType::Json),
+        ],
+        enable_dynamic_field: false,
+        properties: vec![],
+    };
+    let columns_of = |texts: &[Vec<u8>], others: &[Vec<u8>]| {
+        vec![
+            ColumnData::Int64((1..=texts.len() as i64).collect()),
+            ColumnData::FloatVector {
+                dim: 2,
+                values: vec![1.0; 2 * texts.len()],
+            },
+            ColumnData::Json(texts.to_vec()),
+            ColumnData::Json(others.to_vec()),
+        ]
+    };
+    let evaluate_with = |expr: &str, texts: &[Vec<u8>], others: &[Vec<u8>]| {
+        let columns = columns_of(texts, others);
+        let rows: Vec<_> = (0..texts.len())
+            .map(|row| DynamicRow {
+                columns: &columns,
+                meta: None,
+                row,
+                sequence: None,
+            })
+            .collect();
+        let predicate = Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &schema)
+            .unwrap_or_else(|error| panic!("{expr}: {error}"));
+        assert!(predicate.requires_source_rows(), "{expr}");
+        predicate
+            .evaluate_source_rows(&rows)
+            .map(|bits| (0..texts.len()).map(|i| bits.get(i)).collect::<Vec<_>>())
+            .map_err(|error| error.to_string())
+    };
+    let evaluate = |expr: &str, texts: &[Vec<u8>]| evaluate_with(expr, texts, texts);
+    let texts: Vec<Vec<u8>> = [
+        "{\"a\":1,\"l\":[1,2,3],\"a\":2,\"s\":\"[4,5]\"}",
+        "{",
+        "[1, 2, NaN]",
+    ]
+    .iter()
+    .map(|t| t.as_bytes().to_vec())
+    .collect();
+    for (expr, expected) in [
+        ("j[\"a\"] == 2", [true, false, false]),
+        (
+            "j[\"a\"] == 2 and json_contains(j[\"l\"], 3) and json_contains_all(j[\"l\"], [1, 2])",
+            [true, false, false],
+        ),
+        // 路径取到的字符串再按 `json.loads` 解码一层。
+        ("json_contains(j[\"s\"], 4)", [true, false, false]),
+        ("array_length(j) == 3", [false, false, true]),
+        ("json_contains(j, 2)", [false, false, true]),
+        ("json_contains_any(j[\"l\"], [7, 3])", [true, false, false]),
+        ("j[0] == 1", [false, false, true]),
+        ("j[\"a\"] + 1 == 3", [true, false, false]),
+        ("j[\"l\"][1] == 2 or j[1] == 2", [true, false, true]),
+        ("j[2] != j[2]", [false, false, true]),
+    ] {
+        assert_eq!(evaluate(expr, &texts), Ok(expected.to_vec()), "{expr}");
+    }
+
+    let invalid = vec![vec![b'[', 0xff, b']']];
+    for expr in ["j[0] == 1", "array_length(j) == 0", "id < 5 and j[0] == 1"] {
+        let error = evaluate(expr, &invalid).unwrap_err();
+        assert!(error.contains("invalid utf-8"), "{expr}: {error}");
+    }
+    assert_eq!(evaluate("id > 5 and j[0] == 1", &invalid), Ok(vec![false]));
+
+    let deep = vec![format!("{}{}", "[".repeat(9998), "]".repeat(9998)).into_bytes()];
+    let message =
+        "maximum recursion depth exceeded while decoding a JSON array from a unicode string";
+    for expr in [
+        "j[0] == 1",
+        "json_contains(j, 1)",
+        "json_contains(j[0], 1) and j[1] == 1",
+    ] {
+        assert_eq!(evaluate(expr, &deep), Err(message.to_owned()), "{expr}");
+    }
+    assert_eq!(evaluate("id > 5 and j[0] == 1", &deep), Ok(vec![false]));
+    assert_eq!(
+        evaluate("id < 5 or json_contains(j, 1)", &deep),
+        Ok(vec![true])
+    );
+
+    // 同一行两个 JSON 字段长度相同、一个有效一个无效：校验结果不能互相顶替。
+    let bytes = |texts: &[&str]| {
+        texts
+            .iter()
+            .map(|t| t.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    };
+    let (valid, broken) = (bytes(&["[1,2]", "[1,,]"]), bytes(&["[1,,]", "[1,2]"]));
+    for expr in ["j[0] == 1 and k[0] == 1", "k[0] == 1 and j[0] == 1"] {
+        assert_eq!(
+            evaluate_with(expr, &valid, &broken),
+            Ok(vec![false, false]),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        evaluate_with("j[0] == 1 or k[0] == 1", &valid, &broken),
+        Ok(vec![true, true])
+    );
+    assert_eq!(
+        evaluate_with(
+            "json_contains(j, 2) == json_contains(k, 2)",
+            &valid,
+            &broken
+        ),
+        Ok(vec![false, false])
+    );
+
+    // 算术的列表元素保持不计费的解码形式：计费与 `python_arithmetic_edge_values` 中动态字段上的
+    // `[1, 2, 3]` 相同，字符串元素也一样。
+    use super::python::evaluate_tree_with;
+    use super::python_num::{LIMITS, Limits};
+    use super::tree::Tree;
+    let need = 3 * 64 * 2 + 6 * 64 + 3 * 64 + 6 * 64;
+    for text in [r#"{"x": [1, 2, 3]}"#, r#"{"x": ["ab", "cd", "e"]}"#] {
+        let columns = columns_of(&bytes(&[text]), &bytes(&["null"]));
+        let rows = [DynamicRow {
+            columns: &columns,
+            meta: None,
+            row: 0,
+            sequence: None,
+        }];
+        let tree = Tree::compile(
+            &ParsedFilter::parse("j[\"x\"] + j[\"x\"] == j[\"x\"] * 2").unwrap(),
+            &schema,
+        )
+        .unwrap();
+        let run = |value_bytes| {
+            let limits = Limits {
+                value_bytes,
+                int_bits: LIMITS.int_bits,
+            };
+            evaluate_tree_with(&tree, &rows, limits)
+                .map(|bits| bits.get(0))
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(run(need), Ok(true), "{text}");
+        assert_eq!(
+            run(need - 1),
+            Err(format!("filter value exceeds the {}-byte limit", need - 1)),
+            "{text}"
+        );
+    }
+}
+
 /// 按块入口只接列式路线、只引用 schema 中非 JSON 列的树：动态字段要按整个源推断类型，JSON 列在整源路径里
 /// 先转成文本、按块时却是原始字节，二者都不能逐块求值。
 #[test]

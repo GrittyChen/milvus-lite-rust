@@ -83,6 +83,9 @@ def expressions():
     return result
 
 
+JSON_META = [{"x": 1}, {"x": "a"}, {"x": [1, 2]}, {"x": None}]
+
+
 def cases():
     groups = [
         [1, 2, None, 0], [1.0, -0.0, None, 1.5], [True, False, None, True],
@@ -135,6 +138,39 @@ def cases():
             raw = opening * depth + "0" + closing * depth
             for expression in ("s['x'] is null", "array_length(s) == 1", "true or s['x'] is null"):
                 yield {"expression": expression, "columns": {**BASE, "s": [raw] * 4}, "dynamic": True, "meta": [{}] * 4, "collision": False}
+    # 同样的边界原文放进 JSON 字段（0046：JSON 字段先校验整份文本再定位，不建整棵文档）。
+    wide = "1" * 4300
+    json_strings = strings + [
+        '{"x":"[4,5]"}', '{"x":[1,2,3],"x":"[4]"}', '{"\\u0078":1,"x":2}', '{"x":1,"\\u0078":2}',
+        '{"x":"a\tb"}', '{"x":"a\\tb"}', ' {"x":1} ', '﻿{"x":1}', '{"x":[1,2,]}', '{"x":1,}',
+        '{"x":-0,"y":0}', '{"x":' + wide + ',"y":-' + wide + '}', '{"x":"中","y":"\\u4e2d"}',
+        ' [1, "a"] ', '{"x":[1.0, 2], "y":[1, 2.0]}', '"{\\"x\\": 1}"', '', '{"x":"\\ud800\\u0041"}',
+        '{"x":["\\ud800", "a"], "y":["\\ud800", "a"]}', '{"x":[[1,[2]],{"a":[]}],"y":[[1,[2]],{"a":[]}]}',
+        '{"x" : [ 1 , 2 ] , "y" :{} }\n', '{"x":1} ', '{"x":"a","y":"b"}',
+    ]
+    for raw in json_strings:
+        columns = {**BASE, "j": [raw] * 4}
+        for expression in [
+            "j['x'] is null", "j['x'] == x['x']", "not (j['x'] == 1)", "j['x']['a'] is null",
+            "j['x'] like '_'", "j['x'] == j['x']", "j['x'] == j['y']", "j['x'] != j['y']",
+            "j['x'] < j['y']", "j['x'][0] > j['y'][0]", "j['x'][1] is null", "j[0] == 1",
+            "json_contains(j, x)", "json_contains_all(j, x)", "array_length(j) == 1",
+            "array_length(j) == 2", "json_contains(j['x'], x)", "json_contains(j['x'], 1)",
+            "json_contains(j['x'], 4)", "json_contains_any(j['x'], [1, 'a'])",
+            "json_contains_all(j['x'], [1, 2])", "true or j['x'] is null", "false and j['x'] == 1",
+            "j['x'] == 1 and j['y'] == 1 or j['x'][0] == j['y'][0]",
+            "j['x'] + j['y'] == j['y'] + j['x']", "j['x'] * 2 == j['x'] + j['x']",
+        ]:
+            yield {"expression": expression, "columns": columns, "dynamic": True, "meta": JSON_META, "collision": False}
+    # 只有第一行深；其余行是短文本，逐行重新校验。
+    for depth in (9997, 9998):
+        for opening, closing in [("[", "]"), ('{"a":', "}")]:
+            raw = opening * depth + "0" + closing * depth
+            for expression in (
+                "j['a'] is null", "j[0] is null", "array_length(j) == 1", "json_contains(j, 0)",
+                "true or j[0] is null", "id > 9 and json_contains(j['a'], 0)",
+            ):
+                yield {"expression": expression, "columns": {**BASE, "j": [raw, "[0]", '{"a":[0]}', "null"]}, "dynamic": True, "meta": [{}] * 4, "collision": False}
 
 
 def run_case(case):

@@ -3,7 +3,7 @@
 use super::dynamic::DynamicRow;
 use super::eval::{Comparison, Operand, Term};
 use super::parser::{Kind, Literal, PathPart};
-use super::python_json::{Document, JsonNode, decode};
+use super::python_json::{self as json, Document, JsonNode, Leaf, decode};
 use super::python_num::{
     self as num, Budget, FILTER_CODE_POINT_BYTES, FILTER_LIST_ELEMENT_BYTES, IntRef, Integer,
     Limits,
@@ -184,6 +184,11 @@ pub(super) enum Value<'a> {
     Float(f64, bool),
     ArrayFloat(f64, &'a ColumnData, usize),
     Text(Cow<'a, [u32]>),
+    /// JSON 字段的原文（已确认是 UTF-8，未校验 JSON 文法）。作为文本使用时与按码位的 `Text` 相同。
+    JsonText(&'a str),
+    /// 已校验的 JSON 字段文本中的一个列表，只在 `array_length` / `json_contains` 的操作数上出现，
+    /// 元素按需定位，不建整棵文档。
+    JsonList(&'a str),
     Json(&'a Json),
     Decoded(Arc<Document>, usize),
     Vector(&'a [f32]),
@@ -248,6 +253,17 @@ impl<'a> Shared<'a> {
             Value::Decoded(doc, id) => Self::Decoded(doc, id),
             Value::Str(v) => Self::Str(v),
             Value::List(v) => Self::List(v),
+            // 与读列时就转成码位的 `Text(Cow::Owned)` 计费相同。
+            Value::JsonText(text) => {
+                let text: Vec<u32> = text.chars().map(u32::from).collect();
+                budget.charge(text.len() as u128 * u128::from(FILTER_CODE_POINT_BYTES))?;
+                Self::Str(Arc::new(text))
+            }
+            Value::JsonList(list) => {
+                let doc = json::decode_segment(list)?;
+                let root = doc.root;
+                Self::Decoded(doc, root)
+            }
             Value::Text(text) => {
                 let len = text.len() as u128;
                 Self::Str(Arc::new(match text {
@@ -299,6 +315,8 @@ impl Value<'_> {
             Self::Float(v, nan) => Atom::Float(*v, *nan),
             Self::ArrayFloat(v, _, _) => Atom::Float(*v, false),
             Self::Text(s) => Atom::Text(Cow::Borrowed(s)),
+            Self::JsonText(s) => Atom::Text(Cow::Owned(s.chars().map(u32::from).collect())),
+            Self::JsonList(list) => Atom::List(json::items(list, 0).count()),
             Self::Json(value) => match value {
                 Json::Null => Atom::Null,
                 Json::Bool(b) => Atom::Bool(*b),
@@ -361,10 +379,25 @@ impl Value<'_> {
                     None
                 }
             }
+            Self::JsonList(list) => match json::items(list, 0).nth(i) {
+                Some(at) => Some(json_item(list, at)?),
+                None => None,
+            },
             Self::Vector(values) => values.get(i).map(|v| Self::Float(f64::from(*v), false)),
             Self::Targets(values) => values.get(i).cloned(),
             Self::List(values) => values.get(i).map(Shared::value),
-            _ => None,
+            Self::Json(_)
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(..)
+            | Self::ArrayFloat(..)
+            | Self::Text(_)
+            | Self::JsonText(_)
+            | Self::Timestamp(_)
+            | Self::Interval(_)
+            | Self::Integer(_)
+            | Self::Str(_) => None,
         })
     }
     fn keys(&self) -> Vec<Vec<u32>> {
@@ -380,7 +413,23 @@ impl Value<'_> {
                     Vec::new()
                 }
             }
-            _ => Vec::new(),
+            Self::Json(_)
+            | Self::Array(..)
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(..)
+            | Self::ArrayFloat(..)
+            | Self::Text(_)
+            | Self::JsonText(_)
+            | Self::JsonList(_)
+            | Self::Vector(_)
+            | Self::Targets(_)
+            | Self::Timestamp(_)
+            | Self::Interval(_)
+            | Self::Integer(_)
+            | Self::Str(_)
+            | Self::List(_) => Vec::new(),
         }
     }
     fn key(&self, key: &[u32]) -> Option<Self> {
@@ -400,20 +449,148 @@ impl Value<'_> {
                     None
                 }
             }
-            _ => None,
+            Self::Json(_)
+            | Self::Array(..)
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Float(..)
+            | Self::ArrayFloat(..)
+            | Self::Text(_)
+            | Self::JsonText(_)
+            | Self::JsonList(_)
+            | Self::Vector(_)
+            | Self::Targets(_)
+            | Self::Timestamp(_)
+            | Self::Interval(_)
+            | Self::Integer(_)
+            | Self::Str(_)
+            | Self::List(_) => None,
         }
     }
+    /// 文本按 `json.loads` 解码成整棵文档；其他值原样返回。
     fn parsed(self) -> Result<Self> {
+        match self {
+            Self::JsonText(text) => {
+                return decoded(&text.chars().map(u32::from).collect::<Vec<_>>());
+            }
+            Self::JsonList(_) => return Ok(self),
+            _ => {}
+        }
         if let Atom::Text(text) = self.atom()? {
-            return Ok(match decode(&text)? {
-                Some(doc) => {
-                    let root = doc.root;
-                    Self::Decoded(doc, root)
-                }
-                None => Self::Null,
-            });
+            return decoded(&text);
         }
         Ok(self)
+    }
+}
+
+fn decoded(text: &[u32]) -> Result<Value<'static>> {
+    Ok(match decode(text)? {
+        Some(doc) => {
+            let root = doc.root;
+            Value::Decoded(doc, root)
+        }
+        None => Value::Null,
+    })
+}
+
+/// 已校验的 JSON 字段文本中一个值的取值。字符串按码位给出，与解码后的字符串节点等价；
+/// 列表在 `list` 为真时只记下所占文本，其余容器单独解码这一段。
+fn json_value(text: &str, at: usize, list: bool) -> Result<Value<'_>> {
+    Ok(match json::leaf(text, at)? {
+        Leaf::Null => Value::Null,
+        Leaf::Bool(b) => Value::Bool(b),
+        Leaf::Int(raw) => Value::Int(Cow::Borrowed(raw)),
+        Leaf::Float(v, nan) => Value::Float(v, nan),
+        Leaf::String(units) => Value::Text(Cow::Owned(units)),
+        Leaf::List(segment) if list => Value::JsonList(segment),
+        Leaf::List(segment) | Leaf::Object(segment) => {
+            let doc = json::decode_segment(segment)?;
+            let root = doc.root;
+            Value::Decoded(doc, root)
+        }
+    })
+}
+/// `JsonList` 的元素；嵌套的容器整段解码，列表相等的逐项比较不必反复定位。
+fn json_item(list: &str, at: usize) -> Result<Value<'_>> {
+    json_value(list, at, false)
+}
+
+/// 一行内已校验过的 JSON 字段文本。按文本的地址与长度记：求值期间各列的值都借用且不变，
+/// 同一地址就是同一段文本；换行清空，只为不随行数增长。
+#[derive(Default)]
+struct Checked(Vec<(usize, usize, bool)>);
+impl Checked {
+    fn valid(&mut self, text: &str) -> Result<bool> {
+        let key = (text.as_ptr() as usize, text.len());
+        if let Some(&(_, _, valid)) = self.0.iter().find(|(a, l, _)| (*a, *l) == key) {
+            return Ok(valid);
+        }
+        // 深度错误使整次求值报错，不会再查这一项。
+        let valid = json::check(text)?;
+        self.0.push((key.0, key.1, valid));
+        Ok(valid)
+    }
+}
+
+/// JSON 字段上路径的取值方式，由路径节点的父节点决定。
+///
+/// 其余用途里容器都整段解码成 `Decoded`：算术把列表元素转成共享形式时（`Shared::new` 只经
+/// `shared_list` 调用），元素仍是不计费的 `Decoded`，与整份解码时相同；字符串叶子按码位给出，
+/// 它只作为算术的直接操作数出现，不经 `Shared::new`。
+#[derive(Clone, Copy, PartialEq)]
+enum PathUse {
+    Value,
+    /// `array_length` / `json_contains` 的操作数：列表不建文档。
+    Container,
+}
+fn path_uses(tree: &Tree) -> Vec<PathUse> {
+    let mut uses = vec![PathUse::Value; tree.ast.nodes.len()];
+    for node in &tree.ast.nodes {
+        if let Kind::Length(value) | Kind::Contains { value, .. } = &node.kind {
+            uses[*value] = PathUse::Container;
+        }
+    }
+    uses
+}
+
+/// 路径取值。JSON 字段的原文先校验整份文本（同一行只一次），再在原文上定位；其余与此前相同：
+/// 先按 `json.loads` 解码，再逐级取键或下标。
+fn path<'a>(
+    base: Value<'a>,
+    parts: &[PathPart],
+    usage: PathUse,
+    checked: &mut Checked,
+) -> Result<Value<'a>> {
+    if let Value::JsonText(text) = base {
+        if !checked.valid(text)? {
+            return Ok(Value::Null);
+        }
+        return match json::locate(text, parts) {
+            Some(at) => json_value(text, at, usage == PathUse::Container),
+            None => Ok(Value::Null),
+        };
+    }
+    let mut value = base.parsed()?;
+    for part in parts {
+        value = match part {
+            PathPart::Key(key) => value
+                .key(&key.chars().map(u32::from).collect::<Vec<_>>())
+                .unwrap_or(Value::Null),
+            PathPart::Index(index) => match index.parse::<usize>() {
+                Ok(i) => value.list_item(i)?.unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            },
+        };
+    }
+    Ok(value)
+}
+
+/// `array_length` / `json_contains` 的操作数按 `json.loads` 解码；JSON 字段的原文只校验，列表不建文档。
+fn container<'a>(value: Value<'a>, checked: &mut Checked) -> Result<Value<'a>> {
+    match value {
+        Value::JsonText(_) => path(value, &[], PathUse::Container, checked),
+        value => value.parsed(),
     }
 }
 
@@ -650,13 +827,9 @@ fn column_value(column: &ColumnData, index: usize) -> Result<Value<'_>> {
             ColumnData::VarChar(v) => {
                 Value::Text(Cow::Owned(v[index].chars().map(u32::from).collect()))
             }
-            ColumnData::Json(v) => Value::Text(Cow::Owned(
-                std::str::from_utf8(&v[index])
-                    .map_err(|e| EngineError::Storage(e.to_string()))?
-                    .chars()
-                    .map(u32::from)
-                    .collect(),
-            )),
+            ColumnData::Json(v) => Value::JsonText(
+                std::str::from_utf8(&v[index]).map_err(|e| EngineError::Storage(e.to_string()))?,
+            ),
             ColumnData::FloatVector { dim, values } => {
                 Value::Vector(&values[index * dim..(index + 1) * dim])
             }
@@ -931,8 +1104,11 @@ pub(super) fn evaluate_tree_with(
 ) -> Result<SourceBits> {
     let mut matching = SourceBits::new(rows.len());
     let mut budget = Budget::new(limits);
+    let uses = path_uses(tree);
+    let mut checked = Checked::default();
     for (row_index, row) in rows.iter().enumerate() {
         budget.reset();
+        checked.0.clear();
         let mut values = vec![None; tree.ast.nodes.len()];
         let mut tasks = vec![Task::Visit(tree.ast.root)];
         while let Some(task) = tasks.pop() {
@@ -1037,7 +1213,7 @@ pub(super) fn evaluate_tree_with(
                             "Python contains continuation lost node".into(),
                         ));
                     };
-                    let array = node_value(&mut values, *value)?.parsed()?;
+                    let array = container(node_value(&mut values, *value)?, &mut checked)?;
                     if !matches!(array.atom()?, Atom::List(_)) {
                         values[id] = Some(Value::Bool(false));
                         continue;
@@ -1084,13 +1260,23 @@ pub(super) fn evaluate_tree_with(
                     let mut result = mode == "all";
                     for target in targets {
                         let mut found = false;
-                        for i in 0..len {
-                            let item = array.list_item(i)?.ok_or_else(|| {
-                                EngineError::Storage("Python contains lost element".into())
-                            })?;
-                            if equal(&target, &item, true)? {
-                                found = true;
-                                break;
+                        if let Value::JsonList(list) = array {
+                            // 顺序走一遍元素，不按下标逐个从头定位。
+                            for at in json::items(list, 0) {
+                                if equal(&target, &json_item(list, at)?, true)? {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for i in 0..len {
+                                let item = array.list_item(i)?.ok_or_else(|| {
+                                    EngineError::Storage("Python contains lost element".into())
+                                })?;
+                                if equal(&target, &item, true)? {
+                                    found = true;
+                                    break;
+                                }
                             }
                         }
                         if mode == "all" && !found {
@@ -1166,23 +1352,14 @@ pub(super) fn evaluate_tree_with(
                                 _ => false,
                             })
                         }
-                        Kind::Path { base, parts } => {
-                            let mut value = node_value(&mut values, *base)?.parsed()?;
-                            for part in parts {
-                                value = match part {
-                                    PathPart::Key(key) => value
-                                        .key(&key.chars().map(u32::from).collect::<Vec<_>>())
-                                        .unwrap_or(Value::Null),
-                                    PathPart::Index(index) => match index.parse::<usize>() {
-                                        Ok(i) => value.list_item(i)?.unwrap_or(Value::Null),
-                                        Err(_) => Value::Null,
-                                    },
-                                };
-                            }
-                            value
-                        }
+                        Kind::Path { base, parts } => path(
+                            node_value(&mut values, *base)?,
+                            parts,
+                            uses[id],
+                            &mut checked,
+                        )?,
                         Kind::Length(value) => {
-                            let value = node_value(&mut values, *value)?.parsed()?;
+                            let value = container(node_value(&mut values, *value)?, &mut checked)?;
                             Value::Int(Cow::Owned(
                                 if let Atom::List(len) = value.atom()? {
                                     len
@@ -1226,6 +1403,397 @@ pub(super) fn evaluate_tree_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::tree_tests::Rng;
+
+    /// 值的完整取值形式，经 `atom` / `list_item` / `keys` / `key` 读出，不用递归（文档可深到 9996 层）。
+    fn render(value: Value<'_>) -> String {
+        let mut out = String::new();
+        let mut work = vec![value];
+        while let Some(value) = work.pop() {
+            if let Value::JsonList(list) = &value {
+                // 顺序走元素与按下标定位给出相同的元素。
+                let walked: Vec<_> = json::items(list, 0)
+                    .map(|at| render(json_item(list, at).unwrap()))
+                    .collect();
+                let indexed: Vec<_> = (0..walked.len())
+                    .map(|i| render(value.list_item(i).unwrap().unwrap()))
+                    .collect();
+                assert_eq!(walked, indexed);
+                assert!(value.list_item(walked.len()).unwrap().is_none());
+            }
+            match value.atom().unwrap() {
+                Atom::Null => out.push_str("N;"),
+                Atom::Bool(b) => out.push_str(&format!("B{b};")),
+                Atom::Int(IntRef::Text(i)) => out.push_str(&format!("I{i};")),
+                Atom::Int(IntRef::Small(i)) => out.push_str(&format!("I{i};")),
+                Atom::Int(IntRef::Big(i)) => out.push_str(&format!("I{i};")),
+                Atom::Float(v, nan) => out.push_str(&format!("F{}/{nan};", v.to_bits())),
+                Atom::Text(t) => out.push_str(&format!("S{t:?};")),
+                Atom::List(n) => {
+                    out.push_str(&format!("L{n};"));
+                    for i in (0..n).rev() {
+                        work.push(value.list_item(i).unwrap().unwrap());
+                    }
+                }
+                Atom::Object(n) => {
+                    out.push_str(&format!("O{n};"));
+                    let keys = value.keys();
+                    assert_eq!(keys.len(), n);
+                    for key in keys.iter().rev() {
+                        work.push(value.key(key).unwrap());
+                        work.push(Value::Text(Cow::Owned(key.clone())));
+                    }
+                }
+                other => panic!(
+                    "unexpected JSON atom {}",
+                    matches!(other, Atom::Timestamp(_))
+                ),
+            }
+        }
+        out
+    }
+
+    fn outcome(value: Result<Value<'_>>) -> std::result::Result<String, String> {
+        value.map(render).map_err(|e| e.to_string())
+    }
+
+    /// 改前的路线：整份文本转码位、解码，再逐级取值。
+    fn decoded_path(text: &str, parts: &[PathPart]) -> Result<Value<'static>> {
+        let base = Value::Text(Cow::Owned(text.chars().map(u32::from).collect()));
+        path(base, parts, PathUse::Value, &mut Checked::default())
+    }
+
+    fn check_text(text: &str, parts: &[PathPart]) {
+        let expected = outcome(decoded_path(text, parts));
+        let mut checked = Checked::default();
+        if let Ok(value) = path(Value::JsonText(text), parts, PathUse::Value, &mut checked) {
+            // 算术的列表元素要保持不计费的 `Decoded` 形式。
+            assert!(
+                !matches!(value.atom(), Ok(Atom::List(_) | Atom::Object(_)))
+                    || matches!(value, Value::Decoded(..)),
+                "{text:?} {parts:?}"
+            );
+        }
+        for usage in [PathUse::Value, PathUse::Container] {
+            let got = outcome(path(Value::JsonText(text), parts, usage, &mut checked));
+            assert_eq!(got, expected, "{} {text:?} {parts:?}", usage as u8);
+        }
+        // `array_length` / `json_contains`：路径的值（或整份文本）再按 `json.loads` 解码一层。
+        let expected = outcome(decoded_path(text, parts).and_then(Value::parsed));
+        let got = outcome(
+            path(
+                Value::JsonText(text),
+                parts,
+                PathUse::Container,
+                &mut checked,
+            )
+            .and_then(|v| container(v, &mut checked)),
+        );
+        assert_eq!(got, expected, "container {text:?} {parts:?}");
+        if parts.is_empty() {
+            let expected =
+                outcome(Value::Text(Cow::Owned(text.chars().map(u32::from).collect())).parsed());
+            let got = outcome(container(Value::JsonText(text), &mut Checked::default()));
+            assert_eq!(got, expected, "root {text:?}");
+        }
+    }
+
+    /// 随机 JSON 文本；`dirty` 为假时只生成合法的成分。
+    struct Gen<'r>(&'r mut Rng, bool);
+    impl Gen<'_> {
+        fn white(&mut self, out: &mut String) {
+            let ws = [
+                " ", "\n", "\r", "\t", "  ", "\u{0b}", "\u{a0}", "\u{3000}", "\u{c}",
+            ];
+            while self.0.below(4) == 0 {
+                let w = if self.1 && self.0.below(30) == 0 {
+                    self.0.pick(&ws[5..])
+                } else {
+                    self.0.pick(&ws[..5])
+                };
+                out.push_str(w);
+            }
+        }
+        fn string(&mut self, out: &mut String) {
+            const UNITS: [&str; 35] = [
+                "[",
+                "]",
+                "{",
+                "}",
+                ",",
+                ":",
+                "a",
+                "k",
+                "中",
+                "é",
+                "😀",
+                "\\n",
+                "\\\"",
+                "\\\\",
+                "\\/",
+                "\\b",
+                "\\f",
+                "\\r",
+                "\\t",
+                "\\u0061",
+                "\\u4e2d",
+                "\\ud800",
+                "\\udc00",
+                "\\ud83d\\ude00",
+                "\\ud800\\u0041",
+                "\\ud800\\ud800\\udc00",
+                "\\uDBFF\\uDFFF",
+                "\\ud800\\x",
+                "\\u00zz",
+                "\u{1}",
+                "\u{7f}",
+                "\\q",
+                "\t",
+                "\n",
+                "\u{1f}",
+            ];
+            out.push('"');
+            for _ in 0..self.0.below(4) {
+                let unit = if self.1 && self.0.below(12) == 0 {
+                    self.0.pick(&UNITS[27..])
+                } else {
+                    self.0.pick(&UNITS[..27])
+                };
+                out.push_str(unit);
+            }
+            out.push('"');
+        }
+        fn key(&mut self, out: &mut String) {
+            const KEYS: [&str; 8] = [
+                "\"a\"",
+                "\"b\"",
+                "\"k\"",
+                "\"中\"",
+                "\"\\u0061\"",
+                "\"\\u4e2d\"",
+                "\"\\ud800\"",
+                "\"\"",
+            ];
+            if self.0.below(8) == 0 {
+                self.string(out);
+            } else {
+                out.push_str(self.0.pick::<&str>(&KEYS));
+            }
+        }
+        fn scalar(&mut self, out: &mut String) {
+            let wide = "1".repeat(4300);
+            let wider = "9".repeat(4301);
+            let choices: [&str; 30] = [
+                "null",
+                "true",
+                "false",
+                "NaN",
+                "Infinity",
+                "-Infinity",
+                "0",
+                "-0",
+                "7",
+                "-12",
+                "123456789012345678901234567890",
+                &wide,
+                &format!("-{wide}"),
+                &wider,
+                "1.5",
+                "-0.0",
+                "1e999",
+                "-1e999",
+                "1e-999",
+                "2E+3",
+                "1.0e5",
+                "0.5",
+                "01",
+                "1.",
+                ".5",
+                "1e",
+                "-",
+                "nul",
+                "Nan",
+                "+1",
+            ];
+            let i = if self.1 && self.0.below(10) == 0 {
+                22 + self.0.below(8)
+            } else {
+                self.0.below(22)
+            };
+            out.push_str(choices[i as usize]);
+        }
+        fn value(&mut self, out: &mut String, depth: u32) {
+            self.white(out);
+            match self.0.below(if depth > 4 { 2 } else { 4 }) {
+                0 => self.scalar(out),
+                1 => self.string(out),
+                2 => {
+                    out.push('[');
+                    let n = self.0.below(4);
+                    for i in 0..n {
+                        if i > 0 {
+                            self.white(out);
+                            out.push(',');
+                        }
+                        self.value(out, depth + 1);
+                        self.white(out);
+                    }
+                    if n == 0 {
+                        self.white(out);
+                    }
+                    out.push(']');
+                }
+                _ => {
+                    out.push('{');
+                    let n = self.0.below(4);
+                    for i in 0..n {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        self.white(out);
+                        self.key(out);
+                        self.white(out);
+                        out.push(':');
+                        self.value(out, depth + 1);
+                        self.white(out);
+                    }
+                    if n == 0 {
+                        self.white(out);
+                    }
+                    out.push('}');
+                }
+            }
+            self.white(out);
+        }
+        fn text(&mut self) -> String {
+            let mut out = String::new();
+            if self.0.below(40) == 0 {
+                // 接近深度上限的嵌套，可能在过深之前或之后无效。
+                let n = 9994 + self.0.below(6) as usize;
+                for i in 0..n {
+                    out.push_str(if i % 3 == 2 { "{\"a\":" } else { "[" });
+                }
+                self.value(&mut out, 5);
+                for i in (0..n).rev() {
+                    out.push(if i % 3 == 2 { '}' } else { ']' });
+                }
+            } else {
+                self.value(&mut out, 0);
+            }
+            match if self.1 { self.0.below(8) } else { 9 } {
+                0 => {
+                    let cut: Vec<usize> = out.char_indices().map(|(i, _)| i).collect();
+                    if !cut.is_empty() {
+                        out.truncate(*self.0.pick(&cut));
+                    }
+                }
+                1 => out.insert(0, '\u{feff}'),
+                2 => out.push_str(self.0.pick::<&str>(&[",", "]", "}", "x", " 1", "\u{0}"])),
+                3 => {
+                    let at: Vec<usize> = out.char_indices().map(|(i, _)| i).collect();
+                    if !at.is_empty() {
+                        let i = *self.0.pick(&at);
+                        out.insert_str(
+                            i,
+                            self.0
+                                .pick::<&str>(&[",", "[", "{", "\"", "\\", "\u{1}", ":", "中"]),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            out
+        }
+        fn parts(&mut self) -> Vec<PathPart> {
+            const KEYS: [&str; 6] = ["a", "b", "k", "中", "", "\u{fffd}"];
+            const INDEXES: [&str; 7] = ["0", "1", "2", "5", "-1", "+1", "99999999999999999999999"];
+            (0..self.0.below(4))
+                .map(|_| {
+                    if self.0.below(2) == 0 {
+                        PathPart::Key(self.0.pick(&KEYS).to_string())
+                    } else {
+                        PathPart::Index(self.0.pick(&INDEXES).to_string())
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// 0046 第 1 步：校验加定位与改前的整份解码加逐级取值，在取值、None 与报错上逐一相同。
+    #[test]
+    fn json_field_scan_matches_full_decode() {
+        let mut rng = Rng(0x0046_0001);
+        let mut deep = 0;
+        for _ in 0..20_000 {
+            let dirty = rng.below(5) < 2;
+            let mut generator = Gen(&mut rng, dirty);
+            let text = generator.text();
+            let parts = generator.parts();
+            deep += usize::from(text.len() > 9000);
+            check_text(&text, &parts);
+        }
+        assert!(deep > 100, "{deep}");
+    }
+
+    #[test]
+    fn json_field_scan_boundaries() {
+        let wide = "1".repeat(4300);
+        let deep = |n: usize, open: &str, close: &str, inner: &str| {
+            format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+        };
+        let key = |k: &str| PathPart::Key(k.into());
+        let index = |i: &str| PathPart::Index(i.into());
+        let texts = [
+            String::new(),
+            " ".into(),
+            "{\"a\":1,\"a\":[2,NaN],\"b\":{\"a\":3}}".into(),
+            "{\"\\u0061\":1,\"a\":2,\"\\u0061\":3}".into(),
+            "{\"\\ud800\":1,\"\\ud83d\\ude00\":2,\"😀\":3}".into(),
+            format!("[{wide},-{wide},{wide}1]"),
+            format!("[{wide},-{wide}]"),
+            "\"{\\\"a\\\": [1, 2]}\"".into(),
+            "\"[1,2,3]\"".into(),
+            "[[1,[2]],{\"a\":[]},\"x\",NaN,-0,1e999]".into(),
+            "\u{feff}[1]".into(),
+            "[1,]".into(),
+            "{\"a\":1,}".into(),
+            "[\"\u{1}\"]".into(),
+            "[\"\t\"]".into(),
+            "{\"a\":\"\u{1f}\"}".into(),
+            "{\"a\" : [ 1 , 2 ] , \"b\" :{} }\n".into(),
+            deep(9996, "[", "]", "1"),
+            deep(9996, "[", "]", "[]"),
+            deep(9997, "[", "]", "1"),
+            deep(9997, "{\"a\":", "}", "{}"),
+            format!("[x{}", "[".repeat(10000)),
+            format!("{}x", "[".repeat(10000)),
+        ];
+        let paths = [
+            vec![],
+            vec![key("a")],
+            vec![key("a"), index("1")],
+            vec![key("b"), key("a")],
+            vec![index("0")],
+            vec![index("1")],
+            vec![index("2")],
+            vec![index("0"), index("1"), index("0")],
+            vec![key("\u{1f600}")],
+            vec![index("-1")],
+        ];
+        for text in &texts {
+            for parts in &paths {
+                check_text(text, parts);
+            }
+        }
+        let mut checked = Checked::default();
+        assert_eq!(
+            path(Value::JsonText(&deep(9997, "{\"a\":", "}", "{}")), &[], PathUse::Value, &mut checked)
+                .err()
+                .map(|e| e.to_string()),
+            Some("maximum recursion depth exceeded while decoding a JSON object from a unicode string".into())
+        );
+        assert!(checked.0.is_empty());
+    }
 
     #[test]
     fn python_timedelta_and_datetime_ranges_match_3x_messages() {

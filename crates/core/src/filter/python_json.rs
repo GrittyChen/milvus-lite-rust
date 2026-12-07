@@ -1,5 +1,6 @@
 //! 路径字符串按 CPython json.loads 解码；平面节点使深层值的解析与析构不占宿主调用栈。
 
+use super::parser::PathPart;
 use crate::error::{EngineError, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -152,11 +153,8 @@ impl Decoder<'_> {
         };
         let (node, phase) = match byte {
             b'[' | b'{' => {
-                if depth >= 9997 {
-                    return Err(EngineError::invalid(format!(
-                        "maximum recursion depth exceeded while decoding a JSON {} from a unicode string",
-                        if byte == b'[' { "array" } else { "object" }
-                    )));
+                if depth >= MAX_DEPTH {
+                    return Err(depth_error(byte == b'{'));
                 }
                 self.at += 1;
                 if byte == b'[' {
@@ -264,6 +262,413 @@ impl Decoder<'_> {
         self.nodes.push(node);
         Ok(Some((id, phase)))
     }
+}
+
+/// `decode` 在第 9997 层容器处报 RecursionError（CPython 的默认递归上限减去调用栈上已有的帧）。
+const MAX_DEPTH: usize = 9997;
+
+fn depth_error(object: bool) -> EngineError {
+    EngineError::invalid(format!(
+        "maximum recursion depth exceeded while decoding a JSON {} from a unicode string",
+        if object { "object" } else { "array" }
+    ))
+}
+
+fn skip_white(b: &[u8], mut at: usize) -> usize {
+    while matches!(b.get(at), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+        at += 1;
+    }
+    at
+}
+
+fn hex4(b: &[u8], at: usize) -> Option<u32> {
+    let digits = b.get(at..at + 4)?;
+    digits.iter().try_fold(0, |value, &d| {
+        Some(value * 16 + char::from(d).to_digit(16)?)
+    })
+}
+
+/// 一个 JSON 字符串的码位，转义与代理的处理与 [`Decoder::string`] 相同；文本须已校验。
+struct Units<'a> {
+    text: &'a str,
+    at: usize,
+}
+impl Iterator for Units<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        let b = self.text.as_bytes();
+        match *b.get(self.at)? {
+            b'"' => {
+                self.at += 1;
+                None
+            }
+            b'\\' => {
+                let escape = *b.get(self.at + 1)?;
+                self.at += 2;
+                Some(match escape {
+                    b'"' => 34,
+                    b'\\' => 92,
+                    b'/' => 47,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => 10,
+                    b'r' => 13,
+                    b't' => 9,
+                    b'u' => {
+                        let first = hex4(b, self.at)?;
+                        self.at += 4;
+                        if (0xd800..=0xdbff).contains(&first)
+                            && b.get(self.at..self.at + 2) == Some(b"\\u")
+                            && let Some(second) = hex4(b, self.at + 2)
+                            && (0xdc00..=0xdfff).contains(&second)
+                        {
+                            self.at += 6;
+                            0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                        } else {
+                            first
+                        }
+                    }
+                    _ => return None,
+                })
+            }
+            _ => {
+                let ch = self.text.get(self.at..)?.chars().next()?;
+                self.at += ch.len_utf8();
+                Some(u32::from(ch))
+            }
+        }
+    }
+}
+
+/// 按 [`decode`] 的文法校验整份文本，不分配：无效为 `Ok(false)`，嵌套过深与 `decode` 报同样的错误。
+///
+/// 在 UTF-8 字节上扫描与 `decode` 按码位扫描等价：`Decoder::byte` 给出的非 ASCII 值（码位 ≥ 0x80，
+/// 超过 255 的读作 255）与非 ASCII 的 UTF-8 字节都 ≥ 0x80，在字符串之外不匹配任何文法位置（十六进制
+/// 数字也只认 ASCII），所以都无效；在字符串之内都原样接受。
+/// 两边都是同一个从左到右的过程，「无效」与「过深」谁先出现，结论就由谁决定。
+pub(super) fn check(text: &str) -> Result<bool> {
+    enum Expect {
+        Value,
+        After,
+        FirstItem,
+        FirstKey,
+        Key,
+    }
+    let b = text.as_bytes();
+    // 每层打开的容器占一位，1 是对象。
+    let mut objects = [0u64; MAX_DEPTH.div_ceil(64)];
+    let mut depth = 0;
+    let mut at = 0;
+    let mut expect = Expect::Value;
+    loop {
+        at = skip_white(b, at);
+        expect = match expect {
+            Expect::Value => {
+                let Some(&byte) = b.get(at) else {
+                    return Ok(false);
+                };
+                match byte {
+                    b'[' | b'{' => {
+                        let object = byte == b'{';
+                        if depth >= MAX_DEPTH {
+                            return Err(depth_error(object));
+                        }
+                        let (word, bit) = (depth / 64, 1u64 << (depth % 64));
+                        if object {
+                            objects[word] |= bit;
+                        } else {
+                            objects[word] &= !bit;
+                        }
+                        depth += 1;
+                        at += 1;
+                        if object {
+                            Expect::FirstKey
+                        } else {
+                            Expect::FirstItem
+                        }
+                    }
+                    b'"' => match string_end(b, at) {
+                        Some(end) => {
+                            at = end;
+                            Expect::After
+                        }
+                        None => return Ok(false),
+                    },
+                    _ => match scalar_end(b, at) {
+                        Some(end) => {
+                            at = end;
+                            Expect::After
+                        }
+                        None => return Ok(false),
+                    },
+                }
+            }
+            Expect::After => {
+                if depth == 0 {
+                    return Ok(at == b.len());
+                }
+                let object = objects[(depth - 1) / 64] & (1 << ((depth - 1) % 64)) != 0;
+                match b.get(at) {
+                    Some(&close) if close == if object { b'}' } else { b']' } => {
+                        depth -= 1;
+                        at += 1;
+                        Expect::After
+                    }
+                    Some(b',') => {
+                        at += 1;
+                        if object { Expect::Key } else { Expect::Value }
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            Expect::FirstItem if b.get(at) == Some(&b']') => {
+                depth -= 1;
+                at += 1;
+                Expect::After
+            }
+            Expect::FirstItem => Expect::Value,
+            Expect::FirstKey if b.get(at) == Some(&b'}') => {
+                depth -= 1;
+                at += 1;
+                Expect::After
+            }
+            Expect::FirstKey | Expect::Key => {
+                let Some(end) = (b.get(at) == Some(&b'"'))
+                    .then(|| string_end(b, at))
+                    .flatten()
+                else {
+                    return Ok(false);
+                };
+                at = skip_white(b, end);
+                if b.get(at) != Some(&b':') {
+                    return Ok(false);
+                }
+                at += 1;
+                Expect::Value
+            }
+        };
+    }
+}
+
+/// 校验从引号开始的字符串，返回闭合引号之后的位置。代理对是否合并不影响有效性：
+/// 每个 `\u` 后面都必须是四位十六进制，合并只是一次读两个。
+fn string_end(b: &[u8], mut at: usize) -> Option<usize> {
+    at += 1;
+    loop {
+        match *b.get(at)? {
+            b'"' => return Some(at + 1),
+            b'\\' => {
+                at += match *b.get(at + 1)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => 2,
+                    b'u' => {
+                        hex4(b, at + 2)?;
+                        6
+                    }
+                    _ => return None,
+                };
+            }
+            0..=31 => return None,
+            _ => at += 1,
+        }
+    }
+}
+
+const KEYWORDS: [&[u8]; 6] = [
+    b"null",
+    b"true",
+    b"false",
+    b"NaN",
+    b"Infinity",
+    b"-Infinity",
+];
+
+/// 关键字或数字的结束位置，规则与 `Decoder::atom` 相同。浮点文本总能由 `f64::from_str` 解析
+/// （它的文法包含 JSON 的数字文法，超出范围得到无穷），所以这里不必解析。
+fn scalar_end(b: &[u8], start: usize) -> Option<usize> {
+    let rest = b.get(start..)?;
+    if let Some(word) = KEYWORDS.iter().find(|word| rest.starts_with(word)) {
+        return Some(start + word.len());
+    }
+    let digits = |mut at: usize| {
+        while b.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        at
+    };
+    let sign = usize::from(rest.first() == Some(&b'-'));
+    let mut at = start + sign;
+    match b.get(at)? {
+        b'0' => at += 1,
+        b'1'..=b'9' => at = digits(at),
+        _ => return None,
+    }
+    let integer_end = at;
+    if b.get(at) == Some(&b'.') {
+        let end = digits(at + 1);
+        if end == at + 1 {
+            return None;
+        }
+        at = end;
+    }
+    if matches!(b.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        if matches!(b.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let end = digits(at);
+        if end == at {
+            return None;
+        }
+        at = end;
+    }
+    if at == integer_end && at - start - sign > 4300 {
+        return None;
+    }
+    Some(at)
+}
+
+/// 已校验文本里一个值的结束位置；`at` 指向值的第一个字节。
+fn value_end(b: &[u8], at: usize) -> usize {
+    let skip_string = |mut at: usize| {
+        at += 1;
+        while let Some(&c) = b.get(at) {
+            match c {
+                b'"' => return at + 1,
+                b'\\' => at += 2,
+                _ => at += 1,
+            }
+        }
+        at
+    };
+    match b.get(at) {
+        Some(b'"') => skip_string(at),
+        Some(b'[' | b'{') => {
+            let mut depth = 0usize;
+            let mut at = at;
+            while let Some(&c) = b.get(at) {
+                match c {
+                    b'"' => {
+                        at = skip_string(at);
+                        continue;
+                    }
+                    b'[' | b'{' => depth += 1,
+                    b']' | b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return at + 1;
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            at
+        }
+        _ => {
+            let mut at = at;
+            while b
+                .get(at)
+                .is_some_and(|c| !matches!(c, b',' | b']' | b'}' | b' ' | b'\n' | b'\r' | b'\t'))
+            {
+                at += 1;
+            }
+            at
+        }
+    }
+}
+
+/// 已校验文本里列表各元素的起点。
+pub(super) fn items(text: &str, at: usize) -> impl Iterator<Item = usize> + '_ {
+    let b = text.as_bytes();
+    let mut next = (b.get(at) == Some(&b'['))
+        .then(|| skip_white(b, at + 1))
+        .filter(|&at| b.get(at) != Some(&b']'));
+    std::iter::from_fn(move || {
+        let at = next?;
+        let end = skip_white(b, value_end(b, at));
+        next = (b.get(end) == Some(&b',')).then(|| skip_white(b, end + 1));
+        Some(at)
+    })
+}
+
+/// 已校验文本里对象的各项：键的起点（引号）与值的起点。
+fn entries(text: &str, at: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let b = text.as_bytes();
+    let mut next = (b.get(at) == Some(&b'{'))
+        .then(|| skip_white(b, at + 1))
+        .filter(|&at| b.get(at) == Some(&b'"'));
+    std::iter::from_fn(move || {
+        let key = next?;
+        let value = skip_white(b, skip_white(b, value_end(b, key)) + 1);
+        let end = skip_white(b, value_end(b, value));
+        next = (b.get(end) == Some(&b',')).then(|| skip_white(b, end + 1));
+        Some((key, value))
+    })
+}
+
+/// 在已校验的文本里按路径定位，返回值的起点。与解码后逐级取值相同：对象取键最后一次出现的值，
+/// 缺键、下标越界或不是非负整数、中途遇到非容器都是 `None`。
+pub(super) fn locate(text: &str, parts: &[PathPart]) -> Option<usize> {
+    let mut at = skip_white(text.as_bytes(), 0);
+    for part in parts {
+        at = match part {
+            PathPart::Key(key) => {
+                entries(text, at)
+                    .filter(|&(start, _)| {
+                        let mut units = Units {
+                            text,
+                            at: start + 1,
+                        };
+                        units.by_ref().eq(key.chars().map(u32::from))
+                    })
+                    .last()?
+                    .1
+            }
+            PathPart::Index(index) => items(text, at).nth(index.parse::<usize>().ok()?)?,
+        };
+    }
+    Some(at)
+}
+
+/// 已校验文本中一个值的取值形式；容器只给出它所占的文本。
+pub(super) enum Leaf<'a> {
+    Null,
+    Bool(bool),
+    Int(&'a str),
+    Float(f64, bool),
+    String(Vec<u32>),
+    List(&'a str),
+    Object(&'a str),
+}
+
+pub(super) fn leaf(text: &str, at: usize) -> Result<Leaf<'_>> {
+    let lost = || EngineError::Storage("validated JSON lost its value".into());
+    let b = text.as_bytes();
+    let raw = text.get(at..value_end(b, at)).ok_or_else(lost)?;
+    Ok(match b.get(at).ok_or_else(lost)? {
+        b'"' => Leaf::String(Units { text, at: at + 1 }.collect()),
+        b'[' => Leaf::List(raw),
+        b'{' => Leaf::Object(raw),
+        _ => match raw {
+            "null" => Leaf::Null,
+            "true" => Leaf::Bool(true),
+            "false" => Leaf::Bool(false),
+            "NaN" => Leaf::Float(f64::NAN, true),
+            "Infinity" => Leaf::Float(f64::INFINITY, false),
+            "-Infinity" => Leaf::Float(f64::NEG_INFINITY, false),
+            _ if raw.contains(['.', 'e', 'E']) => {
+                Leaf::Float(raw.parse().map_err(|_| lost())?, false)
+            }
+            _ => Leaf::Int(raw),
+        },
+    })
+}
+
+/// 已校验文本中的一段容器按 `decode` 解码：一段合法 JSON 单独解码，与它在整份文档中的子树相同，
+/// 嵌套更浅，不会触及深度上限。
+pub(super) fn decode_segment(segment: &str) -> Result<Arc<Document>> {
+    let input: Vec<u32> = segment.chars().map(u32::from).collect();
+    decode(&input)?.ok_or_else(|| EngineError::Storage("validated JSON failed to decode".into()))
 }
 
 pub(super) fn decode(input: &[u32]) -> Result<Option<Arc<Document>>> {
