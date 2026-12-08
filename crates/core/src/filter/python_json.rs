@@ -11,6 +11,12 @@ pub(super) struct JsonObject {
     positions: HashMap<Vec<u32>, usize>,
 }
 impl JsonObject {
+    fn with_capacity(entries: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(entries),
+            positions: HashMap::with_capacity(entries),
+        }
+    }
     fn insert(&mut self, key: Vec<u32>, value: usize) {
         // Python 保留首次插入的键序，重复键只替换值。
         let index = *self
@@ -62,6 +68,98 @@ struct Decoder<'a> {
     input: &'a [u32],
     at: usize,
     nodes: Vec<JsonNode>,
+    /// 各容器（按开始的先后）的直接子项数，建容器时按它预留。
+    children: std::slice::Iter<'a, usize>,
+}
+
+/// 解码前对输入的一遍宽松扫描：节点总数、容器的最大嵌套层数与各容器（按开始的先后）的直接子项数。
+/// 解码按它一次预留节点表、栈与各容器，不随 push 增长（0046：过滤逐行解码容器时不 realloc）。
+/// 输入不合法时这些数只是不准，只影响预留的大小，不影响解码结果。
+struct Sizes {
+    nodes: usize,
+    depth: usize,
+    children: Vec<usize>,
+}
+
+enum Token {
+    Open,
+    Close,
+    Comma,
+    Value,
+}
+
+/// 按结构记号逐个回调：字符串（含键）整段跳过并记为 `Value`，其余非空白字符各记一次 `Value`。
+fn tokens(input: &[u32], mut visit: impl FnMut(Token)) {
+    let mut at = 0;
+    while let Some(&code) = input.get(at) {
+        at += 1;
+        match code {
+            0x5b | 0x7b => visit(Token::Open),
+            0x5d | 0x7d => visit(Token::Close),
+            0x2c => visit(Token::Comma),
+            0x20 | 0x0a | 0x0d | 0x09 | 0x3a => {}
+            0x22 => {
+                while let Some(&code) = input.get(at) {
+                    at += if code == 0x5c { 2 } else { 1 };
+                    if code == 0x22 {
+                        break;
+                    }
+                }
+                visit(Token::Value);
+            }
+            _ => visit(Token::Value),
+        }
+    }
+}
+
+impl Sizes {
+    fn scan(input: &[u32]) -> Self {
+        let (mut containers, mut depth, mut max) = (0, 0usize, 0);
+        tokens(input, |token| match token {
+            Token::Open => {
+                containers += 1;
+                depth += 1;
+                max = max.max(depth);
+            }
+            Token::Close => depth = depth.saturating_sub(1),
+            Token::Comma | Token::Value => {}
+        });
+        let mut children = vec![0; containers];
+        // 栈上是尚未结束的容器：序号与是否已有内容。
+        let mut stack: Vec<(usize, bool)> = Vec::with_capacity(max);
+        let mut next = 0;
+        tokens(input, |token| match token {
+            Token::Open => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
+                if next < containers && stack.len() < max {
+                    stack.push((next, false));
+                }
+                next += 1;
+            }
+            Token::Value => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
+            }
+            Token::Comma => {
+                if let Some(&(id, _)) = stack.last() {
+                    children[id] += 1;
+                }
+            }
+            Token::Close => {
+                if let Some((id, filled)) = stack.pop() {
+                    children[id] += usize::from(filled);
+                }
+            }
+        });
+        Self {
+            nodes: 1 + children.iter().sum::<usize>(),
+            depth: max,
+            children,
+        }
+    }
 }
 
 impl Decoder<'_> {
@@ -92,7 +190,15 @@ impl Decoder<'_> {
             return None;
         }
         self.at += 1;
-        let mut out = Vec::new();
+        // 码位数不超过到闭引号为止的输入长度，按它一次预留。
+        let mut end = self.at;
+        while let Some(&code) = self.input.get(end) {
+            if code == 0x22 {
+                break;
+            }
+            end += if code == 0x5c { 2 } else { 1 };
+        }
+        let mut out = Vec::with_capacity(end.min(self.input.len()) - self.at);
         loop {
             match self.byte()? {
                 b'"' => {
@@ -157,11 +263,15 @@ impl Decoder<'_> {
                     return Err(depth_error(byte == b'{'));
                 }
                 self.at += 1;
+                let children = self.children.next().copied().unwrap_or(0);
                 if byte == b'[' {
-                    (JsonNode::List(Vec::new()), Some(Phase::Array(true)))
+                    (
+                        JsonNode::List(Vec::with_capacity(children)),
+                        Some(Phase::Array(true)),
+                    )
                 } else {
                     (
-                        JsonNode::Object(JsonObject::default()),
+                        JsonNode::Object(JsonObject::with_capacity(children)),
                         Some(Phase::Object(true)),
                     )
                 }
@@ -235,14 +345,14 @@ impl Decoder<'_> {
                             return Ok(None);
                         }
                     }
-                    let Some(raw) = self.input[start..self.at]
-                        .iter()
-                        .copied()
-                        .map(char::from_u32)
-                        .collect::<Option<String>>()
-                    else {
-                        return Ok(None);
-                    };
+                    // 数字只含 ASCII，每个码位一个字节，按长度一次预留。
+                    let mut raw = String::with_capacity(self.at - start);
+                    for &code in &self.input[start..self.at] {
+                        let Some(ch) = char::from_u32(code) else {
+                            return Ok(None);
+                        };
+                        raw.push(ch);
+                    }
                     let node = if float {
                         let Ok(value) = raw.parse::<f64>() else {
                             return Ok(None);
@@ -252,7 +362,7 @@ impl Decoder<'_> {
                         if raw.trim_start_matches('-').len() > 4300 {
                             return Ok(None);
                         }
-                        JsonNode::Int(raw.to_owned())
+                        JsonNode::Int(raw)
                     };
                     (node, None)
                 }
@@ -289,7 +399,8 @@ fn hex4(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// 一个 JSON 字符串的码位，转义与代理的处理与 [`Decoder::string`] 相同；文本须已校验。
-struct Units<'a> {
+#[derive(Clone)]
+pub(super) struct Units<'a> {
     text: &'a str,
     at: usize,
 }
@@ -591,40 +702,62 @@ pub(super) fn items(text: &str, at: usize) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// 已校验文本里对象的各项：键的起点（引号）与值的起点。
-fn entries(text: &str, at: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+/// 已校验文本里对象的各项：键所占的文本（含引号）与值的起点。
+fn entries(text: &str, at: usize) -> impl Iterator<Item = (&str, usize)> + '_ {
     let b = text.as_bytes();
     let mut next = (b.get(at) == Some(&b'{'))
         .then(|| skip_white(b, at + 1))
         .filter(|&at| b.get(at) == Some(&b'"'));
     std::iter::from_fn(move || {
         let key = next?;
-        let value = skip_white(b, skip_white(b, value_end(b, key)) + 1);
+        let key_end = value_end(b, key);
+        let value = skip_white(b, skip_white(b, key_end) + 1);
         let end = skip_white(b, value_end(b, value));
         next = (b.get(end) == Some(&b',')).then(|| skip_white(b, end + 1));
-        Some((key, value))
+        Some((text.get(key..key_end)?, value))
     })
+}
+
+/// 编译期转好的一级路径：键同时备有 `String`（查已解析的动态字段）与码位（查解码后的文档）；
+/// 下标先解析，不是非负整数的记为 `None`，取值时得到 None，与逐行解析的结果相同。
+#[derive(Debug)]
+pub(super) enum PathStep {
+    Key(String, Vec<u32>),
+    Index(Option<usize>),
+}
+impl PathStep {
+    pub(super) fn new(part: &PathPart) -> Self {
+        match part {
+            PathPart::Key(key) => Self::Key(key.clone(), key.chars().map(u32::from).collect()),
+            PathPart::Index(index) => Self::Index(index.parse().ok()),
+        }
+    }
+}
+
+/// 已校验文本里的一个字符串（含引号）的值是否等于 `key`。不含转义时原文就是它的值，直接比较字节；
+/// 否则按码位比较。
+fn string_is(raw: &str, key: &str) -> bool {
+    let inner = &raw.as_bytes()[1..raw.len() - 1];
+    if inner.contains(&b'\\') {
+        Units { text: raw, at: 1 }.eq(key.chars().map(u32::from))
+    } else {
+        inner == key.as_bytes()
+    }
 }
 
 /// 在已校验的文本里按路径定位，返回值的起点。与解码后逐级取值相同：对象取键最后一次出现的值，
 /// 缺键、下标越界或不是非负整数、中途遇到非容器都是 `None`。
-pub(super) fn locate(text: &str, parts: &[PathPart]) -> Option<usize> {
+pub(super) fn locate(text: &str, steps: &[PathStep]) -> Option<usize> {
     let mut at = skip_white(text.as_bytes(), 0);
-    for part in parts {
-        at = match part {
-            PathPart::Key(key) => {
+    for step in steps {
+        at = match step {
+            PathStep::Key(key, _) => {
                 entries(text, at)
-                    .filter(|&(start, _)| {
-                        let mut units = Units {
-                            text,
-                            at: start + 1,
-                        };
-                        units.by_ref().eq(key.chars().map(u32::from))
-                    })
+                    .filter(|&(raw, _)| string_is(raw, key))
                     .last()?
                     .1
             }
-            PathPart::Index(index) => items(text, at).nth(index.parse::<usize>().ok()?)?,
+            PathStep::Index(index) => items(text, at).nth((*index)?)?,
         };
     }
     Some(at)
@@ -636,7 +769,10 @@ pub(super) enum Leaf<'a> {
     Bool(bool),
     Int(&'a str),
     Float(f64, bool),
-    String(Vec<u32>),
+    /// 不含转义的字符串：原文（不含引号）就是它的值。
+    Str(&'a str),
+    /// 含转义的字符串：开引号之后到闭引号（含）的原文，码位经 [`escaped_units`] 按需展开，可能含单个代理。
+    Escaped(&'a str),
     List(&'a str),
     Object(&'a str),
 }
@@ -646,7 +782,10 @@ pub(super) fn leaf(text: &str, at: usize) -> Result<Leaf<'_>> {
     let b = text.as_bytes();
     let raw = text.get(at..value_end(b, at)).ok_or_else(lost)?;
     Ok(match b.get(at).ok_or_else(lost)? {
-        b'"' => Leaf::String(Units { text, at: at + 1 }.collect()),
+        b'"' => match raw.get(1..raw.len() - 1) {
+            Some(inner) if !inner.contains('\\') => Leaf::Str(inner),
+            _ => Leaf::Escaped(raw.get(1..).ok_or_else(lost)?),
+        },
         b'[' => Leaf::List(raw),
         b'{' => Leaf::Object(raw),
         _ => match raw {
@@ -664,23 +803,31 @@ pub(super) fn leaf(text: &str, at: usize) -> Result<Leaf<'_>> {
     })
 }
 
+/// [`Leaf::Escaped`] 的码位。
+pub(super) fn escaped_units(raw: &str) -> Units<'_> {
+    Units { text: raw, at: 0 }
+}
+
 /// 已校验文本中的一段容器按 `decode` 解码：一段合法 JSON 单独解码，与它在整份文档中的子树相同，
 /// 嵌套更浅，不会触及深度上限。
 pub(super) fn decode_segment(segment: &str) -> Result<Arc<Document>> {
-    let input: Vec<u32> = segment.chars().map(u32::from).collect();
+    let mut input = Vec::with_capacity(segment.chars().count());
+    input.extend(segment.chars().map(u32::from));
     decode(&input)?.ok_or_else(|| EngineError::Storage("validated JSON failed to decode".into()))
 }
 
 pub(super) fn decode(input: &[u32]) -> Result<Option<Arc<Document>>> {
+    let sizes = Sizes::scan(input);
     let mut decoder = Decoder {
         input,
         at: 0,
-        nodes: Vec::new(),
+        nodes: Vec::with_capacity(sizes.nodes),
+        children: sizes.children.iter(),
     };
     let Some((root, phase)) = decoder.atom(0)? else {
         return Ok(None);
     };
-    let mut stack = Vec::new();
+    let mut stack = Vec::with_capacity(sizes.depth);
     if let Some(phase) = phase {
         stack.push(Frame { id: root, phase });
     }

@@ -1,5 +1,6 @@
 //! rerank 候选行里的 Python 值：转换、比较与算术都要给出 3.x 的结果或异常文案。
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use serde_json::Value;
@@ -426,7 +427,13 @@ pub fn strip_number(s: &str) -> Option<String> {
 
 /// Python `float(s)` 接受的 ASCII 字面量。
 pub fn float_str(s: &str) -> Option<f64> {
-    let t = strip_number(s.trim())?;
+    // 没有 `_` 时去掉它们就是原文，借用即可，不分配。
+    let t = s.trim();
+    let t = if t.contains('_') {
+        Cow::Owned(strip_number(t)?)
+    } else {
+        Cow::Borrowed(t)
+    };
     let body = t.trim_start_matches(['+', '-']);
     // Rust 的 f64 解析还接受 "infinity" 等 Python 同样接受的写法；Python 不接受十六进制与空串。
     if body.is_empty() || body.starts_with("0x") || body.starts_with("0X") {
@@ -438,14 +445,16 @@ pub fn float_str(s: &str) -> Option<f64> {
 /// Python `float(s)`：另外接受任意 Unicode 十进制数字。这是通用的 Python 取值规则，与 rerank 的语义无关；
 /// WKT 的坐标（[`crate::geometry`]，0034）也用它解析，只保留这一份实现。
 pub(crate) fn float_literal(s: &str) -> Option<f64> {
-    let normalized: String = s
-        .chars()
-        .map(|c| {
-            python_decimal_digit(c)
-                .and_then(|v| char::from_digit(v, 10))
-                .unwrap_or(c)
-        })
-        .collect();
+    // ASCII 文本里的十进制数字就是 ASCII 数字，规整前后相同，直接解析，不分配（过滤逐行解析 WKT 坐标）。
+    if s.is_ascii() {
+        return float_str(s);
+    }
+    let mut normalized = String::with_capacity(s.len());
+    normalized.extend(s.chars().map(|c| {
+        python_decimal_digit(c)
+            .and_then(|v| char::from_digit(v, 10))
+            .unwrap_or(c)
+    }));
     float_str(&normalized)
 }
 

@@ -83,7 +83,7 @@ fn random_column(rng: &mut Rng, n: usize, kind: usize, scalar: bool) -> Column<'
         .collect();
     Column {
         shape: if kind == 8 { Shape::Null } else { shape(&data) },
-        data: Cow::Owned(data),
+        data: Data::Column(Cow::Owned(data)),
         valid: SourceBits::from_live(&valid),
         scalar,
         temporal: Temporal::None,
@@ -103,7 +103,7 @@ type Outcome = std::result::Result<(String, Vec<bool>, usize, bool, String), (bo
 fn outcome(result: ColumnResult<Column<'_>>) -> Outcome {
     match result {
         Ok(column) => Ok((
-            format!("{:?}", column.data.as_ref()),
+            format!("{:?}", column.data.column()),
             (0..column.valid.len)
                 .map(|row| column.valid.get(row))
                 .collect(),
@@ -163,7 +163,7 @@ fn compare_at_exact_float_bounds_matches_the_row_model() {
     let column = |data: ColumnData, scalar: bool| Column {
         shape: shape(&data),
         valid: SourceBits::from_live(&vec![true; if scalar { 1 } else { 4 }]),
-        data: Cow::Owned(data),
+        data: Data::Column(Cow::Owned(data)),
         scalar,
         temporal: Temporal::None,
     };
@@ -354,7 +354,7 @@ fn old_like(value: &Column<'_>, pattern: &LikePattern, n: usize) -> ColumnResult
     let mut valid = SourceBits::new(n);
     for (row, out) in data.iter_mut().enumerate() {
         if value.valid(row) {
-            let ColumnData::VarChar(strings) = value.data.as_ref() else {
+            let ColumnData::VarChar(strings) = value.data.column() else {
                 return Err(kernel("no matching LIKE kernel"));
             };
             *out = pattern.matches(
@@ -363,6 +363,7 @@ fn old_like(value: &Column<'_>, pattern: &LikePattern, n: usize) -> ColumnResult
                     .map(u32::from)
                     .collect::<Vec<_>>(),
                 false,
+                (&mut Vec::new(), &mut Vec::new()),
             );
             valid.set(row, true);
         }
@@ -463,7 +464,11 @@ fn arrow_like_matcher_agrees_with_the_code_point_automaton() {
         let mut matcher = like.arrow_matcher();
         for _ in 0..4 {
             let value = text(&mut rng, 6);
-            let expected = like.matches(&value.chars().map(u32::from).collect::<Vec<_>>(), false);
+            let expected = like.matches(
+                &value.chars().map(u32::from).collect::<Vec<_>>(),
+                false,
+                (&mut Vec::new(), &mut Vec::new()),
+            );
             assert_eq!(matcher.matches(&value), expected, "{source:?} {value:?}");
         }
     }
@@ -480,7 +485,7 @@ fn like_node_matches_the_row_model() {
         };
         if rng.below(20) == 0 {
             // 形状是字符串、数据却不是字符串列：只在有有效行时报错。
-            value.data = Cow::Owned(ColumnData::Int64(vec![0; value.valid.len]));
+            value.data = Data::Column(Cow::Owned(ColumnData::Int64(vec![0; value.valid.len])));
         }
         let compiled = LikePattern::new(&pattern(&mut rng));
         assert_eq!(
@@ -501,8 +506,8 @@ fn old_compare(
         return Err(kernel("no matching comparison kernel for null inputs"));
     }
     if matches!(a.shape, Shape::Complex) || matches!(b.shape, Shape::Complex) {
-        if matches!(a.data.values(), ColumnData::Array(_))
-            || matches!(b.data.values(), ColumnData::Array(_))
+        if matches!(a.data.column().values(), ColumnData::Array(_))
+            || matches!(b.data.column().values(), ColumnData::Array(_))
         {
             let name = match op {
                 Comparison::Equal => "equal",
@@ -535,7 +540,7 @@ fn old_compare(
     {
         return Err(kernel("no matching comparison kernel"));
     }
-    let pair = Pair(&a.data, &b.data);
+    let pair = Pair(a.data.get(), b.data.get());
     let (left, right) = (Operand::Column(0), Operand::Column(1));
     let precision =
         eval::operand_precision(&left, &pair).max(eval::operand_precision(&right, &pair));
@@ -590,10 +595,10 @@ fn old_in_list(
         }
     }
     let Some(converted) = members(column.shape, literals) else {
-        if matches!(column.data.values(), ColumnData::Array(_)) {
+        if matches!(column.data.column().values(), ColumnData::Array(_)) {
             return Err(kernel(format!(
                 "Function 'is_in' has no kernel matching input types ({})",
-                arrow_type(&column.data)
+                arrow_type(column.data.column())
             )));
         }
         return Err(kernel("no matching membership kernel"));
@@ -601,8 +606,8 @@ fn old_in_list(
     if column.shape == Shape::Null {
         return Ok(booleans(vec![negate; n], all(n)));
     }
-    let bits = integer_bits(&column.data);
-    let target_float = if matches!(column.data.as_ref(), ColumnData::Float(_)) {
+    let bits = integer_bits(column.data.column());
+    let target_float = if matches!(column.data.column(), ColumnData::Float(_)) {
         32
     } else {
         64
@@ -678,7 +683,7 @@ fn old_in_list(
     }
     let set: std::collections::HashSet<_> = set.into_iter().map(|value| value.key()).collect();
     let mut values = vec![false; n];
-    let pair = Pair(&column.data, &column.data);
+    let pair = Pair(column.data.get(), column.data.get());
     let operand = Operand::Column(0);
     for (row, value) in values.iter_mut().enumerate() {
         let found = if !column.valid(row) {
@@ -724,7 +729,7 @@ fn old_numeric_arithmetic(
     let scalar = a.scalar && b.scalar;
     let rows = if scalar { 1 } else { n };
     let null = |data: ColumnData, shape: Shape| Column {
-        data: Cow::Owned(data),
+        data: Data::Column(Cow::Owned(data)),
         valid: SourceBits::new(rows),
         shape,
         scalar,
@@ -785,7 +790,10 @@ fn old_numeric_arithmetic(
                 if !valid.get(row) {
                     return 0;
                 }
-                let (x, y) = (int_at(&a.data, a.index(row)), int_at(&b.data, b.index(row)));
+                let (x, y) = (
+                    int_at(a.data.column(), a.index(row)),
+                    int_at(b.data.column(), b.index(row)),
+                );
                 match op {
                     "+" => x.wrapping_add(y),
                     "-" => x.wrapping_sub(y),
@@ -807,8 +815,8 @@ fn old_numeric_arithmetic(
                         return 0.0;
                     }
                     // 整数已检查在 ±2^24 内，转成 float32 是精确的；float32 运算保持单精度舍入。
-                    let x = float_at(&a.data, a.index(row)) as f32;
-                    let y = float_at(&b.data, b.index(row)) as f32;
+                    let x = float_at(a.data.column(), a.index(row)) as f32;
+                    let y = float_at(b.data.column(), b.index(row)) as f32;
                     float_op(op, x, y)
                 })
                 .collect(),
@@ -821,15 +829,15 @@ fn old_numeric_arithmetic(
                     }
                     float_op(
                         op,
-                        float_at(&a.data, a.index(row)),
-                        float_at(&b.data, b.index(row)),
+                        float_at(a.data.column(), a.index(row)),
+                        float_at(b.data.column(), b.index(row)),
                     )
                 })
                 .collect(),
         ),
     };
     Ok(Column {
-        data: Cow::Owned(data),
+        data: Data::Column(Cow::Owned(data)),
         valid,
         shape: shape_of(target),
         scalar,

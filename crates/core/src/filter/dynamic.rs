@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Index;
 
 use serde_json::{Map, Value};
 
@@ -23,6 +22,93 @@ pub(super) enum Shape {
     Complex,
 }
 
+/// 整源路线按存活行取出的一列（0046）。数值与布尔复制成连续的列；字符串（VARCHAR、作文本用的 JSON 列与
+/// 推断为字符串的动态键）借用原文，不逐行复制：过滤热路径逐行分配时，glibc 上并行的线程争同一把锁。
+pub(super) enum SourceColumn<'a> {
+    Data(ColumnData),
+    Text(Texts<'a>),
+}
+impl SourceColumn<'_> {
+    pub(super) fn get(&self) -> ColumnRef<'_> {
+        match self {
+            Self::Data(data) => ColumnRef::Data(data),
+            Self::Text(texts) => ColumnRef::Text(texts),
+        }
+    }
+}
+
+/// 借用的字符串列。`validity` 为 `None` 时全部有效；无效行的取值是空串，读值处都以有效位为门。
+#[derive(Debug)]
+pub(super) struct Texts<'a> {
+    pub(super) values: Vec<&'a str>,
+    pub(super) validity: Option<crate::data::Validity>,
+}
+
+/// 列式路线读取的一列：原列，或借用的字符串列。
+#[derive(Clone, Copy)]
+pub(super) enum ColumnRef<'c> {
+    Data(&'c ColumnData),
+    Text(&'c Texts<'c>),
+}
+impl<'c> ColumnRef<'c> {
+    /// 去掉可空包装后的原列；字符串列给出 `None`，它的值经 [`Self::strings`] 读。
+    pub(super) fn data(self) -> Option<&'c ColumnData> {
+        match self {
+            Self::Data(data) => Some(data.values()),
+            Self::Text(_) => None,
+        }
+    }
+    pub(super) fn validity(self) -> Option<&'c crate::data::Validity> {
+        match self {
+            Self::Data(data) => data.validity(),
+            Self::Text(texts) => texts.validity.as_ref(),
+        }
+    }
+    pub(super) fn is_null(self, row: usize) -> bool {
+        self.validity().is_some_and(|validity| !validity.get(row))
+    }
+    /// 字符串的值：VARCHAR 原列或借用的字符串列；其余类型为 `None`。
+    pub(super) fn strings(self) -> Option<Strings<'c>> {
+        match self {
+            Self::Data(data) => match data.values() {
+                ColumnData::VarChar(values) => Some(Strings::Owned(values)),
+                _ => None,
+            },
+            Self::Text(texts) => Some(Strings::Borrowed(&texts.values)),
+        }
+    }
+}
+
+/// 字符串列的值，两种存法。
+#[derive(Clone, Copy)]
+pub(super) enum Strings<'c> {
+    Owned(&'c [String]),
+    Borrowed(&'c [&'c str]),
+}
+impl<'c> Strings<'c> {
+    pub(super) fn get(self, index: usize) -> &'c str {
+        match self {
+            Self::Owned(values) => &values[index],
+            Self::Borrowed(values) => values[index],
+        }
+    }
+}
+
+/// 按下标取列的列集合：块内的原列、整源路线取出的列，以及它们加上物化的动态键。
+pub(super) trait ColumnSet {
+    fn column(&self, index: usize) -> ColumnRef<'_>;
+}
+impl ColumnSet for [ColumnData] {
+    fn column(&self, index: usize) -> ColumnRef<'_> {
+        ColumnRef::Data(&self[index])
+    }
+}
+impl ColumnSet for [SourceColumn<'_>] {
+    fn column(&self, index: usize) -> ColumnRef<'_> {
+        self[index].get()
+    }
+}
+
 pub(crate) struct DynamicRow<'a> {
     pub(crate) columns: &'a [ColumnData],
     pub(crate) meta: Option<&'a Map<String, Value>>,
@@ -38,6 +124,7 @@ pub(super) fn evaluate_rows(predicate: &Predicate, rows: &[DynamicRow<'_>]) -> R
     let meta: Vec<_> = rows.iter().map(|row| row.meta).collect();
     evaluate(
         predicate,
+        rows,
         &columns,
         &meta,
         &SourceBits::from_live(&vec![true; rows.len()]),
@@ -146,57 +233,109 @@ pub(super) fn dynamic_keys(predicate: &Predicate) -> BTreeSet<&str> {
     keys
 }
 
-pub(super) fn source_columns(
-    rows: &[DynamicRow<'_>],
+pub(super) fn source_columns<'a>(
+    rows: &[DynamicRow<'a>],
     referenced: &BTreeSet<usize>,
     json: bool,
-) -> Result<Vec<ColumnData>> {
+) -> Result<Vec<SourceColumn<'a>>> {
     let Some(first) = rows.first() else {
         return Ok(Vec::new());
     };
     let mut columns = Vec::with_capacity(first.columns.len());
     for i in 0..first.columns.len() {
         if !referenced.contains(&i) {
-            columns.push(ColumnData::Bool(Vec::new()));
+            columns.push(SourceColumn::Data(ColumnData::Bool(Vec::new())));
             continue;
         }
-        // 仅物化表达式引用的标量列，向量、JSON 与整个 meta 对象仍借用原快照。
-        let mut column = match first.columns[i].values() {
-            ColumnData::Array(array) => ColumnData::Array(array.empty_like()),
-            ColumnData::Int8(_) => ColumnData::Int8(Vec::new()),
-            ColumnData::Int16(_) => ColumnData::Int16(Vec::new()),
-            ColumnData::Int32(_) => ColumnData::Int32(Vec::new()),
-            ColumnData::Int64(_) => ColumnData::Int64(Vec::new()),
-            ColumnData::Float(_) => ColumnData::Float(Vec::new()),
-            ColumnData::Double(_) => ColumnData::Double(Vec::new()),
-            ColumnData::Bool(_) => ColumnData::Bool(Vec::new()),
-            ColumnData::VarChar(_) => ColumnData::VarChar(Vec::new()),
-            ColumnData::Json(_) if json => ColumnData::VarChar(Vec::new()),
+        // 仅取表达式引用的标量列，向量与整个 meta 对象仍借用原快照；字符串借用原文。数值与布尔按存活行
+        // 一次收集，有效位只在出现 null 时建。
+        macro_rules! gather {
+            ($variant:ident) => {{
+                let mut values = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let ColumnData::$variant(column) = row.columns[i].values() else {
+                        return Err(changed_type());
+                    };
+                    values.push(column[row.row]);
+                }
+                ColumnData::$variant(values)
+            }};
+        }
+        let data = match first.columns[i].values() {
+            ColumnData::VarChar(_) => {
+                columns.push(SourceColumn::Text(texts(rows, i, false)?));
+                continue;
+            }
+            ColumnData::Json(_) if json => {
+                columns.push(SourceColumn::Text(texts(rows, i, true)?));
+                continue;
+            }
+            // 列式内核对数组只看类型（报无对应内核）与有效位，不读元素，所以只给出行数对齐的空数组。
+            ColumnData::Array(array) => {
+                let mut types = array.empty_like();
+                types.offsets = vec![0; rows.len() + 1];
+                ColumnData::Array(types)
+            }
+            ColumnData::Int8(_) => gather!(Int8),
+            ColumnData::Int16(_) => gather!(Int16),
+            ColumnData::Int32(_) => gather!(Int32),
+            ColumnData::Int64(_) => gather!(Int64),
+            ColumnData::Float(_) => gather!(Float),
+            ColumnData::Double(_) => gather!(Double),
+            ColumnData::Bool(_) => gather!(Bool),
             _ => {
                 return Err(EngineError::Storage(
                     "dynamic scalar binding contains a non-scalar column".into(),
                 ));
             }
         };
-        for row in rows {
-            if json && let ColumnData::Json(source) = row.columns[i].values() {
-                let valid = !row.columns[i].is_null(row.row);
-                let text = if valid {
-                    std::str::from_utf8(&source[row.row])
-                        .map_err(|error| EngineError::Storage(error.to_string()))?
-                        .to_owned()
-                } else {
-                    String::new()
-                };
-                let value = ColumnData::VarChar(vec![text]).with_validity(&[valid]);
-                column.push_row(&value, 0);
-            } else {
-                column.push_row(&row.columns[i], row.row);
-            }
-        }
-        columns.push(column);
+        columns.push(SourceColumn::Data(match validity(rows, i) {
+            Some(valid) => data.with_validity(&valid),
+            None => data,
+        }));
     }
     Ok(columns)
+}
+
+/// 各行第 `i` 列的字符串（`json` 时为 JSON 列的原文），借用原列。JSON 原文不是 UTF-8 时报错，只看有效行。
+fn texts<'a>(rows: &[DynamicRow<'a>], i: usize, json: bool) -> Result<Texts<'a>> {
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let column = &row.columns[i];
+        if column.is_null(row.row) {
+            values.push("");
+            continue;
+        }
+        values.push(match column.values() {
+            ColumnData::VarChar(v) if !json => v[row.row].as_str(),
+            ColumnData::Json(v) if json => std::str::from_utf8(&v[row.row])
+                .map_err(|error| EngineError::Storage(error.to_string()))?,
+            _ => return Err(changed_type()),
+        });
+    }
+    Ok(Texts {
+        values,
+        validity: validity(rows, i).map(|valid| crate::data::Validity::from_bools(&valid)),
+    })
+}
+
+/// 各行第 `i` 列的有效位；没有 null 时为 `None`，有时一次按行数分配。
+fn validity(rows: &[DynamicRow<'_>], i: usize) -> Option<Vec<bool>> {
+    let first = rows
+        .iter()
+        .position(|row| row.columns[i].is_null(row.row))?;
+    let mut valid = Vec::with_capacity(rows.len());
+    valid.resize(first, true);
+    valid.extend(
+        rows[first..]
+            .iter()
+            .map(|row| !row.columns[i].is_null(row.row)),
+    );
+    Some(valid)
+}
+
+fn changed_type() -> EngineError {
+    EngineError::Storage("source column changed type across chunks".into())
 }
 
 fn overflow() -> EngineError {
@@ -418,18 +557,19 @@ impl Type<'_> {
 
 /// 复刻 hybrid 物化动态键时的 `pa.array(values)`：先推断类型，再按行逐个转换。`None` 表示
 /// ArrowInvalid / ArrowTypeError，整条表达式在本数据源回退 Python；超出 int64 的整数转 int64
-/// 时的 OverflowError 不在回退清单内，向上传递。规则与实测见 0033。
-pub(super) fn infer(values: &[&Value]) -> Result<Option<Shape>> {
+/// 时的 OverflowError 不在回退清单内，向上传递。规则与实测见 0033。`values` 按行对齐，`None`（缺键或
+/// 非存活行）不参与推断。
+pub(super) fn infer(values: &[Option<&Value>]) -> Result<Option<Shape>> {
     infer_with::<false>(values)
 }
 
-fn infer_with<const SORTED: bool>(values: &[&Value]) -> Result<Option<Shape>> {
+fn infer_with<const SORTED: bool>(values: &[Option<&Value>]) -> Result<Option<Shape>> {
     let mut inferrer = Inferrer::default();
-    inferrer.visit_sequence(values.iter().copied());
+    inferrer.visit_sequence(values.iter().flatten().copied());
     let Some(ty) = inferrer.resolve::<SORTED>() else {
         return Ok(None);
     };
-    for value in values {
+    for value in values.iter().flatten() {
         match ty.convert(value) {
             Ok(()) => {}
             Err(Failure::Fallback) => return Ok(None),
@@ -528,16 +668,15 @@ fn meta_at<'a>(
 }
 
 struct Columns<'a> {
-    base: &'a [ColumnData],
-    extra: Vec<ColumnData>,
+    base: &'a [SourceColumn<'a>],
+    extra: Vec<SourceColumn<'a>>,
 }
-impl Index<usize> for Columns<'_> {
-    type Output = ColumnData;
-    fn index(&self, i: usize) -> &Self::Output {
+impl ColumnSet for Columns<'_> {
+    fn column(&self, i: usize) -> ColumnRef<'_> {
         if i < self.base.len() {
-            &self.base[i]
+            self.base[i].get()
         } else {
-            &self.extra[i - self.base.len()]
+            self.extra[i - self.base.len()].get()
         }
     }
 }
@@ -560,48 +699,58 @@ fn live_values<'a>(
 }
 
 #[cfg(test)]
-pub(super) fn materialize(
-    meta: &[Option<&Map<String, Value>>],
+pub(super) fn materialize<'v>(
+    meta: &[Option<&'v Map<String, Value>>],
     key: &str,
     shape: Shape,
     live: &SourceBits,
-) -> Result<(ColumnData, SourceBits)> {
+) -> Result<(SourceColumn<'v>, SourceBits)> {
     materialize_values(&live_values(meta, key, live), shape)
 }
 
 /// 按推断出的形状把按行对齐的取值（`None` 为 null、缺键或非存活行）物化成列。
-pub(super) fn materialize_values(
-    values: &[Option<&Value>],
+pub(super) fn materialize_values<'v>(
+    values: &[Option<&'v Value>],
     shape: Shape,
-) -> Result<(ColumnData, SourceBits)> {
+) -> Result<(SourceColumn<'v>, SourceBits)> {
     let valid = SourceBits::from_live(&values.iter().map(Option::is_some).collect::<Vec<_>>());
     let column = match shape {
-        Shape::Int => ColumnData::Int64(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(Value::Number(n)) => n.as_str().parse().map_err(|_| overflow()),
-                    _ => Ok(0),
-                })
-                .collect::<Result<_>>()?,
-        ),
-        Shape::Float => ColumnData::Double(
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(Value::Number(n)) => number_float(n.as_str()),
+        // 字符串借用 meta 里的原值，不逐行复制。
+        Shape::String => {
+            return Ok((
+                SourceColumn::Text(Texts {
+                    values: values
+                        .iter()
+                        .map(|v| v.and_then(|v| v.as_str()).unwrap_or(""))
+                        .collect(),
+                    validity: None,
+                }),
+                valid,
+            ));
+        }
+        // 逐行转换可能失败，`collect::<Result<_>>` 不知道长度会倍增扩容，先按行数分配。
+        Shape::Int => {
+            let mut column = Vec::with_capacity(values.len());
+            for v in values {
+                column.push(match v {
+                    Some(Value::Number(n)) => n.as_str().parse().map_err(|_| overflow())?,
+                    _ => 0,
+                });
+            }
+            ColumnData::Int64(column)
+        }
+        Shape::Float => {
+            let mut column = Vec::with_capacity(values.len());
+            for v in values {
+                column.push(match v {
+                    Some(Value::Number(n)) => number_float(n.as_str())?,
                     // pyarrow 把 double 列中的 bool 转成 1.0 / 0.0。
-                    Some(Value::Bool(b)) => Ok(f64::from(u8::from(*b))),
-                    _ => Ok(0.0),
-                })
-                .collect::<Result<_>>()?,
-        ),
-        Shape::String => ColumnData::VarChar(
-            values
-                .iter()
-                .map(|v| v.and_then(|v| v.as_str()).unwrap_or("").to_owned())
-                .collect(),
-        ),
+                    Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+                    _ => 0.0,
+                });
+            }
+            ColumnData::Double(column)
+        }
         Shape::Bool => ColumnData::Bool(
             values
                 .iter()
@@ -610,12 +759,14 @@ pub(super) fn materialize_values(
         ),
         Shape::Null | Shape::Complex => ColumnData::Bool(vec![false; values.len()]),
     };
-    Ok((column, valid))
+    Ok((SourceColumn::Data(column), valid))
 }
 
+/// `rows` 是源内各行（`live` 全真、与它按行对齐），回退 Python 时在原行上求值。
 fn evaluate(
     predicate: &Predicate,
-    columns: &[ColumnData],
+    rows: &[DynamicRow<'_>],
+    columns: &[SourceColumn<'_>],
     meta: &[Option<&Map<String, Value>>],
     live: &SourceBits,
 ) -> Result<SourceBits> {
@@ -626,8 +777,8 @@ fn evaluate(
     let mut inferred = Vec::with_capacity(keys.len());
     for key in &keys {
         let values = live_values(meta, key, live);
-        let Some(shape) = infer(&values.iter().flatten().copied().collect::<Vec<_>>())? else {
-            return evaluate_python(predicate, columns, meta, live);
+        let Some(shape) = infer(&values)? else {
+            return evaluate_python(predicate, rows);
         };
         inferred.push((values, shape));
     }
@@ -637,18 +788,18 @@ fn evaluate(
         .collect();
     match evaluate_bound(predicate, columns, &keys, &bound, live)? {
         Some(out) => Ok(out),
-        None => evaluate_python(predicate, columns, meta, live),
+        None => evaluate_python(predicate, rows),
     }
 }
 
 /// 各键已按 `keys` 的顺序推断出形状（按行对齐的取值、形状）后逐项求值；`Ok(None)` 表示这个源整体回退
 /// Python。键在某项第一次用到、且该项的形状与字面量检查通过之后才物化：推断与转换都已通过，物化不会
 /// 失败，推迟它不改变任何报错的先后，只省掉判回退之前的物化。
-fn evaluate_bound(
+fn evaluate_bound<'a>(
     predicate: &Predicate,
-    columns: &[ColumnData],
+    columns: &'a [SourceColumn<'a>],
     keys: &BTreeSet<&str>,
-    bound: &[(&[Option<&Value>], Shape)],
+    bound: &[(&'a [Option<&'a Value>], Shape)],
     live: &SourceBits,
 ) -> Result<Option<SourceBits>> {
     let mut view = Columns {
@@ -886,29 +1037,10 @@ pub(super) fn count_python_fallback() {
     PYTHON_FALLBACKS.with(|n| n.set(n.get() + 1));
 }
 
-fn evaluate_python(
-    predicate: &Predicate,
-    columns: &[ColumnData],
-    meta: &[Option<&Map<String, Value>>],
-    live: &SourceBits,
-) -> Result<SourceBits> {
+fn evaluate_python(predicate: &Predicate, rows: &[DynamicRow<'_>]) -> Result<SourceBits> {
     #[cfg(test)]
     count_python_fallback();
-    let rows: Vec<_> = live
-        .live_rows()
-        .map(|row| DynamicRow {
-            columns,
-            meta: meta[row],
-            row,
-            sequence: None,
-        })
-        .collect();
-    let result = super::python::evaluate_terms(&predicate.terms, &rows)?;
-    let mut out = SourceBits::new(live.len);
-    for (i, row) in live.live_rows().enumerate() {
-        out.set(row, result.get(i));
-    }
-    Ok(out)
+    super::python::evaluate_terms(&predicate.terms, rows)
 }
 
 #[cfg(test)]
@@ -974,12 +1106,14 @@ mod tests {
                                 return Value::Null;
                             }
                             match &column {
-                                ColumnData::Bool(v) => Value::Bool(v[row]),
-                                ColumnData::Int64(v) => Value::from(v[row]),
+                                SourceColumn::Data(ColumnData::Bool(v)) => Value::Bool(v[row]),
+                                SourceColumn::Data(ColumnData::Int64(v)) => Value::from(v[row]),
                                 // 浮点按位比较，-0.0 与 0.0 不同。
-                                ColumnData::Double(v) => Value::from(v[row].to_bits()),
-                                ColumnData::VarChar(v) => Value::from(v[row].clone()),
-                                other => panic!("unexpected column {other:?}"),
+                                SourceColumn::Data(ColumnData::Double(v)) => {
+                                    Value::from(v[row].to_bits())
+                                }
+                                SourceColumn::Text(texts) => Value::from(texts.values[row]),
+                                SourceColumn::Data(other) => panic!("unexpected column {other:?}"),
                             }
                         })
                         .collect();
@@ -1003,7 +1137,7 @@ mod tests {
         let cases = fixture["cases"].as_array().unwrap();
         for (index, case) in cases.iter().enumerate() {
             let values = case["values"].as_array().unwrap();
-            let refs: Vec<&Value> = values.iter().collect();
+            let refs: Vec<Option<&Value>> = values.iter().map(Some).collect();
             let arrow25 = normalize(case["arrow25"].clone());
             let got = outcome(infer(&refs), values);
             if got != arrow25 {
@@ -1147,7 +1281,7 @@ mod tests {
                 segments.len() > 1 && !KeyScan::scan(segments[0]).stopped && merged.stopped,
             );
             // 分段的结论与整源顺序推断逐一对应：推断回退、按段序第一个未通过的段（回退或溢出）、成功。
-            let expected = match infer(&rows.iter().flatten().copied().collect::<Vec<_>>()) {
+            let expected = match infer(&rows) {
                 Ok(Some(shape)) => Ok(Some(shape)),
                 Ok(None) => Ok(None),
                 Err(_) => Err(()),

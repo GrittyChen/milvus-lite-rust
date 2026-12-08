@@ -50,13 +50,13 @@ fn answer(request: &Value) -> Result<Value, Error> {
         let limits = request["limits"].as_array().ok_or("limits")?;
         let within: Vec<bool> = limits
             .iter()
-            .map(|limit| Ok(dwithin(&a, &b, float(limit)?)))
+            .map(|limit| Ok(dwithin(a.shape(), b.shape(), float(limit)?)))
             .collect::<Result<_, Error>>()?;
         return Ok(json!({
-            "contains": contains(&a, &b),
-            "within": contains(&b, &a),
-            "intersects": intersects(&a, &b),
-            "distance": bits(distance(&a, &b)),
+            "contains": contains(a.shape(), b.shape()),
+            "within": contains(b.shape(), a.shape()),
+            "intersects": intersects(a.shape(), b.shape()),
+            "distance": bits(distance(a.shape(), b.shape())),
             "dwithin": within,
         }));
     }

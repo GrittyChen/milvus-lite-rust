@@ -28,6 +28,8 @@ pub(super) struct Tree {
     pub(super) geometries: Vec<Option<GeometryTest>>,
     /// 算术操作数中的整数字面量，编译期解析一次供 Python 路线各行共享（0032）。
     pub(super) integers: Vec<Option<super::python_num::Integer>>,
+    /// 路径节点的各级键与下标，编译期转好，Python 路线各行共享。
+    pub(super) paths: Vec<Option<Vec<super::python_json::PathStep>>>,
     /// 列式路线、只引用 schema 中的非 JSON 列：每行结果只取决于本行的列值，可以逐块在原列上求值。
     /// 动态字段要按整个源推断类型，JSON 列在整源路径里先转成文本，二者都不满足。
     pub(super) chunk_local: bool,
@@ -66,17 +68,18 @@ impl GeometryTest {
 
     /// 字段值为 `text` 的这一行是否命中。字段值解析不了时，三个二元谓词与 `ST_DWITHIN` 在 3.x 里是
     /// 被吞掉的异常，`ST_ISVALID` 是它的本意，结果都是 False。
-    pub(super) fn matches(&self, text: &str) -> bool {
-        let Some(value) = geometry::parse(text) else {
+    /// `points` 是解析多边形用的缓冲，由调用方跨行复用。
+    pub(super) fn matches(&self, text: &str, points: &mut Vec<geometry::Point>) -> bool {
+        let Some(value) = geometry::parse_into(text, points) else {
             return false;
         };
         match self {
             Self::IsValid => true,
-            Self::Contains(shape) => geometry::contains(&value, shape),
-            Self::Within(shape) => geometry::contains(shape, &value),
-            Self::Intersects(shape) => geometry::intersects(&value, shape),
+            Self::Contains(shape) => geometry::contains(value, shape.shape()),
+            Self::Within(shape) => geometry::contains(shape.shape(), value),
+            Self::Intersects(shape) => geometry::intersects(value, shape.shape()),
             Self::DWithin(shape, limit) => {
-                limit.is_some_and(|limit| geometry::dwithin(&value, shape, limit))
+                limit.is_some_and(|limit| geometry::dwithin(value, shape.shape(), limit))
             }
         }
     }
@@ -564,6 +567,19 @@ impl Tree {
                 }
             }
         }
+        let paths = ast
+            .nodes
+            .iter()
+            .map(|node| match &node.kind {
+                Kind::Path { parts, .. } => Some(
+                    parts
+                        .iter()
+                        .map(super::python_json::PathStep::new)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect();
         let chunk_local = backend == Backend::Arrow
             && operands.iter().flatten().all(|operand| match operand {
                 Operand::Column(i) | Operand::Timestamp(i) => {
@@ -582,6 +598,7 @@ impl Tree {
             text_queries,
             geometries,
             integers,
+            paths,
         })
     }
 

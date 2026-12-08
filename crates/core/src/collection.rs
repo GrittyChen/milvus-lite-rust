@@ -2812,9 +2812,11 @@ fn filter_whole_source(chunks: &mut [Chunk], predicate: &crate::filter::Predicat
 
 /// 源内的存活行，按 3.x 的遍历先后：segment 按物理行，活跃代按主键位次。
 fn ordered_live_rows(chunks: &[Chunk]) -> Vec<(usize, usize)> {
-    let mut locations: Vec<_> = (0..chunks.len())
-        .flat_map(|chunk| chunks[chunk].live.live_rows().map(move |row| (chunk, row)))
-        .collect();
+    let mut locations = Vec::with_capacity(chunks.iter().map(|c| c.live.count_live()).sum());
+    locations.extend(
+        (0..chunks.len())
+            .flat_map(|chunk| chunks[chunk].live.live_rows().map(move |row| (chunk, row))),
+    );
     if !physical_order(chunks) {
         locations.sort_unstable_by_key(|&(i, row)| row_order(&chunks[i], row));
     }

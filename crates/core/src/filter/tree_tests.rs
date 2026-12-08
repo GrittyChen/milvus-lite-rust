@@ -1286,6 +1286,116 @@ fn json_field_paths_validate_then_locate() {
     }
 }
 
+/// Python 路线读整数列与 VARCHAR 的表示：整数各宽度的边界与 JSON 中的宽整数、浮点比较，
+/// VARCHAR（UTF-8）与含转义的 JSON 字符串（码位，可含单个代理）比较大小与相等，`_seq` 超出 i64 时仍是精确整数。
+#[test]
+fn python_route_reads_integer_and_text_columns() {
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let mut v = FieldSchema::new("v", DataType::FloatVector);
+    v.dim = Some(2);
+    let schema = CollectionSchema {
+        functions: Vec::new(),
+        fields: vec![
+            id,
+            v,
+            FieldSchema::new("i8", DataType::Int8),
+            FieldSchema::new("i16", DataType::Int16),
+            FieldSchema::new("i32", DataType::Int32),
+            FieldSchema::new("i64", DataType::Int64),
+            FieldSchema::new("s", DataType::VarChar),
+            FieldSchema::new("j", DataType::Json),
+        ],
+        enable_dynamic_field: false,
+        properties: vec![],
+    };
+    let texts = [
+        r#"{"n":-9223372036854775808,"b":-9223372036854775809,"s":"\ud800","t":"\ue000","f":-128.0,"l":[-128,"\ue000",1]}"#,
+        r#"{"n":9223372036854775807,"b":9223372036854775808,"s":"\ud800","t":"\ufffd","f":127.5,"l":[127,"x",18446744073709551615]}"#,
+        r#"{"n":0,"b":0,"s":"","t":"","f":-0.0,"l":[]}"#,
+    ];
+    let columns = vec![
+        ColumnData::Int64(vec![1, 2, 3]),
+        ColumnData::FloatVector {
+            dim: 2,
+            values: vec![1.0; 6],
+        },
+        ColumnData::Int8(vec![i8::MIN, i8::MAX, 0]),
+        ColumnData::Int16(vec![i16::MIN, i16::MAX, 0]),
+        ColumnData::Int32(vec![i32::MIN, i32::MAX, 0]),
+        ColumnData::Int64(vec![i64::MIN, i64::MAX, 0]),
+        ColumnData::VarChar(vec!["\u{e000}".into(), "\u{fffd}".into(), String::new()]),
+        ColumnData::Json(texts.iter().map(|t| t.as_bytes().to_vec()).collect()),
+    ];
+    let sequences = [Some(1), Some(u64::MAX), None];
+    let rows: Vec<_> = (0..3)
+        .map(|row| DynamicRow {
+            columns: &columns,
+            meta: None,
+            row,
+            sequence: sequences[row],
+        })
+        .collect();
+    let evaluate = |expr: &str| {
+        let predicate = Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &schema)
+            .unwrap_or_else(|error| panic!("{expr}: {error}"));
+        assert_eq!(
+            predicate.tree.as_ref().map(|tree| tree.backend),
+            Some(Backend::Python),
+            "{expr}"
+        );
+        predicate
+            .evaluate_source_rows(&rows)
+            .map(|bits| (0..3).map(|i| bits.get(i)).collect::<Vec<_>>())
+            .map_err(|error| error.to_string())
+    };
+    for (expr, expected) in [
+        ("j[\"n\"] == i64", [true, true, true]),
+        ("j[\"b\"] > i64", [false, true, false]),
+        ("j[\"b\"] < i64", [true, false, false]),
+        (
+            "j[\"n\"] == i64 and j[\"n\"] - 1 < i64 and i64 + 1 > j[\"n\"]",
+            [true, true, true],
+        ),
+        ("j[\"n\"] == i64 and i64 * 2 > i64", [false, true, false]),
+        (
+            "j[\"n\"] == i64 and i32 * i32 * i16 == i16 * i32 * i32",
+            [true, true, true],
+        ),
+        ("j[\"f\"] == i8", [true, false, true]),
+        ("j[\"f\"] > i8", [false, true, false]),
+        ("j[\"f\"] <= i16", [false, true, true]),
+        ("json_contains(j[\"l\"], i8)", [true, true, false]),
+        ("json_contains(j[\"l\"], i16)", [false, false, false]),
+        ("json_contains(j[\"l\"], s)", [true, false, false]),
+        ("j[\"t\"] == s", [true, true, true]),
+        ("j[\"s\"] == s", [false, false, true]),
+        ("j[\"s\"] != s", [true, true, false]),
+        ("j[\"s\"] < s", [true, true, false]),
+        ("s > j[\"s\"]", [true, true, false]),
+        ("s >= j[\"t\"] and j[\"t\"] >= s", [true, true, true]),
+        ("j[\"t\"] like \"_\"", [true, true, false]),
+        (
+            "s like \"%\" and json_contains(j[\"l\"], i8)",
+            [true, true, false],
+        ),
+        (
+            "s in [\"\u{e000}\", \"\"] and j[\"n\"] == i64",
+            [true, false, true],
+        ),
+        // `array_length` 只接受字段本身；对象不是列表，长度为 0。
+        ("array_length(j) == 0", [true, true, true]),
+        (
+            "array_length(j) + i64 == i64 and i64 - array_length(j) == i64",
+            [true, true, true],
+        ),
+        // `_seq` 只能作为 `json_contains` 的目标；第 2 行是 u64::MAX。
+        ("json_contains(j[\"l\"], _seq)", [true, true, false]),
+    ] {
+        assert_eq!(evaluate(expr), Ok(expected.to_vec()), "{expr}");
+    }
+}
+
 /// 按块入口只接列式路线、只引用 schema 中非 JSON 列的树：动态字段要按整个源推断类型，JSON 列在整源路径里
 /// 先转成文本、按块时却是原始字节，二者都不能逐块求值。
 #[test]

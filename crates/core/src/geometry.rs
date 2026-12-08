@@ -23,6 +23,23 @@ pub enum Geometry {
     Polygon(Vec<Point>),
 }
 
+/// 几何值的借用形式：谓词都在它上面计算，过滤逐行解析的多边形借用调用方复用的点缓冲（见
+/// [`parse_into`]）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Shape<'a> {
+    Point(Point),
+    Polygon(&'a [Point]),
+}
+
+impl Geometry {
+    pub fn shape(&self) -> Shape<'_> {
+        match self {
+            Self::Point(p) => Shape::Point(*p),
+            Self::Polygon(points) => Shape::Polygon(points),
+        }
+    }
+}
+
 /// 3.x 各处比较用的容差。
 const EPS: f64 = 1e-9;
 
@@ -97,14 +114,23 @@ fn polygon_body(s: &str) -> Option<&str> {
 
 /// 3.x 的 `parse_wkt`；任何不被接受的文本返回 `None`（3.x 的各个调用方都只区分成败）。
 pub fn parse(value: &str) -> Option<Geometry> {
+    let mut points = Vec::new();
+    Some(match parse_into(value, &mut points)? {
+        Shape::Point(p) => Geometry::Point(p),
+        Shape::Polygon(_) => Geometry::Polygon(points),
+    })
+}
+
+/// 同 [`parse`]，多边形的点写进 `points`（先清空），由调用方跨行复用它的容量。
+pub fn parse_into<'a>(value: &str, points: &'a mut Vec<Point>) -> Option<Shape<'a>> {
     // 3.x 先试 POINT：正则匹配而坐标无效时直接失败，不再试 POLYGON。
     if let Some((x, y)) = point_tokens(value) {
-        return Some(Geometry::Point(Point {
+        return Some(Shape::Point(Point {
             x: coordinate(x)?,
             y: coordinate(y)?,
         }));
     }
-    let mut points = Vec::new();
+    points.clear();
     for part in polygon_body(value)?.split(',') {
         let mut coords = part.split(is_space).filter(|t| !t.is_empty());
         let (x, y) = (coords.next()?, coords.next()?);
@@ -116,10 +142,10 @@ pub fn parse(value: &str) -> Option<Geometry> {
             y: coordinate(y)?,
         });
     }
-    if points.len() < 4 || points[0] != points[points.len() - 1] || self_intersects(&points) {
+    if points.len() < 4 || points[0] != points[points.len() - 1] || self_intersects(points) {
         return None;
     }
-    Some(Geometry::Polygon(points))
+    Some(Shape::Polygon(points))
 }
 
 pub(crate) fn is_valid(value: &str) -> bool {
@@ -349,38 +375,39 @@ fn polygons_intersect(a: &[Point], b: &[Point]) -> bool {
 }
 
 /// 3.x 的 `geometry_contains(a, b)`；`geometry_within(a, b)` 是 `contains(b, a)`。
-pub fn contains(a: &Geometry, b: &Geometry) -> bool {
+pub fn contains(a: Shape<'_>, b: Shape<'_>) -> bool {
     match (a, b) {
-        (Geometry::Polygon(a), Geometry::Point(b)) => point_in_polygon(*b, a),
-        (Geometry::Point(a), Geometry::Point(b)) => a == b,
-        (Geometry::Polygon(a), Geometry::Polygon(b)) => polygon_contains_polygon(a, b),
-        (Geometry::Point(_), Geometry::Polygon(_)) => false,
+        (Shape::Polygon(a), Shape::Point(b)) => point_in_polygon(b, a),
+        (Shape::Point(a), Shape::Point(b)) => a == b,
+        (Shape::Polygon(a), Shape::Polygon(b)) => polygon_contains_polygon(a, b),
+        (Shape::Point(_), Shape::Polygon(_)) => false,
     }
 }
 
 /// 3.x 的 `geometry_intersects`。
-pub fn intersects(a: &Geometry, b: &Geometry) -> bool {
+pub fn intersects(a: Shape<'_>, b: Shape<'_>) -> bool {
     match (a, b) {
-        (Geometry::Point(a), Geometry::Point(b)) => a == b,
-        (Geometry::Polygon(a), Geometry::Point(b)) => point_in_polygon(*b, a),
-        (Geometry::Point(a), Geometry::Polygon(b)) => point_in_polygon(*a, b),
-        (Geometry::Polygon(a), Geometry::Polygon(b)) => polygons_intersect(a, b),
+        (Shape::Point(a), Shape::Point(b)) => a == b,
+        (Shape::Polygon(a), Shape::Point(b)) => point_in_polygon(b, a),
+        (Shape::Point(a), Shape::Polygon(b)) => point_in_polygon(a, b),
+        (Shape::Polygon(a), Shape::Polygon(b)) => polygons_intersect(a, b),
     }
 }
 
 /// 3.x 的 `_geometry_distance`。
-pub fn distance(a: &Geometry, b: &Geometry) -> f64 {
+pub fn distance(a: Shape<'_>, b: Shape<'_>) -> f64 {
     if intersects(a, b) {
         return 0.0;
     }
     match (a, b) {
-        (Geometry::Point(a), Geometry::Point(b)) => hypot(a.x - b.x, a.y - b.y),
-        (Geometry::Point(p), Geometry::Polygon(ring))
-        | (Geometry::Polygon(ring), Geometry::Point(p)) => edges(ring)
-            .map(|(a, b)| point_segment_distance(*p, a, b))
-            .reduce(py_min)
-            .unwrap_or(f64::INFINITY),
-        (Geometry::Polygon(a), Geometry::Polygon(b)) => edges(a)
+        (Shape::Point(a), Shape::Point(b)) => hypot(a.x - b.x, a.y - b.y),
+        (Shape::Point(p), Shape::Polygon(ring)) | (Shape::Polygon(ring), Shape::Point(p)) => {
+            edges(ring)
+                .map(|(a, b)| point_segment_distance(p, a, b))
+                .reduce(py_min)
+                .unwrap_or(f64::INFINITY)
+        }
+        (Shape::Polygon(a), Shape::Polygon(b)) => edges(a)
             .flat_map(|(a1, a2)| {
                 edges(b).map(move |(b1, b2)| segment_segment_distance(a1, a2, b1, b2))
             })
@@ -390,7 +417,7 @@ pub fn distance(a: &Geometry, b: &Geometry) -> f64 {
 }
 
 /// 3.x 的 `geometry_dwithin`，`limit` 不为负（过滤的解析器保证）。
-pub fn dwithin(a: &Geometry, b: &Geometry, limit: f64) -> bool {
+pub fn dwithin(a: Shape<'_>, b: Shape<'_>, limit: f64) -> bool {
     distance(a, b) <= limit + EPS
 }
 
@@ -521,9 +548,20 @@ mod tests {
             for (j, b) in shapes.iter().enumerate() {
                 let pair = format!("{} / {}", texts[i], texts[j]);
                 let flag = |table: &str| fixture[table][i].as_str().unwrap().as_bytes()[j] == b'1';
-                assert_eq!(contains(a, b), flag("contains"), "contains {pair}");
-                assert_eq!(intersects(a, b), flag("intersects"), "intersects {pair}");
-                let (got, want) = (distance(a, b), float(&fixture["distances"][i][j]));
+                assert_eq!(
+                    contains(a.shape(), b.shape()),
+                    flag("contains"),
+                    "contains {pair}"
+                );
+                assert_eq!(
+                    intersects(a.shape(), b.shape()),
+                    flag("intersects"),
+                    "intersects {pair}"
+                );
+                let (got, want) = (
+                    distance(a.shape(), b.shape()),
+                    float(&fixture["distances"][i][j]),
+                );
                 assert!(same(got, want), "distance {pair}: {got:?}, want {want:?}");
             }
         }
@@ -533,7 +571,7 @@ mod tests {
             let index = |at: usize| usize::try_from(case[at].as_u64().unwrap()).unwrap();
             let (i, j, limit) = (index(0), index(1), float(&case[2]));
             assert_eq!(
-                dwithin(&shapes[i], &shapes[j], limit),
+                dwithin(shapes[i].shape(), shapes[j].shape(), limit),
                 case[3].as_bool().unwrap(),
                 "dwithin {} / {} / {limit:?}",
                 texts[i],
@@ -552,10 +590,10 @@ mod tests {
             let shape = |key: &str| parse(case[key].as_str().unwrap()).unwrap();
             let (left, right) = (shape("left"), shape("right"));
             let got = match case["op"].as_str().unwrap() {
-                "contains" => contains(&left, &right),
-                "within" => contains(&right, &left),
-                "intersects" => intersects(&left, &right),
-                "dwithin" => dwithin(&left, &right, float(&case["distance"])),
+                "contains" => contains(left.shape(), right.shape()),
+                "within" => contains(right.shape(), left.shape()),
+                "intersects" => intersects(left.shape(), right.shape()),
+                "dwithin" => dwithin(left.shape(), right.shape(), float(&case["distance"])),
                 other => panic!("unknown op {other}"),
             };
             assert_eq!(got, case["expected"].as_bool().unwrap(), "{case}");
@@ -566,16 +604,16 @@ mod tests {
     fn dwithin_compares_against_the_limit_plus_tolerance() {
         let point = |text: &str| parse(text).unwrap();
         let (a, b) = (point("POINT(13 14)"), point("POINT(10 10)"));
-        assert!(dwithin(&a, &b, 5.0));
-        assert!(dwithin(&a, &b, 4.999_999_999_5));
-        assert!(!dwithin(&a, &b, 4.999_999_998));
-        assert!(dwithin(&a, &b, f64::INFINITY));
-        assert!(dwithin(&a, &a, 0.0));
-        assert!(dwithin(&a, &a, -0.0));
+        assert!(dwithin(a.shape(), b.shape(), 5.0));
+        assert!(dwithin(a.shape(), b.shape(), 4.999_999_999_5));
+        assert!(!dwithin(a.shape(), b.shape(), 4.999_999_998));
+        assert!(dwithin(a.shape(), b.shape(), f64::INFINITY));
+        assert!(dwithin(a.shape(), a.shape(), 0.0));
+        assert!(dwithin(a.shape(), a.shape(), -0.0));
         // 距离溢出成无穷大：只有无穷大的上限能容纳。
         let (far, opposite) = (point("POINT(1e308 1e308)"), point("POINT(-1e308 -1e308)"));
-        assert!(!dwithin(&far, &opposite, 1e308));
-        assert!(dwithin(&far, &opposite, f64::INFINITY));
+        assert!(!dwithin(far.shape(), opposite.shape(), 1e308));
+        assert!(dwithin(far.shape(), opposite.shape(), f64::INFINITY));
     }
 
     fn point(x: f64, y: f64) -> Option<Geometry> {

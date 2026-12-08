@@ -1,6 +1,9 @@
 //! 布尔树的列式求值；可回退的内核错误与不可回退的整数溢出分开传播。
 
-use super::dynamic::{DynamicRow, Shape, Staged, infer, materialize_values, members};
+use super::dynamic::{
+    ColumnRef, ColumnSet, DynamicRow, Shape, SourceColumn, Staged, Texts, infer,
+    materialize_values, members,
+};
 use super::eval::{self, Comparison, Operand, Scalar};
 use super::parser::{Kind, Literal};
 use super::tree::{Backend, Tree};
@@ -9,7 +12,6 @@ use crate::error::{EngineError, Result};
 use crate::storage::visibility::SourceBits;
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::ops::Index;
 
 enum Failure {
     Kernel(EngineError),
@@ -26,9 +28,49 @@ enum Temporal {
     Timestamp,
     Interval,
 }
+/// 一列的值：原列或算出的列，或整源路线借用的字符串列（[`Texts`]）。
+#[derive(Clone)]
+enum Data<'a> {
+    Column(Cow<'a, ColumnData>),
+    Text(&'a Texts<'a>),
+}
+/// 借用字符串列的类型：空的 VARCHAR。
+static TEXT_TYPE: ColumnData = ColumnData::VarChar(Vec::new());
+impl Data<'_> {
+    /// 判断类型用的原列；借用的字符串列给出空的 VARCHAR（[`TEXT_TYPE`]），只表示类型，它的值经
+    /// [`ColumnRef::strings`] 读。
+    fn column(&self) -> &ColumnData {
+        match self {
+            Self::Column(data) => data,
+            Self::Text(_) => &TEXT_TYPE,
+        }
+    }
+    fn get(&self) -> ColumnRef<'_> {
+        match self {
+            Self::Column(data) => ColumnRef::Data(data),
+            Self::Text(texts) => ColumnRef::Text(texts),
+        }
+    }
+}
+/// 借用一列：原列去掉可空包装（有效位另取），字符串列原样借用。
+fn borrowed(column: ColumnRef<'_>) -> (Data<'_>, Shape) {
+    match column {
+        ColumnRef::Data(data) => (
+            Data::Column(Cow::Borrowed(data.values())),
+            shape(data.values()),
+        ),
+        ColumnRef::Text(texts) => (Data::Text(texts), Shape::String),
+    }
+}
+/// 物化好的动态键：值、有效位与推断出的形状；求值时节点列借用它。
+struct Bound<'v> {
+    data: SourceColumn<'v>,
+    valid: SourceBits,
+    shape: Shape,
+}
 #[derive(Clone)]
 struct Column<'a> {
-    data: Cow<'a, ColumnData>,
+    data: Data<'a>,
     valid: SourceBits,
     shape: Shape,
     scalar: bool,
@@ -43,7 +85,7 @@ impl Column<'_> {
     }
     #[cfg(test)]
     fn boolean(&self, row: usize) -> ColumnResult<bool> {
-        if let ColumnData::Bool(values) = self.data.as_ref() {
+        if let ColumnData::Bool(values) = self.data.column() {
             Ok(values[self.index(row)])
         } else {
             Err(Failure::Fatal(EngineError::Storage(
@@ -54,7 +96,7 @@ impl Column<'_> {
 }
 fn booleans(values: Vec<bool>, valid: SourceBits) -> Column<'static> {
     Column {
-        data: Cow::Owned(ColumnData::Bool(values)),
+        data: Data::Column(Cow::Owned(ColumnData::Bool(values))),
         valid,
         shape: Shape::Bool,
         scalar: false,
@@ -64,10 +106,9 @@ fn booleans(values: Vec<bool>, valid: SourceBits) -> Column<'static> {
 fn all(n: usize) -> SourceBits {
     SourceBits::from_live(&vec![true; n])
 }
-struct Pair<'a>(&'a ColumnData, &'a ColumnData);
-impl Index<usize> for Pair<'_> {
-    type Output = ColumnData;
-    fn index(&self, index: usize) -> &Self::Output {
+struct Pair<'a>(ColumnRef<'a>, ColumnRef<'a>);
+impl ColumnSet for Pair<'_> {
+    fn column(&self, index: usize) -> ColumnRef<'_> {
         if index == 0 { self.0 } else { self.1 }
     }
 }
@@ -164,7 +205,7 @@ fn column_type(column: &Column<'_>) -> String {
     match column.temporal {
         Temporal::Timestamp => "timestamp[us, tz=UTC]".into(),
         Temporal::Interval => "duration[us]".into(),
-        Temporal::None => arrow_type(&column.data),
+        Temporal::None => arrow_type(column.data.column()),
     }
 }
 fn compare(
@@ -177,8 +218,8 @@ fn compare(
         return Err(kernel("no matching comparison kernel for null inputs"));
     }
     if matches!(a.shape, Shape::Complex) || matches!(b.shape, Shape::Complex) {
-        if matches!(a.data.values(), ColumnData::Array(_))
-            || matches!(b.data.values(), ColumnData::Array(_))
+        if matches!(a.data.column().values(), ColumnData::Array(_))
+            || matches!(b.data.column().values(), ColumnData::Array(_))
         {
             let name = match op {
                 Comparison::Equal => "equal",
@@ -211,7 +252,7 @@ fn compare(
     {
         return Err(kernel("no matching comparison kernel"));
     }
-    let pair = Pair(&a.data, &b.data);
+    let pair = Pair(a.data.get(), b.data.get());
     let (left, right) = (Operand::Column(0), Operand::Column(1));
     let precision =
         eval::operand_precision(&left, &pair).max(eval::operand_precision(&right, &pair));
@@ -271,7 +312,7 @@ fn unpack(words: &[u64], n: usize) -> Vec<bool> {
 }
 /// 布尔列的值按字打包；不是布尔列时返回 None，由调用方决定是否报错。
 fn bool_words(column: &Column<'_>, n: usize) -> Option<Vec<u64>> {
-    let ColumnData::Bool(values) = column.data.as_ref() else {
+    let ColumnData::Bool(values) = column.data.column() else {
         return None;
     };
     Some(if column.scalar {
@@ -325,12 +366,11 @@ fn typed_compare(
         return None;
     }
     // 下面按数据类型分派、按 shape 选内核；本模块构造的列两者一致（空类型与复合类型不进快路径）。
-    debug_assert!(
-        [column, other]
-            .iter()
-            .all(|side| matches!(side.shape, Shape::Null | Shape::Complex)
-                || side.shape == shape(side.data.values()))
-    );
+    debug_assert!([column, other].iter().all(|side| matches!(
+        side.shape,
+        Shape::Null | Shape::Complex
+    ) || side.shape
+        == shape(side.data.column().values())));
     // 另一侧：标量绑成常量，列按行读。
     macro_rules! against {
         ($left:expr, $right:expr) => {{
@@ -345,16 +385,15 @@ fn typed_compare(
     }
     match (column.shape, other.shape) {
         (Shape::String, Shape::String) => {
-            let (ColumnData::VarChar(x), ColumnData::VarChar(y)) =
-                (column.data.values(), other.data.values())
+            let (Some(x), Some(y)) = (column.data.get().strings(), other.data.get().strings())
             else {
                 return None;
             };
-            Some(against!(|row| x[row].as_str(), |row: usize| y[row].as_str()))
+            Some(against!(|row| x.get(row), |row: usize| y.get(row)))
         }
         (Shape::Bool, Shape::Bool) => {
             let (ColumnData::Bool(x), ColumnData::Bool(y)) =
-                (column.data.values(), other.data.values())
+                (column.data.column().values(), other.data.column().values())
             else {
                 return None;
             };
@@ -365,8 +404,8 @@ fn typed_compare(
             numeric(other)?;
             if precision == 0 {
                 // 两侧都是整数（任一侧是浮点时精度不为 0）。
-                let y = &other.data;
-                Some(match column.data.values() {
+                let y = other.data.column();
+                Some(match column.data.column().values() {
                     ColumnData::Int8(x) => against!(|row| i64::from(x[row]), |row| int_at(y, row)),
                     ColumnData::Int16(x) => {
                         against!(|row| i64::from(x[row]), |row| int_at(y, row))
@@ -385,7 +424,7 @@ fn typed_compare(
                     ColumnData::Double(v) => v[row],
                     other => int_at(other, row) as f64,
                 };
-                let y = &other.data;
+                let y = other.data.column();
                 // 另一侧是列时先整列转换，主循环只按主侧的类型分派。
                 let converted: Option<Vec<f64>> =
                     (!other.scalar).then(|| (0..n).map(|row| convert(y, row)).collect());
@@ -393,7 +432,7 @@ fn typed_compare(
                     Some(values) => values[row],
                     None => convert(y, row),
                 };
-                Some(match column.data.values() {
+                Some(match column.data.column().values() {
                     ColumnData::Float(x) => against!(|row| f64::from(x[row]), right),
                     ColumnData::Double(x) => against!(|row| x[row], right),
                     ColumnData::Int8(x) => against!(|row| f64::from(x[row]), right),
@@ -434,7 +473,7 @@ enum Numeric {
     Float64,
 }
 fn numeric(column: &Column<'_>) -> Option<Numeric> {
-    match column.data.values() {
+    match column.data.column().values() {
         ColumnData::Int8(_) => Some(Numeric::Int(8)),
         ColumnData::Int16(_) => Some(Numeric::Int(16)),
         ColumnData::Int32(_) => Some(Numeric::Int(32)),
@@ -478,7 +517,7 @@ fn check_int_to_float(column: &Column<'_>, float: Numeric, n: usize) -> ColumnRe
     };
     for row in 0..extent(column, n) {
         if column.valid.get(row) {
-            let value = int_at(&column.data, row);
+            let value = int_at(column.data.column(), row);
             if !(-bound..=bound).contains(&value) {
                 return Err(kernel(format!(
                     "Integer value {value} not in range: -{bound} to {bound}"
@@ -498,11 +537,11 @@ fn divide_operand<'a>(column: &'a Column<'a>, n: usize) -> ColumnResult<Cow<'a, 
     }
     let rows = extent(column, n);
     Ok(Cow::Owned(Column {
-        data: Cow::Owned(ColumnData::Double(
+        data: Data::Column(Cow::Owned(ColumnData::Double(
             (0..rows)
-                .map(|row| int_at(&column.data, row) as f64)
+                .map(|row| int_at(column.data.column(), row) as f64)
                 .collect(),
-        )),
+        ))),
         valid: column.valid.clone(),
         shape: Shape::Float,
         scalar: column.scalar,
@@ -527,7 +566,7 @@ fn numeric_arithmetic(
     let scalar = a.scalar && b.scalar;
     let rows = if scalar { 1 } else { n };
     let null = |data: ColumnData, shape: Shape| Column {
-        data: Cow::Owned(data),
+        data: Data::Column(Cow::Owned(data)),
         valid: SourceBits::new(rows),
         shape,
         scalar,
@@ -585,7 +624,10 @@ fn numeric_arithmetic(
                 if !valid.get(row) {
                     return 0;
                 }
-                let (x, y) = (int_at(&a.data, a.index(row)), int_at(&b.data, b.index(row)));
+                let (x, y) = (
+                    int_at(a.data.column(), a.index(row)),
+                    int_at(b.data.column(), b.index(row)),
+                );
                 match op {
                     "+" => x.wrapping_add(y),
                     "-" => x.wrapping_sub(y),
@@ -607,8 +649,8 @@ fn numeric_arithmetic(
                         return 0.0;
                     }
                     // 整数已检查在 ±2^24 内，转成 float32 是精确的；float32 运算保持单精度舍入。
-                    let x = float_at(&a.data, a.index(row)) as f32;
-                    let y = float_at(&b.data, b.index(row)) as f32;
+                    let x = float_at(a.data.column(), a.index(row)) as f32;
+                    let y = float_at(b.data.column(), b.index(row)) as f32;
                     float_op(op, x, y)
                 })
                 .collect(),
@@ -621,15 +663,15 @@ fn numeric_arithmetic(
                     }
                     float_op(
                         op,
-                        float_at(&a.data, a.index(row)),
-                        float_at(&b.data, b.index(row)),
+                        float_at(a.data.column(), a.index(row)),
+                        float_at(b.data.column(), b.index(row)),
                     )
                 })
                 .collect(),
         ),
     };
     Ok(Column {
-        data: Cow::Owned(data),
+        data: Data::Column(Cow::Owned(data)),
         valid,
         shape: shape_of(target),
         scalar,
@@ -684,7 +726,7 @@ fn temporal_arithmetic(
         _ => return Err(kernel("no matching arithmetic kernel")),
     };
     let (ColumnData::Int64(left), ColumnData::Int64(right)) =
-        (timestamp.data.as_ref(), interval.data.as_ref())
+        (timestamp.data.column(), interval.data.column())
     else {
         return Err(Failure::Fatal(EngineError::Storage(
             "temporal arithmetic lost its integer columns".into(),
@@ -707,7 +749,7 @@ fn temporal_arithmetic(
         }
     }
     Ok(Column {
-        data: Cow::Owned(ColumnData::Int64(values)),
+        data: Data::Column(Cow::Owned(ColumnData::Int64(values))),
         valid,
         shape: Shape::Int,
         scalar,
@@ -753,7 +795,7 @@ fn negation(child: &Column<'_>, n: usize) -> ColumnResult<Column<'static>> {
     if n == 0 {
         return Ok(booleans(Vec::new(), SourceBits::new(0)));
     }
-    let ColumnData::Bool(values) = child.data.as_ref() else {
+    let ColumnData::Bool(values) = child.data.column() else {
         return Err(lost_boolean());
     };
     let data = (0..n).map(|row| !values[child.index(row)]).collect();
@@ -777,7 +819,7 @@ fn like(
     n: usize,
 ) -> ColumnResult<Column<'static>> {
     let valid = SourceBits::from_words(n, valid_words(value, n).into_owned());
-    let ColumnData::VarChar(strings) = value.data.as_ref() else {
+    let Some(strings) = value.data.get().strings() else {
         // 只在有有效行时才需要读值，也才报错。
         if valid.any_live() {
             return Err(kernel("no matching LIKE kernel"));
@@ -786,7 +828,7 @@ fn like(
     };
     let mut matcher = pattern.arrow_matcher();
     let data = (0..n)
-        .map(|row| valid.get(row) && matcher.matches(&strings[value.index(row)]))
+        .map(|row| valid.get(row) && matcher.matches(strings.get(value.index(row))))
         .collect();
     Ok(booleans(data, valid))
 }
@@ -835,10 +877,10 @@ fn in_list(
         }
     }
     let Some(converted) = members(column.shape, literals) else {
-        if matches!(column.data.values(), ColumnData::Array(_)) {
+        if matches!(column.data.column().values(), ColumnData::Array(_)) {
             return Err(kernel(format!(
                 "Function 'is_in' has no kernel matching input types ({})",
-                arrow_type(&column.data)
+                arrow_type(column.data.column())
             )));
         }
         return Err(kernel("no matching membership kernel"));
@@ -846,8 +888,8 @@ fn in_list(
     if column.shape == Shape::Null {
         return Ok(booleans(vec![negate; n], all(n)));
     }
-    let bits = integer_bits(&column.data);
-    let target_float = if matches!(column.data.as_ref(), ColumnData::Float(_)) {
+    let bits = integer_bits(column.data.column());
+    let target_float = if matches!(column.data.column(), ColumnData::Float(_)) {
         32
     } else {
         64
@@ -934,7 +976,7 @@ fn in_list(
     }
     let set: std::collections::HashSet<_> = set.into_iter().map(|value| value.key()).collect();
     let mut values = vec![false; n];
-    let pair = Pair(&column.data, &column.data);
+    let pair = Pair(column.data.get(), column.data.get());
     let operand = Operand::Column(0);
     for (row, value) in values.iter_mut().enumerate() {
         let found = if !column.valid(row) {
@@ -1001,7 +1043,7 @@ fn typed_members(column: &Column<'_>, set: &[Scalar<'_>], n: usize) -> Option<Ve
                 .collect()
         }};
     }
-    Some(match column.data.values() {
+    Some(match column.data.column().values() {
         ColumnData::Int8(values) => lookup!(ints(), values, |v: &i8| i64::from(*v)),
         ColumnData::Int16(values) => lookup!(ints(), values, |v: &i16| i64::from(*v)),
         ColumnData::Int32(values) => lookup!(ints(), values, |v: &i32| i64::from(*v)),
@@ -1010,7 +1052,8 @@ fn typed_members(column: &Column<'_>, set: &[Scalar<'_>], n: usize) -> Option<Ve
             lookup!(floats(), values, |v: &f32| f64::from(*v).to_bits())
         }
         ColumnData::Double(values) => lookup!(floats(), values, |v: &f64| v.to_bits()),
-        ColumnData::VarChar(values) => {
+        ColumnData::VarChar(_) => {
+            let values = column.data.get().strings()?;
             let keys = sorted(
                 set.iter()
                     .filter_map(|value| match value {
@@ -1020,7 +1063,7 @@ fn typed_members(column: &Column<'_>, set: &[Scalar<'_>], n: usize) -> Option<Ve
                     .collect(),
             );
             (0..n)
-                .map(|row| keys.binary_search(&values[row].as_str()).is_ok())
+                .map(|row| keys.binary_search(&values.get(row)).is_ok())
                 .collect()
         }
         ColumnData::Bool(values) => {
@@ -1043,7 +1086,7 @@ fn typed_members(column: &Column<'_>, set: &[Scalar<'_>], n: usize) -> Option<Ve
 /// `live` 取交（按块路径）。
 fn evaluate(
     tree: &Tree,
-    base: &[ColumnData],
+    base: &(impl ColumnSet + ?Sized),
     meta: &[Option<&serde_json::Map<String, serde_json::Value>>],
     n: usize,
     live: &SourceBits,
@@ -1057,9 +1100,7 @@ fn evaluate(
             .iter()
             .map(|m| m.and_then(|m| super::dynamic::get_key(m, key)))
             .collect();
-        let Some(shape) =
-            infer(&raw.iter().flatten().copied().collect::<Vec<_>>()).map_err(Failure::Fatal)?
-        else {
+        let Some(shape) = infer(&raw).map_err(Failure::Fatal)? else {
             return Err(kernel("heterogeneous dynamic column"));
         };
         let values: Vec<_> = raw
@@ -1068,16 +1109,7 @@ fn evaluate(
             .map(|(row, value)| value.filter(|v| live.get(row) && !v.is_null()))
             .collect();
         let (data, valid) = materialize_values(&values, shape).map_err(Failure::Fatal)?;
-        bound.insert(
-            *key,
-            Column {
-                data: Cow::Owned(data),
-                valid,
-                shape,
-                scalar: false,
-                temporal: Temporal::None,
-            },
-        );
+        bound.insert(*key, Bound { data, valid, shape });
     }
     evaluate_bound(tree, base, &keys, &bound, n, live)
 }
@@ -1097,9 +1129,9 @@ pub(super) fn dynamic_keys(tree: &Tree) -> std::collections::BTreeSet<&str> {
 /// 动态键已绑定成列之后的树求值；`live` 的约定同 [`evaluate`]。
 fn evaluate_bound(
     tree: &Tree,
-    base: &[ColumnData],
+    base: &(impl ColumnSet + ?Sized),
     keys: &std::collections::BTreeSet<&str>,
-    bound: &std::collections::BTreeMap<&str, Column<'_>>,
+    bound: &std::collections::BTreeMap<&str, Bound<'_>>,
     n: usize,
     live: &SourceBits,
 ) -> ColumnResult<SourceBits> {
@@ -1125,28 +1157,30 @@ fn evaluate_bound(
                     // 只有 RowFilter 的树含这个操作数，它们固定走 Python 路线。
                     Operand::Absent => return Err(kernel("absent operand in columnar route")),
                     Operand::Column(i) => {
-                        let column = &base[*i];
+                        let column = base.column(*i);
                         let mut valid = live.clone();
                         if let Some(mask) = column.validity() {
                             valid.intersect(mask.bits());
                         }
+                        let (data, shape) = borrowed(column);
                         Column {
-                            data: Cow::Borrowed(column.values()),
-                            shape: shape(column.values()),
+                            data,
+                            shape,
                             valid,
                             scalar: false,
                             temporal: Temporal::None,
                         }
                     }
                     Operand::Timestamp(i) => {
-                        let column = &base[*i];
+                        let column = base.column(*i);
                         let mut valid = live.clone();
                         if let Some(mask) = column.validity() {
                             valid.intersect(mask.bits());
                         }
+                        let (data, shape) = borrowed(column);
                         Column {
-                            data: Cow::Borrowed(column.values()),
-                            shape: shape(column.values()),
+                            data,
+                            shape,
                             valid,
                             scalar: false,
                             temporal: Temporal::Timestamp,
@@ -1159,7 +1193,7 @@ fn evaluate_bound(
                             ))
                         })?;
                         Column {
-                            data: Cow::Borrowed(column.data.as_ref()),
+                            data: borrowed(column.data.get()).0,
                             shape: column.shape,
                             valid: column.valid.clone(),
                             scalar: false,
@@ -1185,7 +1219,7 @@ fn evaluate_bound(
                         };
                         Column {
                             shape: shape(&data),
-                            data: Cow::Owned(data),
+                            data: Data::Column(Cow::Owned(data)),
                             valid: all(1),
                             scalar: true,
                             temporal: match literal {
@@ -1288,7 +1322,13 @@ fn evaluate_bound(
 pub(super) fn evaluate_rows(tree: &Tree, rows: &[DynamicRow<'_>]) -> Result<SourceBits> {
     let columns = super::dynamic::source_columns(rows, &referenced_columns(tree), true)?;
     let meta: Vec<_> = rows.iter().map(|row| row.meta).collect();
-    match evaluate(tree, &columns, &meta, rows.len(), &all(rows.len())) {
+    match evaluate(
+        tree,
+        columns.as_slice(),
+        &meta,
+        rows.len(),
+        &all(rows.len()),
+    ) {
         Ok(mask) => Ok(mask),
         Err(Failure::Kernel(_)) if tree.backend == Backend::Hybrid => {
             #[cfg(test)]
@@ -1334,18 +1374,16 @@ pub(super) fn evaluate_segment(
         let Ok((data, valid)) = materialize_values(values, shape) else {
             return Staged::Failed;
         };
-        bound.insert(
-            *key,
-            Column {
-                data: Cow::Owned(data),
-                valid,
-                shape,
-                scalar: false,
-                temporal: Temporal::None,
-            },
-        );
+        bound.insert(*key, Bound { data, valid, shape });
     }
-    match evaluate_bound(tree, &columns, &keys, &bound, rows.len(), &all(rows.len())) {
+    match evaluate_bound(
+        tree,
+        columns.as_slice(),
+        &keys,
+        &bound,
+        rows.len(),
+        &all(rows.len()),
+    ) {
         Ok(mask) => Staged::Matched(mask),
         Err(Failure::Kernel(_)) if hybrid => Staged::Python,
         Err(_) => Staged::Failed,
@@ -1402,7 +1440,7 @@ mod tests {
     fn column(data: ColumnData, valid: &[bool], scalar: bool) -> Column<'static> {
         Column {
             shape: shape(&data),
-            data: Cow::Owned(data),
+            data: Data::Column(Cow::Owned(data)),
             valid: SourceBits::from_live(valid),
             scalar,
             temporal: Temporal::None,

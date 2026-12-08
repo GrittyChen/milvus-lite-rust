@@ -55,9 +55,9 @@ fn lower(text: &[u32], at: usize) -> (u32, Option<u32>) {
     }
 }
 
-/// 逐词回调，回调返回 true 时提前结束并返回 true。
-fn visit_tokens(text: &[u32], mut visit: impl FnMut(&[u32]) -> bool) -> bool {
-    let mut token = Vec::new();
+/// 逐词回调，回调返回 true 时提前结束并返回 true。词在 `token` 里拼出，由调用方复用它的容量。
+fn visit_tokens(text: &[u32], token: &mut Vec<u32>, mut visit: impl FnMut(&[u32]) -> bool) -> bool {
+    token.clear();
     let mut push = |c: u32, token: &mut Vec<u32>| {
         if is_word(c) {
             token.push(c);
@@ -69,19 +69,19 @@ fn visit_tokens(text: &[u32], mut visit: impl FnMut(&[u32]) -> bool) -> bool {
     };
     for at in 0..text.len() {
         let (first, second) = lower(text, at);
-        if push(first, &mut token) || second.is_some_and(|c| push(c, &mut token)) {
+        if push(first, token) || second.is_some_and(|c| push(c, token)) {
             return true;
         }
     }
     // 用一个非词字符收尾，让最后一个词也经过回调。
-    push(0x20, &mut token)
+    push(0x20, token)
 }
 
 /// `StandardAnalyzer().tokenize(text)`，不带停用词。
 pub fn tokenize(text: &str) -> Vec<String> {
     let points: Vec<u32> = text.chars().map(u32::from).collect();
     let mut tokens = Vec::new();
-    visit_tokens(&points, |token| {
+    visit_tokens(&points, &mut Vec::new(), |token| {
         tokens.push(token.iter().copied().filter_map(scalar).collect());
         false
     });
@@ -283,22 +283,49 @@ fn stop_words(params: &serde_json::Map<String, serde_json::Value>) -> HashSet<St
 /// 编译后的 `text_match` 查询词：3.x 是 OR 语义，只要文档含任一查询词即命中。
 #[derive(Debug)]
 pub(crate) struct TextQuery {
-    terms: HashSet<Vec<u32>>,
+    terms: Terms,
 }
+
+/// 查询词不多时有序数组二分查找比逐词计算哈希快；只是集合的存法，成员关系相同。
+#[derive(Debug)]
+enum Terms {
+    Sorted(Vec<Vec<u32>>),
+    Hashed(HashSet<Vec<u32>>),
+}
+
+const SORTED_TERMS: usize = 16;
 
 impl TextQuery {
     pub(crate) fn new(query: &str) -> Self {
         let points: Vec<u32> = query.chars().map(u32::from).collect();
         let mut terms = HashSet::new();
-        visit_tokens(&points, |token| {
+        visit_tokens(&points, &mut Vec::new(), |token| {
             terms.insert(token.to_vec());
             false
         });
+        let terms = if terms.len() <= SORTED_TERMS {
+            let mut sorted: Vec<_> = terms.into_iter().collect();
+            sorted.sort_unstable();
+            Terms::Sorted(sorted)
+        } else {
+            Terms::Hashed(terms)
+        };
         Self { terms }
     }
 
-    pub(crate) fn matches(&self, text: &[u32]) -> bool {
-        !self.terms.is_empty() && visit_tokens(text, |token| self.terms.contains(token))
+    /// `token` 是拼词用的缓冲，由调用方跨行复用：逐行新建会使每行分配并随词长增长。
+    pub(crate) fn matches(&self, text: &[u32], token: &mut Vec<u32>) -> bool {
+        match &self.terms {
+            Terms::Sorted(terms) => {
+                !terms.is_empty()
+                    && visit_tokens(text, token, |token| {
+                        terms
+                            .binary_search_by(|term| term.as_slice().cmp(token))
+                            .is_ok()
+                    })
+            }
+            Terms::Hashed(terms) => visit_tokens(text, token, |token| terms.contains(token)),
+        }
     }
 }
 
@@ -342,17 +369,46 @@ mod tests {
     #[test]
     fn lone_surrogates_are_separators() {
         let query = TextQuery::new("ab");
-        assert!(query.matches(&[0x61, 0x62, 0xd800, 0x63]));
-        assert!(!query.matches(&[0x61, 0xd800, 0x62]));
+        assert!(query.matches(&[0x61, 0x62, 0xd800, 0x63], &mut Vec::new()));
+        assert!(!query.matches(&[0x61, 0xd800, 0x62], &mut Vec::new()));
     }
 
     #[test]
     fn query_is_or_and_empty_query_never_matches() {
         let query = TextQuery::new("missing HELLO");
-        assert!(query.matches(&points("hello world")));
-        assert!(!query.matches(&points("world")));
-        assert!(!TextQuery::new("!!!").matches(&points("!!!")));
-        assert!(!TextQuery::new("").matches(&points("")));
+        assert!(query.matches(&points("hello world"), &mut Vec::new()));
+        assert!(!query.matches(&points("world"), &mut Vec::new()));
+        assert!(!TextQuery::new("!!!").matches(&points("!!!"), &mut Vec::new()));
+        assert!(!TextQuery::new("").matches(&points(""), &mut Vec::new()));
+    }
+
+    #[test]
+    fn query_terms_keep_or_semantics_on_both_sides_of_the_threshold() {
+        for n in [1, SORTED_TERMS, SORTED_TERMS + 1, 40] {
+            let words: Vec<String> = (0..n).map(|i| format!("w{i}")).collect();
+            let query = TextQuery::new(&words.join(", ").to_uppercase());
+            assert_eq!(
+                matches!(query.terms, Terms::Sorted(_)),
+                n <= SORTED_TERMS,
+                "{n}"
+            );
+            for word in &words {
+                assert!(
+                    query.matches(&points(&format!("x {word} y")), &mut Vec::new()),
+                    "{n} {word}"
+                );
+            }
+            assert!(!query.matches(&points("w x w0x"), &mut Vec::new()), "{n}");
+            assert!(
+                !query.matches(&points(&format!("w{n}")), &mut Vec::new()),
+                "{n}"
+            );
+        }
+        // 重复的词只算一个。
+        assert!(matches!(
+            TextQuery::new(&"a ".repeat(40)).terms,
+            Terms::Sorted(_)
+        ));
     }
 
     /// 期望值取自 3.x `term_to_id`。
@@ -571,6 +627,6 @@ mod tests {
 
     #[test]
     fn last_token_is_visited() {
-        assert!(TextQuery::new("end").matches(&points("the end")));
+        assert!(TextQuery::new("end").matches(&points("the end"), &mut Vec::new()));
     }
 }

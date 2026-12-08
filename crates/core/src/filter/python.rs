@@ -2,8 +2,8 @@
 
 use super::dynamic::DynamicRow;
 use super::eval::{Comparison, Operand, Term};
-use super::parser::{Kind, Literal, PathPart};
-use super::python_json::{self as json, Document, JsonNode, Leaf, decode};
+use super::parser::{Kind, Literal};
+use super::python_json::{self as json, Document, JsonNode, Leaf, PathStep, decode};
 use super::python_num::{
     self as num, Budget, FILTER_CODE_POINT_BYTES, FILTER_LIST_ELEMENT_BYTES, IntRef, Integer,
     Limits,
@@ -55,10 +55,15 @@ impl LikePattern {
         }
         Self { python, arrow }
     }
-    pub(super) fn matches(&self, text: &[u32], python: bool) -> bool {
+    /// `reachable` 与 `next` 是可达性计算的缓冲，由调用方跨行复用。
+    pub(super) fn matches(
+        &self,
+        text: &[u32],
+        python: bool,
+        (reachable, next): (&mut Vec<bool>, &mut Vec<bool>),
+    ) -> bool {
         let tokens = if python { &self.python } else { &self.arrow };
-        let (mut reachable, mut next) = (Vec::new(), Vec::new());
-        let reachable = reach(tokens, text, &mut reachable, &mut next);
+        let reachable = reach(tokens, text, reachable, next);
         reachable[text.len()] || (python && text.last() == Some(&10) && reachable[text.len() - 1])
     }
 
@@ -183,8 +188,12 @@ pub(super) enum Value<'a> {
     Int(Cow<'a, str>),
     Float(f64, bool),
     ArrayFloat(f64, &'a ColumnData, usize),
-    Text(Cow<'a, [u32]>),
-    /// JSON 字段的原文（已确认是 UTF-8，未校验 JSON 文法）。作为文本使用时与按码位的 `Text` 相同。
+    /// 借用的 UTF-8 文本：VARCHAR、字符串字面量与不含转义的 JSON 字符串。
+    Utf8(&'a str),
+    /// 含转义的 JSON 字符串，借用原文（[`json::Leaf::Escaped`]），码位按需展开，可能含单个代理。作为
+    /// Python str 与解码出的码位相同。
+    Escaped(&'a str),
+    /// JSON 字段的原文（已确认是 UTF-8，未校验 JSON 文法）。作为文本使用时与 `Utf8` 相同。
     JsonText(&'a str),
     /// 已校验的 JSON 字段文本中的一个列表，只在 `array_length` / `json_contains` 的操作数上出现，
     /// 元素按需定位，不建整棵文档。
@@ -192,7 +201,6 @@ pub(super) enum Value<'a> {
     Json(&'a Json),
     Decoded(Arc<Document>, usize),
     Vector(&'a [f32]),
-    Targets(Vec<Value<'a>>),
     /// `datetime`：UTC 微秒。
     Timestamp(i64),
     /// `timedelta`：微秒数（构造时已按 Python 的范围检查）。
@@ -253,9 +261,14 @@ impl<'a> Shared<'a> {
             Value::Decoded(doc, id) => Self::Decoded(doc, id),
             Value::Str(v) => Self::Str(v),
             Value::List(v) => Self::List(v),
-            // 与读列时就转成码位的 `Text(Cow::Owned)` 计费相同。
-            Value::JsonText(text) => {
-                let text: Vec<u32> = text.chars().map(u32::from).collect();
+            // 按码位计费，与读列时就转成码位数组的文本相同。
+            Value::Utf8(text) | Value::JsonText(text) => {
+                let text = TextRef::Utf8(text).units().into_owned();
+                budget.charge(text.len() as u128 * u128::from(FILTER_CODE_POINT_BYTES))?;
+                Self::Str(Arc::new(text))
+            }
+            Value::Escaped(raw) => {
+                let text = TextRef::Escaped(raw).units().into_owned();
                 budget.charge(text.len() as u128 * u128::from(FILTER_CODE_POINT_BYTES))?;
                 Self::Str(Arc::new(text))
             }
@@ -264,25 +277,7 @@ impl<'a> Shared<'a> {
                 let root = doc.root;
                 Self::Decoded(doc, root)
             }
-            Value::Text(text) => {
-                let len = text.len() as u128;
-                Self::Str(Arc::new(match text {
-                    Cow::Owned(text) => {
-                        budget.charge(len * u128::from(FILTER_CODE_POINT_BYTES))?;
-                        text
-                    }
-                    Cow::Borrowed(text) => {
-                        let mut copy = budget.vec(len, FILTER_CODE_POINT_BYTES)?;
-                        copy.extend_from_slice(text);
-                        copy
-                    }
-                }))
-            }
-            Value::Array(..)
-            | Value::Vector(_)
-            | Value::Targets(_)
-            | Value::Timestamp(_)
-            | Value::Interval(_) => {
+            Value::Array(..) | Value::Vector(_) | Value::Timestamp(_) | Value::Interval(_) => {
                 return Err(EngineError::Storage(
                     "list element has no shared Python form".into(),
                 ));
@@ -296,12 +291,107 @@ enum Atom<'a> {
     Bool(bool),
     Int(IntRef<'a>),
     Float(f64, bool),
-    Text(Cow<'a, [u32]>),
+    Text(TextRef<'a>),
     List(usize),
     Object(usize),
     Timestamp(i64),
     Interval(i128),
 }
+/// Python str 的三种表示。只有两侧都是 UTF-8 时才按字节比较（UTF-8 的字节序就是码位序），
+/// 其余按码位比较；需要码位数组的地方经 [`TextRef::units_in`] 取。
+#[derive(Clone)]
+enum TextRef<'a> {
+    Utf8(&'a str),
+    Units(&'a [u32]),
+    /// 含转义的 JSON 字符串的原文（[`json::Leaf::Escaped`]），码位按需展开，不逐行建数组。
+    Escaped(&'a str),
+}
+/// [`TextRef`] 的码位。
+enum UnitIter<'a> {
+    Utf8(std::str::Chars<'a>),
+    Units(std::iter::Copied<std::slice::Iter<'a, u32>>),
+    Escaped(json::Units<'a>),
+}
+impl Iterator for UnitIter<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Utf8(chars) => chars.next().map(u32::from),
+            Self::Units(units) => units.next(),
+            Self::Escaped(units) => units.next(),
+        }
+    }
+}
+impl TextRef<'_> {
+    fn iter(&self) -> UnitIter<'_> {
+        match self {
+            Self::Utf8(text) => UnitIter::Utf8(text.chars()),
+            Self::Units(units) => UnitIter::Units(units.iter().copied()),
+            Self::Escaped(raw) => UnitIter::Escaped(json::escaped_units(raw)),
+        }
+    }
+    /// 码位数。
+    fn len(&self) -> usize {
+        match self {
+            Self::Utf8(text) => text.chars().count(),
+            Self::Units(units) => units.len(),
+            Self::Escaped(_) => self.iter().count(),
+        }
+    }
+    fn extend_into(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::Units(units) => out.extend_from_slice(units),
+            _ => out.extend(self.iter()),
+        }
+    }
+    /// 码位数组；UTF-8 与转义原文转进 `scratch`，复用它的容量。
+    fn units_in<'s>(&'s self, scratch: &'s mut Vec<u32>) -> &'s [u32] {
+        match self {
+            Self::Units(units) => units,
+            _ => {
+                scratch.clear();
+                scratch.extend(self.iter());
+                scratch
+            }
+        }
+    }
+    /// 码位数组；UTF-8 与转义原文先数出码位数，按它一次分配。
+    fn units(&self) -> Cow<'_, [u32]> {
+        match self {
+            Self::Units(units) => Cow::Borrowed(units),
+            _ => {
+                let mut units = Vec::with_capacity(self.len());
+                units.extend(self.iter());
+                Cow::Owned(units)
+            }
+        }
+    }
+    /// 含单个代理的文本没有 `str` 形式。
+    fn as_str(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Utf8(text) => Some(Cow::Borrowed(text)),
+            _ => self
+                .iter()
+                .map(char::from_u32)
+                .collect::<Option<String>>()
+                .map(Cow::Owned),
+        }
+    }
+    fn cmp(&self, other: &TextRef<'_>) -> Ordering {
+        match (self, other) {
+            (Self::Utf8(a), TextRef::Utf8(b)) => a.as_bytes().cmp(b.as_bytes()),
+            (Self::Units(a), TextRef::Units(b)) => a.cmp(b),
+            _ => self.iter().cmp(other.iter()),
+        }
+    }
+    fn eq(&self, other: &TextRef<'_>) -> bool {
+        match (self, other) {
+            (Self::Utf8(a), TextRef::Utf8(b)) => a == b,
+            _ => self.cmp(other).is_eq(),
+        }
+    }
+}
+
 impl Value<'_> {
     fn atom(&self) -> Result<Atom<'_>> {
         Ok(match self {
@@ -310,12 +400,12 @@ impl Value<'_> {
             Self::Bool(b) => Atom::Bool(*b),
             Self::Int(s) => Atom::Int(IntRef::Text(s)),
             Self::Integer(v) => Atom::Int(v.as_ref()),
-            Self::Str(v) => Atom::Text(Cow::Borrowed(v)),
+            Self::Str(v) => Atom::Text(TextRef::Units(v)),
             Self::List(v) => Atom::List(v.len()),
             Self::Float(v, nan) => Atom::Float(*v, *nan),
             Self::ArrayFloat(v, _, _) => Atom::Float(*v, false),
-            Self::Text(s) => Atom::Text(Cow::Borrowed(s)),
-            Self::JsonText(s) => Atom::Text(Cow::Owned(s.chars().map(u32::from).collect())),
+            Self::Utf8(s) | Self::JsonText(s) => Atom::Text(TextRef::Utf8(s)),
+            Self::Escaped(raw) => Atom::Text(TextRef::Escaped(raw)),
             Self::JsonList(list) => Atom::List(json::items(list, 0).count()),
             Self::Json(value) => match value {
                 Json::Null => Atom::Null,
@@ -327,7 +417,7 @@ impl Value<'_> {
                     false,
                 ),
                 Json::Number(n) => Atom::Int(IntRef::Text(n.as_str())),
-                Json::String(s) => Atom::Text(Cow::Owned(s.chars().map(u32::from).collect())),
+                Json::String(s) => Atom::Text(TextRef::Utf8(s)),
                 Json::Array(v) => Atom::List(v.len()),
                 Json::Object(v) => Atom::Object(v.len()),
             },
@@ -336,12 +426,11 @@ impl Value<'_> {
                 JsonNode::Bool(b) => Atom::Bool(*b),
                 JsonNode::Int(s) => Atom::Int(IntRef::Text(s)),
                 JsonNode::Float(f, n) => Atom::Float(*f, *n),
-                JsonNode::String(s) => Atom::Text(Cow::Borrowed(s)),
+                JsonNode::String(s) => Atom::Text(TextRef::Units(s)),
                 JsonNode::List(v) => Atom::List(v.len()),
                 JsonNode::Object(v) => Atom::Object(v.len()),
             },
             Self::Vector(v) => Atom::List(v.len()),
-            Self::Targets(v) => Atom::List(v.len()),
             Self::Timestamp(v) => Atom::Timestamp(*v),
             Self::Interval(v) => Atom::Interval(*v),
         })
@@ -384,7 +473,6 @@ impl Value<'_> {
                 None => None,
             },
             Self::Vector(values) => values.get(i).map(|v| Self::Float(f64::from(*v), false)),
-            Self::Targets(values) => values.get(i).cloned(),
             Self::List(values) => values.get(i).map(Shared::value),
             Self::Json(_)
             | Self::Null
@@ -392,7 +480,8 @@ impl Value<'_> {
             | Self::Int(_)
             | Self::Float(..)
             | Self::ArrayFloat(..)
-            | Self::Text(_)
+            | Self::Utf8(_)
+            | Self::Escaped(_)
             | Self::JsonText(_)
             | Self::Timestamp(_)
             | Self::Interval(_)
@@ -420,11 +509,11 @@ impl Value<'_> {
             | Self::Int(_)
             | Self::Float(..)
             | Self::ArrayFloat(..)
-            | Self::Text(_)
+            | Self::Utf8(_)
+            | Self::Escaped(_)
             | Self::JsonText(_)
             | Self::JsonList(_)
             | Self::Vector(_)
-            | Self::Targets(_)
             | Self::Timestamp(_)
             | Self::Interval(_)
             | Self::Integer(_)
@@ -432,16 +521,19 @@ impl Value<'_> {
             | Self::List(_) => Vec::new(),
         }
     }
-    fn key(&self, key: &[u32]) -> Option<Self> {
+    /// 按键取值；`text` 是同一个键的 `String` 形式（已备好时传入，省去逐行转换）。
+    fn key(&self, key: &[u32], text: Option<&str>) -> Option<Self> {
         match self {
-            Self::Json(Json::Object(values)) => {
-                let key = key
-                    .iter()
-                    .copied()
-                    .map(char::from_u32)
-                    .collect::<Option<String>>()?;
-                values.get(&key).map(Self::Json)
+            Self::Json(Json::Object(values)) => match text {
+                Some(text) => values.get(text),
+                None => values.get(
+                    &key.iter()
+                        .copied()
+                        .map(char::from_u32)
+                        .collect::<Option<String>>()?,
+                ),
             }
+            .map(Self::Json),
             Self::Decoded(doc, id) => {
                 if let JsonNode::Object(values) = &doc.nodes[*id] {
                     values.get(key).map(|id| Self::Decoded(Arc::clone(doc), id))
@@ -456,11 +548,11 @@ impl Value<'_> {
             | Self::Int(_)
             | Self::Float(..)
             | Self::ArrayFloat(..)
-            | Self::Text(_)
+            | Self::Utf8(_)
+            | Self::Escaped(_)
             | Self::JsonText(_)
             | Self::JsonList(_)
             | Self::Vector(_)
-            | Self::Targets(_)
             | Self::Timestamp(_)
             | Self::Interval(_)
             | Self::Integer(_)
@@ -472,13 +564,13 @@ impl Value<'_> {
     fn parsed(self) -> Result<Self> {
         match self {
             Self::JsonText(text) => {
-                return decoded(&text.chars().map(u32::from).collect::<Vec<_>>());
+                return decoded(&TextRef::Utf8(text).units());
             }
             Self::JsonList(_) => return Ok(self),
             _ => {}
         }
         if let Atom::Text(text) = self.atom()? {
-            return decoded(&text);
+            return decoded(&text.units());
         }
         Ok(self)
     }
@@ -494,7 +586,8 @@ fn decoded(text: &[u32]) -> Result<Value<'static>> {
     })
 }
 
-/// 已校验的 JSON 字段文本中一个值的取值。字符串按码位给出，与解码后的字符串节点等价；
+/// 已校验的 JSON 字段文本中一个值的取值。字符串借用原文：不含转义时是 `&str`，含转义时用到再按码位
+/// 展开，都与解码后的字符串节点等价；
 /// 列表在 `list` 为真时只记下所占文本，其余容器单独解码这一段。
 fn json_value(text: &str, at: usize, list: bool) -> Result<Value<'_>> {
     Ok(match json::leaf(text, at)? {
@@ -502,7 +595,8 @@ fn json_value(text: &str, at: usize, list: bool) -> Result<Value<'_>> {
         Leaf::Bool(b) => Value::Bool(b),
         Leaf::Int(raw) => Value::Int(Cow::Borrowed(raw)),
         Leaf::Float(v, nan) => Value::Float(v, nan),
-        Leaf::String(units) => Value::Text(Cow::Owned(units)),
+        Leaf::Str(text) => Value::Utf8(text),
+        Leaf::Escaped(raw) => Value::Escaped(raw),
         Leaf::List(segment) if list => Value::JsonList(segment),
         Leaf::List(segment) | Leaf::Object(segment) => {
             let doc = json::decode_segment(segment)?;
@@ -514,6 +608,30 @@ fn json_value(text: &str, at: usize, list: bool) -> Result<Value<'_>> {
 /// `JsonList` 的元素；嵌套的容器整段解码，列表相等的逐项比较不必反复定位。
 fn json_item(list: &str, at: usize) -> Result<Value<'_>> {
     json_value(list, at, false)
+}
+
+/// 目标与已校验文本中列表的元素 `at` 是否相等（按身份）。目标不是容器时，容器元素（首字节为 `[` 或
+/// `{`）必不相等，不必解码。
+fn json_item_equals(target: &Value<'_>, list: &str, at: usize) -> Result<bool> {
+    if matches!(list.as_bytes().get(at), Some(b'[' | b'{'))
+        && !matches!(target.atom()?, Atom::List(_) | Atom::Object(_))
+    {
+        return Ok(false);
+    }
+    equal(target, &json_item(list, at)?, true)
+}
+
+/// contains 族的目标是列表字面量时（`any_one` 之外的模式），它的各元素节点。
+fn target_operands<'t>(tree: &'t Tree, mode: &str, targets: usize) -> Option<&'t [usize]> {
+    match &tree.ast.nodes[targets].kind {
+        Kind::List(ids) if mode != "any_one" => Some(ids),
+        _ => None,
+    }
+}
+fn target_operand(tree: &Tree, child: usize) -> Result<&Operand> {
+    tree.operands[child]
+        .as_ref()
+        .ok_or_else(|| EngineError::invalid("unknown AST node: ListLit"))
 }
 
 /// 一行内已校验过的 JSON 字段文本。按文本的地址与长度记：求值期间各列的值都借用且不变，
@@ -536,8 +654,8 @@ impl Checked {
 /// JSON 字段上路径的取值方式，由路径节点的父节点决定。
 ///
 /// 其余用途里容器都整段解码成 `Decoded`：算术把列表元素转成共享形式时（`Shared::new` 只经
-/// `shared_list` 调用），元素仍是不计费的 `Decoded`，与整份解码时相同；字符串叶子按码位给出，
-/// 它只作为算术的直接操作数出现，不经 `Shared::new`。
+/// `shared_list` 调用），元素仍是不计费的 `Decoded`，与整份解码时相同；字符串叶子（借用原文或码位）
+/// 只作为算术的直接操作数出现，不经 `Shared::new`。
 #[derive(Clone, Copy, PartialEq)]
 enum PathUse {
     Value,
@@ -558,7 +676,7 @@ fn path_uses(tree: &Tree) -> Vec<PathUse> {
 /// 先按 `json.loads` 解码，再逐级取键或下标。
 fn path<'a>(
     base: Value<'a>,
-    parts: &[PathPart],
+    steps: &[PathStep],
     usage: PathUse,
     checked: &mut Checked,
 ) -> Result<Value<'a>> {
@@ -566,21 +684,17 @@ fn path<'a>(
         if !checked.valid(text)? {
             return Ok(Value::Null);
         }
-        return match json::locate(text, parts) {
+        return match json::locate(text, steps) {
             Some(at) => json_value(text, at, usage == PathUse::Container),
             None => Ok(Value::Null),
         };
     }
     let mut value = base.parsed()?;
-    for part in parts {
-        value = match part {
-            PathPart::Key(key) => value
-                .key(&key.chars().map(u32::from).collect::<Vec<_>>())
-                .unwrap_or(Value::Null),
-            PathPart::Index(index) => match index.parse::<usize>() {
-                Ok(i) => value.list_item(i)?.unwrap_or(Value::Null),
-                Err(_) => Value::Null,
-            },
+    for step in steps {
+        value = match step {
+            PathStep::Key(text, units) => value.key(units, Some(text)).unwrap_or(Value::Null),
+            PathStep::Index(Some(i)) => value.list_item(*i)?.unwrap_or(Value::Null),
+            PathStep::Index(None) => Value::Null,
         };
     }
     Ok(value)
@@ -618,7 +732,29 @@ pub(crate) fn int_float_cmp(integer: &str, float: f64) -> Option<Ordering> {
             Ordering::Greater
         });
     }
-    let order = int_cmp(integer, &format!("{:.0}", float.floor()));
+    // floor 在 i128 的范围 [-2^127, 2^127) 内时精确转成 i128；整数文本放得进 i128 时直接比较，不分配。只有
+    // 一侧放不进 i128 时它在另一侧的范围之外，符号即决定大小；两侧都放不进时按大整数比较（超出 int64 的
+    // 整数是登记的例外）。
+    const LIMIT: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    let floor = float.floor();
+    let order = match (integer.parse::<i128>(), (-LIMIT..LIMIT).contains(&floor)) {
+        (Ok(value), true) => value.cmp(&(floor as i128)),
+        (Ok(_), false) => {
+            if floor > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Err(_), true) => {
+            if integer.starts_with('-') {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Err(_), false) => num::big_float_order(integer, floor),
+    };
     Some(if order.is_eq() && float.fract() != 0.0 {
         Ordering::Less
     } else {
@@ -646,61 +782,72 @@ fn number_cmp(a: Number<'_>, b: Number<'_>) -> Option<Ordering> {
         (Number::Float(a), Number::Float(b)) => a.partial_cmp(&b),
     }
 }
-fn equal(a: &Value<'_>, b: &Value<'_>, identity: bool) -> Result<bool> {
-    let mut work = vec![(a.clone(), b.clone(), identity)];
+/// 容器的元素逐对放进工作栈比较，不递归；最外层一对按引用比较，不复制。
+fn equal<'a>(a: &Value<'a>, b: &Value<'a>, identity: bool) -> Result<bool> {
+    let mut work = Vec::new();
+    if !equal_step(a, b, identity, &mut work)? {
+        return Ok(false);
+    }
     while let Some((a, b, identity)) = work.pop() {
-        if identity {
-            match (&a, &b) {
-                (Value::Decoded(ad, ai), Value::Decoded(bd, bi))
-                    if ai == bi && Arc::ptr_eq(ad, bd) =>
-                {
-                    continue;
-                }
-                (Value::Json(a), Value::Json(b)) if std::ptr::eq(*a, *b) => continue,
-                (Value::ArrayFloat(_, ac, ai), Value::ArrayFloat(_, bc, bi))
-                    if ai == bi && std::ptr::eq(*ac, *bc) =>
-                {
-                    continue;
-                }
-                _ => {}
+        if !equal_step(&a, &b, identity, &mut work)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// 一对值是否可能相等；列表与字典的各对元素放进 `work` 待比较。
+fn equal_step<'a>(
+    a: &Value<'a>,
+    b: &Value<'a>,
+    identity: bool,
+    work: &mut Vec<(Value<'a>, Value<'a>, bool)>,
+) -> Result<bool> {
+    if identity {
+        match (a, b) {
+            (Value::Decoded(ad, ai), Value::Decoded(bd, bi)) if ai == bi && Arc::ptr_eq(ad, bd) => {
+                return Ok(true);
+            }
+            (Value::Json(a), Value::Json(b)) if std::ptr::eq(*a, *b) => return Ok(true),
+            (Value::ArrayFloat(_, ac, ai), Value::ArrayFloat(_, bc, bi))
+                if ai == bi && std::ptr::eq(*ac, *bc) =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    let (av, bv) = (a.atom()?, b.atom()?);
+    if identity && matches!((&av, &bv), (Atom::Float(_, true), Atom::Float(_, true))) {
+        return Ok(true);
+    }
+    if let (Some(a), Some(b)) = (numeric(&av), numeric(&bv)) {
+        return Ok(number_cmp(a, b).is_some_and(|order| order.is_eq()));
+    }
+    match (av, bv) {
+        (Atom::Null, Atom::Null) => {}
+        (Atom::Text(a), Atom::Text(b)) if a.eq(&b) => {}
+        (Atom::Timestamp(a), Atom::Timestamp(b)) if a == b => {}
+        (Atom::Interval(a), Atom::Interval(b)) if a == b => {}
+        (Atom::List(an), Atom::List(bn)) if an == bn => {
+            for i in (0..an).rev() {
+                let (Some(av), Some(bv)) = (a.list_item(i)?, b.list_item(i)?) else {
+                    return Err(EngineError::Storage("Python list lost element".into()));
+                };
+                work.push((av, bv, true));
             }
         }
-        let (av, bv) = (a.atom()?, b.atom()?);
-        if identity && matches!((&av, &bv), (Atom::Float(_, true), Atom::Float(_, true))) {
-            continue;
-        }
-        if let (Some(a), Some(b)) = (numeric(&av), numeric(&bv)) {
-            if !number_cmp(a, b).is_some_and(|order| order.is_eq()) {
-                return Ok(false);
+        (Atom::Object(an), Atom::Object(bn)) if an == bn => {
+            for key in a.keys() {
+                let Some(av) = a.key(&key, None) else {
+                    return Err(EngineError::Storage("Python object lost key".into()));
+                };
+                let Some(bv) = b.key(&key, None) else {
+                    return Ok(false);
+                };
+                work.push((av, bv, true));
             }
-            continue;
         }
-        match (av, bv) {
-            (Atom::Null, Atom::Null) => {}
-            (Atom::Text(a), Atom::Text(b)) if a == b => {}
-            (Atom::Timestamp(a), Atom::Timestamp(b)) if a == b => {}
-            (Atom::Interval(a), Atom::Interval(b)) if a == b => {}
-            (Atom::List(an), Atom::List(bn)) if an == bn => {
-                for i in (0..an).rev() {
-                    let (Some(av), Some(bv)) = (a.list_item(i)?, b.list_item(i)?) else {
-                        return Err(EngineError::Storage("Python list lost element".into()));
-                    };
-                    work.push((av, bv, true));
-                }
-            }
-            (Atom::Object(an), Atom::Object(bn)) if an == bn => {
-                for key in a.keys() {
-                    let Some(av) = a.key(&key) else {
-                        return Err(EngineError::Storage("Python object lost key".into()));
-                    };
-                    let Some(bv) = b.key(&key) else {
-                        return Ok(false);
-                    };
-                    work.push((av, bv, true));
-                }
-            }
-            _ => return Ok(false),
-        }
+        _ => return Ok(false),
     }
     Ok(true)
 }
@@ -710,39 +857,47 @@ enum Ordered {
     TypeError,
 }
 
-fn ordered(a: &Value<'_>, b: &Value<'_>) -> Result<Ordered> {
-    let (mut a, mut b) = (a.clone(), b.clone());
+enum OrderStep<'a> {
+    Done(Ordered),
+    /// 两个列表的第一对不相等的元素，由它们决定大小。
+    Next(Value<'a>, Value<'a>),
+}
+/// 列表按第一对不相等的元素继续比较，不递归；最外层一对按引用比较，不复制。
+fn ordered<'a>(a: &Value<'a>, b: &Value<'a>) -> Result<Ordered> {
+    let mut step = ordered_step(a, b)?;
     loop {
-        let (av, bv) = (a.atom()?, b.atom()?);
-        if let (Some(a), Some(b)) = (numeric(&av), numeric(&bv)) {
-            return Ok(number_cmp(a, b).map_or(Ordered::NumericUnordered, Ordered::Comparable));
-        }
-        match (av, bv) {
-            (Atom::Text(a), Atom::Text(b)) => return Ok(Ordered::Comparable(a.cmp(&b))),
-            (Atom::Timestamp(a), Atom::Timestamp(b)) => return Ok(Ordered::Comparable(a.cmp(&b))),
-            (Atom::Interval(a), Atom::Interval(b)) => return Ok(Ordered::Comparable(a.cmp(&b))),
-            (Atom::List(an), Atom::List(bn)) => {
-                let mut next = None;
-                for i in 0..an.min(bn) {
-                    let (Some(av), Some(bv)) = (a.list_item(i)?, b.list_item(i)?) else {
-                        return Err(EngineError::Storage("Python list lost element".into()));
-                    };
-                    if !equal(&av, &bv, true)? {
-                        next = Some((av, bv));
-                        break;
-                    }
-                }
-                if let Some(pair) = next {
-                    (a, b) = pair;
-                } else {
-                    return Ok(Ordered::Comparable(an.cmp(&bn)));
-                }
-            }
-            _ => return Ok(Ordered::TypeError),
-        }
+        step = match step {
+            OrderStep::Done(order) => return Ok(order),
+            OrderStep::Next(a, b) => ordered_step(&a, &b)?,
+        };
     }
 }
-pub(super) fn compare(a: &Value<'_>, b: &Value<'_>, op: Comparison) -> Result<Option<bool>> {
+fn ordered_step<'a>(a: &Value<'a>, b: &Value<'a>) -> Result<OrderStep<'a>> {
+    let (av, bv) = (a.atom()?, b.atom()?);
+    if let (Some(a), Some(b)) = (numeric(&av), numeric(&bv)) {
+        return Ok(OrderStep::Done(
+            number_cmp(a, b).map_or(Ordered::NumericUnordered, Ordered::Comparable),
+        ));
+    }
+    Ok(OrderStep::Done(match (av, bv) {
+        (Atom::Text(a), Atom::Text(b)) => Ordered::Comparable(a.cmp(&b)),
+        (Atom::Timestamp(a), Atom::Timestamp(b)) => Ordered::Comparable(a.cmp(&b)),
+        (Atom::Interval(a), Atom::Interval(b)) => Ordered::Comparable(a.cmp(&b)),
+        (Atom::List(an), Atom::List(bn)) => {
+            for i in 0..an.min(bn) {
+                let (Some(av), Some(bv)) = (a.list_item(i)?, b.list_item(i)?) else {
+                    return Err(EngineError::Storage("Python list lost element".into()));
+                };
+                if !equal(&av, &bv, true)? {
+                    return Ok(OrderStep::Next(av, bv));
+                }
+            }
+            Ordered::Comparable(an.cmp(&bn))
+        }
+        _ => Ordered::TypeError,
+    }))
+}
+pub(super) fn compare<'a>(a: &Value<'a>, b: &Value<'a>, op: Comparison) -> Result<Option<bool>> {
     if matches!(a.atom()?, Atom::Null) || matches!(b.atom()?, Atom::Null) {
         return Ok(None);
     }
@@ -772,7 +927,7 @@ fn from_literal(l: &Literal) -> Result<Value<'_>> {
     Ok(match l {
         Literal::Int(s) => Value::Int(Cow::Borrowed(s)),
         Literal::Float(v) => Value::Float(*v, false),
-        Literal::String(s) => Value::Text(Cow::Owned(s.chars().map(u32::from).collect())),
+        Literal::String(s) => Value::Utf8(s),
         Literal::Bool(v) => Value::Bool(*v),
         Literal::Timestamp(v) => Value::Timestamp(*v),
         Literal::Interval(v) => Value::Interval(timedelta(*v)?),
@@ -818,15 +973,14 @@ fn column_value(column: &ColumnData, index: usize) -> Result<Value<'_>> {
                 return Err(EngineError::Storage("nested nullable column".into()));
             }
             ColumnData::Bool(v) => Value::Bool(v[index]),
-            ColumnData::Int8(v) => Value::Int(Cow::Owned(v[index].to_string())),
-            ColumnData::Int16(v) => Value::Int(Cow::Owned(v[index].to_string())),
-            ColumnData::Int32(v) => Value::Int(Cow::Owned(v[index].to_string())),
-            ColumnData::Int64(v) => Value::Int(Cow::Owned(v[index].to_string())),
+            // 与按十进制文本给出等价：文本解析成整数时，放得进 i64 的就是 `Small`，不计费。
+            ColumnData::Int8(v) => Value::Integer(Integer::Small(i64::from(v[index]))),
+            ColumnData::Int16(v) => Value::Integer(Integer::Small(i64::from(v[index]))),
+            ColumnData::Int32(v) => Value::Integer(Integer::Small(i64::from(v[index]))),
+            ColumnData::Int64(v) => Value::Integer(Integer::Small(v[index])),
             ColumnData::Float(v) => Value::Float(f64::from(v[index]), false),
             ColumnData::Double(v) => Value::Float(v[index], false),
-            ColumnData::VarChar(v) => {
-                Value::Text(Cow::Owned(v[index].chars().map(u32::from).collect()))
-            }
+            ColumnData::VarChar(v) => Value::Utf8(&v[index]),
             ColumnData::Json(v) => Value::JsonText(
                 std::str::from_utf8(&v[index]).map_err(|e| EngineError::Storage(e.to_string()))?,
             ),
@@ -841,6 +995,15 @@ fn column_value(column: &ColumnData, index: usize) -> Result<Value<'_>> {
             }
         }
     })
+}
+
+/// 非负整数（`_seq`、`array_length`）：放得进 i64 的给出 `Small`，与解析十进制文本的结果相同；
+/// 放不进的保留文本，算术时与此前一样解析、计费。
+fn unsigned(value: u64) -> Value<'static> {
+    match i64::try_from(value) {
+        Ok(small) => Value::Integer(Integer::Small(small)),
+        Err(_) => Value::Int(Cow::Owned(value.to_string())),
+    }
 }
 
 fn operand<'a>(op: &'a Operand, row: &DynamicRow<'a>) -> Result<Value<'a>> {
@@ -862,7 +1025,10 @@ fn operand<'a>(op: &'a Operand, row: &DynamicRow<'a>) -> Result<Value<'a>> {
         }
     })
 }
-fn membership(value: &Value<'_>, literals: &[Literal]) -> Result<Option<bool>> {
+fn membership<'l>(
+    value: &Value<'_>,
+    literals: impl IntoIterator<Item = &'l Literal>,
+) -> Result<Option<bool>> {
     match value.atom()? {
         Atom::Null => return Ok(None),
         Atom::List(_) => return Err(EngineError::invalid("unhashable type: 'list'")),
@@ -952,8 +1118,8 @@ fn arithmetic<'a>(
             };
             let mut text =
                 budget.vec(p.len() as u128 + q.len() as u128, FILTER_CODE_POINT_BYTES)?;
-            text.extend_from_slice(p);
-            text.extend_from_slice(q);
+            p.extend_into(&mut text);
+            q.extend_into(&mut text);
             Value::Str(Arc::new(text))
         }
         (List, List, "+") => {
@@ -1044,8 +1210,9 @@ fn repeat<'a>(
     Ok(match atom {
         Atom::Text(source) => {
             let mut out = budget.vec(total, FILTER_CODE_POINT_BYTES)?;
+            let source = source.units();
             for _ in 0..count {
-                out.extend_from_slice(source);
+                out.extend_from_slice(&source);
             }
             Value::Str(Arc::new(out))
         }
@@ -1087,6 +1254,21 @@ enum Task<'a> {
     Contains(usize),
     ContainsFinish(usize, Value<'a>),
 }
+/// 逐行求值复用的缓冲：一次求值（一段行）建一次，各行复用容量，稳态下逐行不分配。逐行新建会在每行
+/// 分配、随长度增长时再 realloc；glibc 下并行线程的 realloc 争同一把 arena 锁，并行反而比串行慢（0046）。
+#[derive(Default)]
+pub(super) struct RowScratch {
+    /// UTF-8 文本转成的码位（LIKE、text_match）。
+    units: Vec<u32>,
+    /// text_match 拼词。
+    token: Vec<u32>,
+    /// LIKE 的可达性。
+    reachable: Vec<bool>,
+    next: Vec<bool>,
+    /// 几何谓词解析行值的多边形。
+    points: Vec<crate::geometry::Point>,
+}
+
 /// 每个节点的值只被它的父节点读一次，读时取走，不复制。
 fn node_value<'a>(values: &mut [Option<Value<'a>>], id: usize) -> Result<Value<'a>> {
     values[id]
@@ -1106,11 +1288,16 @@ pub(super) fn evaluate_tree_with(
     let mut budget = Budget::new(limits);
     let uses = path_uses(tree);
     let mut checked = Checked::default();
+    // 节点值、任务栈与各缓冲只分配一次，每行清空后复用。
+    let mut values = vec![None; tree.ast.nodes.len()];
+    let mut tasks = Vec::new();
+    let mut scratch = RowScratch::default();
     for (row_index, row) in rows.iter().enumerate() {
         budget.reset();
         checked.0.clear();
-        let mut values = vec![None; tree.ast.nodes.len()];
-        let mut tasks = vec![Task::Visit(tree.ast.root)];
+        values.fill(None);
+        tasks.clear();
+        tasks.push(Task::Visit(tree.ast.root));
         while let Some(task) = tasks.pop() {
             match task {
                 Task::Visit(id) => {
@@ -1124,9 +1311,7 @@ pub(super) fn evaluate_tree_with(
                     }
                     match &tree.ast.nodes[id].kind {
                         Kind::Field(name) if name == "_seq" => {
-                            values[id] = Some(row.sequence.map_or(Value::Null, |seq| {
-                                Value::Int(Cow::Owned(seq.to_string()))
-                            }));
+                            values[id] = Some(row.sequence.map_or(Value::Null, unsigned));
                         }
                         Kind::Field(name) if name == "_partition" => {
                             values[id] = Some(Value::Null);
@@ -1218,17 +1403,12 @@ pub(super) fn evaluate_tree_with(
                         values[id] = Some(Value::Bool(false));
                         continue;
                     }
-                    if mode != "any_one"
-                        && let Kind::List(ids) = &tree.ast.nodes[*targets].kind
-                    {
-                        let mut target_values = Vec::new();
+                    if let Some(ids) = target_operands(tree, mode, *targets) {
+                        // 3.x 先求出整个目标列表再逐个查找：各元素的取值错误先于查找报出。
+                        // 这里只为报错先取一遍，查找时再逐个取，不收集成列表。
                         for &child in ids {
-                            let op = tree.operands[child]
-                                .as_ref()
-                                .ok_or_else(|| EngineError::invalid("unknown AST node: ListLit"))?;
-                            target_values.push(operand(op, row)?);
+                            operand(target_operand(tree, child)?, row)?;
                         }
-                        values[*targets] = Some(Value::Targets(target_values));
                         tasks.push(Task::ContainsFinish(id, array));
                         continue;
                     }
@@ -1240,30 +1420,45 @@ pub(super) fn evaluate_tree_with(
                             "Python contains continuation lost node".into(),
                         ));
                     };
-                    let target = node_value(&mut values, *targets)?;
-                    let targets = if mode == "any_one" {
-                        vec![target]
-                    } else if let Atom::List(len) = target.atom()? {
-                        (0..len)
-                            .map(|i| {
-                                target.list_item(i)?.ok_or_else(|| {
-                                    EngineError::Storage("Python targets lost element".into())
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?
-                    } else {
-                        vec![target]
+                    // 目标：列表字面量的各元素（按节点逐个取值）、目标值本身，或目标列表的各元素。
+                    let (operands, target, count) = match target_operands(tree, mode, *targets) {
+                        Some(ids) => (ids, None, ids.len()),
+                        None => {
+                            let target = node_value(&mut values, *targets)?;
+                            let count = match target.atom()? {
+                                Atom::List(len) if mode != "any_one" => Some(len),
+                                _ => None,
+                            };
+                            (&[][..], Some((target, count.is_some())), count.unwrap_or(1))
+                        }
                     };
                     let Atom::List(len) = array.atom()? else {
                         return Err(EngineError::Storage("Python contains lost array".into()));
                     };
                     let mut result = mode == "all";
-                    for target in targets {
+                    for k in 0..count {
+                        let item;
+                        let target = match &target {
+                            None => {
+                                let id = *operands.get(k).ok_or_else(|| {
+                                    EngineError::Storage("Python targets lost operand".into())
+                                })?;
+                                item = operand(target_operand(tree, id)?, row)?;
+                                &item
+                            }
+                            Some((list, true)) => {
+                                item = list.list_item(k)?.ok_or_else(|| {
+                                    EngineError::Storage("Python targets lost element".into())
+                                })?;
+                                &item
+                            }
+                            Some((target, false)) => target,
+                        };
                         let mut found = false;
                         if let Value::JsonList(list) = array {
                             // 顺序走一遍元素，不按下标逐个从头定位。
                             for at in json::items(list, 0) {
-                                if equal(&target, &json_item(list, at)?, true)? {
+                                if json_item_equals(target, list, at)? {
                                     found = true;
                                     break;
                                 }
@@ -1273,7 +1468,7 @@ pub(super) fn evaluate_tree_with(
                                 let item = array.list_item(i)?.ok_or_else(|| {
                                     EngineError::Storage("Python contains lost element".into())
                                 })?;
-                                if equal(&target, &item, true)? {
+                                if equal(target, &item, true)? {
                                     found = true;
                                     break;
                                 }
@@ -1321,7 +1516,11 @@ pub(super) fn evaluate_tree_with(
                                                 "LIKE pattern was not prepared".into(),
                                             )
                                         })?
-                                        .matches(&text, true),
+                                        .matches(
+                                            text.units_in(&mut scratch.units),
+                                            true,
+                                            (&mut scratch.reachable, &mut scratch.next),
+                                        ),
                                 ),
                                 _ => Value::Bool(false),
                             }
@@ -1333,7 +1532,8 @@ pub(super) fn evaluate_tree_with(
                             // 3.x 只对 str 分词；NULL 和其他类型都是 False，不是未知。
                             let value = node_value(&mut values, *field)?;
                             Value::Bool(match value.atom()? {
-                                Atom::Text(text) => query.matches(&text),
+                                Atom::Text(text) => query
+                                    .matches(text.units_in(&mut scratch.units), &mut scratch.token),
                                 _ => false,
                             })
                         }
@@ -1345,29 +1545,26 @@ pub(super) fn evaluate_tree_with(
                             let value = node_value(&mut values, *field)?;
                             Value::Bool(match value.atom()? {
                                 Atom::Text(text) => text
-                                    .iter()
-                                    .map(|c| char::from_u32(*c))
-                                    .collect::<Option<String>>()
-                                    .is_some_and(|text| test.matches(&text)),
+                                    .as_str()
+                                    .is_some_and(|text| test.matches(&text, &mut scratch.points)),
                                 _ => false,
                             })
                         }
-                        Kind::Path { base, parts } => path(
+                        Kind::Path { base, .. } => path(
                             node_value(&mut values, *base)?,
-                            parts,
+                            tree.paths[id].as_deref().ok_or_else(|| {
+                                EngineError::Storage("path steps were not prepared".into())
+                            })?,
                             uses[id],
                             &mut checked,
                         )?,
                         Kind::Length(value) => {
                             let value = container(node_value(&mut values, *value)?, &mut checked)?;
-                            Value::Int(Cow::Owned(
-                                if let Atom::List(len) = value.atom()? {
-                                    len
-                                } else {
-                                    0
-                                }
-                                .to_string(),
-                            ))
+                            unsigned(if let Atom::List(len) = value.atom()? {
+                                len as u64
+                            } else {
+                                0
+                            })
                         }
                         Kind::In {
                             field,
@@ -1377,15 +1574,18 @@ pub(super) fn evaluate_tree_with(
                             let Kind::List(ids) = &tree.ast.nodes[*list].kind else {
                                 return Err(EngineError::Storage("bound IN node lost list".into()));
                             };
-                            let literals = ids
-                                .iter()
-                                .map(|&id| match &tree.ast.nodes[id].kind {
-                                    Kind::Lit(l) => Ok(l.clone()),
-                                    _ => Err(super::eval::unsupported()),
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            membership(&node_value(&mut values, *field)?, &literals)?
-                                .map_or(Value::Null, |b| Value::Bool(b != *negate))
+                            let literal = |id: &usize| match &tree.ast.nodes[*id].kind {
+                                Kind::Lit(l) => Some(l),
+                                _ => None,
+                            };
+                            if ids.iter().any(|id| literal(id).is_none()) {
+                                return Err(super::eval::unsupported());
+                            }
+                            membership(
+                                &node_value(&mut values, *field)?,
+                                ids.iter().filter_map(literal),
+                            )?
+                            .map_or(Value::Null, |b| Value::Bool(b != *negate))
                         }
                         _ => return Err(super::eval::unsupported()),
                     });
@@ -1403,6 +1603,7 @@ pub(super) fn evaluate_tree_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::parser::PathPart;
     use crate::filter::tree_tests::Rng;
 
     /// 值的完整取值形式，经 `atom` / `list_item` / `keys` / `key` 读出，不用递归（文档可深到 9996 层）。
@@ -1428,7 +1629,8 @@ mod tests {
                 Atom::Int(IntRef::Small(i)) => out.push_str(&format!("I{i};")),
                 Atom::Int(IntRef::Big(i)) => out.push_str(&format!("I{i};")),
                 Atom::Float(v, nan) => out.push_str(&format!("F{}/{nan};", v.to_bits())),
-                Atom::Text(t) => out.push_str(&format!("S{t:?};")),
+                // 两种文本表示按码位打印，表示不同而值相同时结果相同。
+                Atom::Text(t) => out.push_str(&format!("S{:?};", t.units())),
                 Atom::List(n) => {
                     out.push_str(&format!("L{n};"));
                     for i in (0..n).rev() {
@@ -1440,8 +1642,8 @@ mod tests {
                     let keys = value.keys();
                     assert_eq!(keys.len(), n);
                     for key in keys.iter().rev() {
-                        work.push(value.key(key).unwrap());
-                        work.push(Value::Text(Cow::Owned(key.clone())));
+                        work.push(value.key(key, None).unwrap());
+                        work.push(Value::Str(Arc::new(key.clone())));
                     }
                 }
                 other => panic!(
@@ -1458,12 +1660,17 @@ mod tests {
     }
 
     /// 改前的路线：整份文本转码位、解码，再逐级取值。
-    fn decoded_path(text: &str, parts: &[PathPart]) -> Result<Value<'static>> {
-        let base = Value::Text(Cow::Owned(text.chars().map(u32::from).collect()));
+    fn steps(parts: &[PathPart]) -> Vec<PathStep> {
+        parts.iter().map(PathStep::new).collect()
+    }
+
+    fn decoded_path(text: &str, parts: &[PathStep]) -> Result<Value<'static>> {
+        let base = Value::Str(Arc::new(text.chars().map(u32::from).collect()));
         path(base, parts, PathUse::Value, &mut Checked::default())
     }
 
     fn check_text(text: &str, parts: &[PathPart]) {
+        let parts = &steps(parts)[..];
         let expected = outcome(decoded_path(text, parts));
         let mut checked = Checked::default();
         if let Ok(value) = path(Value::JsonText(text), parts, PathUse::Value, &mut checked) {
@@ -1492,7 +1699,7 @@ mod tests {
         assert_eq!(got, expected, "container {text:?} {parts:?}");
         if parts.is_empty() {
             let expected =
-                outcome(Value::Text(Cow::Owned(text.chars().map(u32::from).collect())).parsed());
+                outcome(Value::Str(Arc::new(text.chars().map(u32::from).collect())).parsed());
             let got = outcome(container(Value::JsonText(text), &mut Checked::default()));
             assert_eq!(got, expected, "root {text:?}");
         }
@@ -1871,6 +2078,105 @@ mod tests {
         );
     }
 
+    /// 整数文本与浮点的大小与按 floor 的十进制文本比较（改前的写法）逐一相同，覆盖 i64、i128 与更大的
+    /// 边界两侧、带小数的浮点与两侧都超出 i128 的情形。
+    #[test]
+    fn int_float_cmp_matches_decimal_floor_comparison() {
+        fn reference(integer: &str, float: f64) -> Option<Ordering> {
+            if float.is_nan() {
+                return None;
+            }
+            if float.is_infinite() {
+                return Some(if float > 0.0 {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                });
+            }
+            let order = int_cmp(integer, &format!("{:.0}", float.floor()));
+            Some(if order.is_eq() && float.fract() != 0.0 {
+                Ordering::Less
+            } else {
+                order
+            })
+        }
+        let mut rng = Rng(0x0046_0003);
+        let mut floats = vec![
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+        ];
+        for exp in [52, 53, 62, 63, 64, 126, 127, 128, 200, 1023] {
+            let base = 2f64.powi(exp);
+            for v in [
+                base,
+                base * (1.0 + f64::EPSILON),
+                base * (1.0 - f64::EPSILON / 2.0),
+            ] {
+                floats.extend([v, -v, v + 0.5, -v - 0.5]);
+            }
+        }
+        floats.extend((0..300).map(|_| f64::from_bits(rng.below(u64::MAX))));
+        floats.extend((0..300).map(|_| (rng.below(2001) as f64 - 1000.0) / 4.0));
+        let mut integers: Vec<String> = [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "170141183460469231731687303715884105727",
+            "170141183460469231731687303715884105728",
+            "-170141183460469231731687303715884105728",
+            "-170141183460469231731687303715884105729",
+            "340282366920938463463374607431768211456",
+        ]
+        .map(String::from)
+        .to_vec();
+        for &float in &floats {
+            if float.is_finite() {
+                let floor = format!("{:.0}", float.floor());
+                integers.push(floor.clone());
+                // 末位加减一，落在浮点的两侧。
+                integers.push(format!("{floor}1"));
+                if let Some(rest) = floor.strip_suffix('0') {
+                    integers.push(format!("{rest}1"));
+                }
+            }
+        }
+        integers.extend((0..300).map(|_| {
+            let digits = 1 + rng.below(60) as usize;
+            let mut text: String = (0..digits)
+                .map(|_| char::from(b'0' + rng.below(10) as u8))
+                .collect();
+            if rng.below(2) == 0 {
+                text.insert(0, '-');
+            }
+            text
+        }));
+        let mut checks = 0;
+        for integer in &integers {
+            for &float in &floats {
+                assert_eq!(
+                    int_float_cmp(integer, float),
+                    reference(integer, float),
+                    "{integer} vs {float:e}"
+                );
+                checks += 1;
+            }
+        }
+        assert!(checks > 100_000, "{checks}");
+    }
+
     #[test]
     fn python_comparison_separates_nan_from_unknown_type_ordering() {
         let ops = [
@@ -1884,7 +2190,7 @@ mod tests {
         let list = serde_json::json!([]);
         let object = serde_json::json!({});
         let numeric = Value::Int(Cow::Borrowed("1"));
-        let text = Value::Text(Cow::Owned(vec![u32::from('c')]));
+        let text = Value::Str(Arc::new(vec![u32::from('c')]));
         for value in [
             Value::Int(Cow::Borrowed("1")),
             Value::Float(1.5, false),
@@ -1932,5 +2238,283 @@ mod tests {
         for op in ops {
             assert_eq!(compare(&Value::Null, &numeric, op).unwrap(), None);
         }
+    }
+
+    /// 一个值在各种用法下可观察的结果：与 `other` 双向的六种比较、按身份的相等、四则运算（含结果、
+    /// 报错与预算用量），以及作为 `in`、LIKE、text_match、几何的输入与作为列表元素时的结果。
+    fn observe(value: &Value<'_>, other: &Value<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        let ops = [
+            Comparison::Equal,
+            Comparison::NotEqual,
+            Comparison::Less,
+            Comparison::LessEqual,
+            Comparison::Greater,
+            Comparison::GreaterEqual,
+        ];
+        let error = |e: EngineError| e.to_string();
+        for op in ops {
+            out.push(format!("{:?}", compare(value, other, op).map_err(error)));
+            out.push(format!("{:?}", compare(other, value, op).map_err(error)));
+        }
+        out.push(format!("{:?}", equal(value, other, true).map_err(error)));
+        for op in ["+", "-", "*", "/"] {
+            for (a, b) in [(value, other), (other, value)] {
+                let mut budget = Budget::new(Limits {
+                    value_bytes: 1 << 12,
+                    int_bits: 256,
+                });
+                let result = outcome(arithmetic(op, a, b, &mut budget));
+                out.push(format!("{op} {result:?} {}", budget.used()));
+            }
+        }
+        out
+    }
+    fn observe_alone(value: &Value<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        let literals = [
+            Literal::Int("1".into()),
+            Literal::Int("-128".into()),
+            Literal::Int("9223372036854775807".into()),
+            Literal::Int("9223372036854775808".into()),
+            Literal::Float(1.0),
+            Literal::Float(-0.0),
+            Literal::String("a".into()),
+            Literal::String("\u{e000}".into()),
+            Literal::String("中".into()),
+            Literal::Bool(true),
+        ];
+        for literal in &literals {
+            out.push(format!(
+                "{:?}",
+                membership(value, [literal]).map_err(|e| e.to_string())
+            ));
+        }
+        out.push(format!(
+            "{:?}",
+            membership(value, &literals).map_err(|e| e.to_string())
+        ));
+        // 缓冲里留着上一行的内容，结果不受影响。
+        let mut scratch = RowScratch {
+            units: vec![7],
+            token: vec![0x61, 0x62],
+            reachable: vec![true; 3],
+            next: vec![true; 5],
+            points: Vec::new(),
+        };
+        if let Ok(Atom::Text(text)) = value.atom() {
+            for pattern in ["", "%", "a%", "_", "%\u{e000}", "中_", "%a%b%", "%\n"] {
+                let pattern = LikePattern::new(pattern);
+                out.push(format!(
+                    "like {}",
+                    pattern.matches(
+                        text.units_in(&mut scratch.units),
+                        true,
+                        (&mut scratch.reachable, &mut scratch.next)
+                    )
+                ));
+            }
+            for query in [
+                "a 中 b",
+                "😀 é",
+                (0..20)
+                    .map(|i| format!("w{i} "))
+                    .collect::<String>()
+                    .as_str(),
+            ] {
+                let query = crate::analyzer::TextQuery::new(query);
+                out.push(format!(
+                    "match {}",
+                    query.matches(text.units_in(&mut scratch.units), &mut scratch.token)
+                ));
+            }
+            out.push(format!("str {:?} len {}", text.as_str(), text.len()));
+        }
+        let mut budget = Budget::new(num::LIMITS);
+        let shared = Shared::new(value.clone(), &mut budget)
+            .map(|item| render(Value::List(Arc::new(vec![item]))));
+        out.push(format!(
+            "shared {:?} {}",
+            shared.map_err(|e| e.to_string()),
+            budget.used()
+        ));
+        out
+    }
+
+    /// `text` 写成含转义的 JSON 字符串原文（不含开引号、含闭引号）：偶数位的字符写成 `\uXXXX`（码位超出
+    /// BMP 的写成代理对），其余照写，引号、反斜杠与控制字符总是转义。
+    fn json_escaped(text: &str) -> String {
+        let mut out = String::new();
+        for (i, ch) in text.chars().enumerate() {
+            if i % 2 == 0 || matches!(ch, '"' | '\\') || u32::from(ch) < 0x20 {
+                let mut units = [0u16; 2];
+                for unit in ch.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// 两种表示可以互换：整数的十进制文本与 `Integer::Small`、含转义的 JSON 字符串原文与借用的 `&str`，
+    /// 在所有用法下结果、报错与预算用量都相同。新表示经 `column_value` 与 `unsigned` 得到，与求值时相同。
+    #[test]
+    fn integer_and_text_representations_are_interchangeable() {
+        let mut rng = Rng(0x0046_0002);
+        let mut ints = vec![
+            0,
+            1,
+            -1,
+            127,
+            -128,
+            32767,
+            -32768,
+            i64::from(i32::MAX),
+            i64::from(i32::MIN),
+            i64::MAX,
+            i64::MIN,
+            1 << 53,
+            (1 << 53) + 1,
+            -(1 << 53) - 1,
+            3,
+            2,
+        ];
+        ints.extend((0..150).map(|_| rng.below(u64::MAX) as i64));
+        ints.extend((0..50).map(|_| rng.below(2000) as i64 - 1000));
+        const ALPHABET: [&str; 16] = [
+            "a",
+            "b",
+            "A",
+            "w1",
+            "%",
+            "_",
+            "\n",
+            " ",
+            "中",
+            "é",
+            "😀",
+            "\u{fffd}",
+            "\u{e000}",
+            "\u{ffff}",
+            "\u{10ffff}",
+            "\u{7f}",
+        ];
+        let mut texts: Vec<String> = vec![String::new(), "a".into(), "\u{e000}".into()];
+        texts.extend((0..200).map(|_| {
+            (0..rng.below(5))
+                .map(|_| *rng.pick(&ALPHABET))
+                .collect::<String>()
+        }));
+        let int64 = ColumnData::Int64(ints.clone());
+        let int8 = ColumnData::Int8(vec![i8::MIN, i8::MAX, 0]);
+        let int16 = ColumnData::Int16(vec![i16::MIN, i16::MAX, 0]);
+        let int32 = ColumnData::Int32(vec![i32::MIN, i32::MAX, 0]);
+        let varchar = ColumnData::VarChar(texts.clone());
+        let escaped: Vec<String> = texts.iter().map(|text| json_escaped(text)).collect();
+        // (改前的表示, 现在的表示)
+        let mut pairs: Vec<(Value<'_>, Value<'_>)> = Vec::new();
+        for (i, v) in ints.iter().enumerate() {
+            pairs.push((
+                Value::Int(Cow::Owned(v.to_string())),
+                column_value(&int64, i).unwrap(),
+            ));
+        }
+        for (column, values) in [
+            (&int8, [i8::MIN.into(), i8::MAX.into(), 0]),
+            (&int16, [i16::MIN.into(), i16::MAX.into(), 0]),
+            (&int32, [i32::MIN.into(), i32::MAX.into(), 0]),
+        ] {
+            for (i, v) in values.iter().enumerate() {
+                let v: i64 = *v;
+                pairs.push((
+                    Value::Int(Cow::Owned(v.to_string())),
+                    column_value(column, i).unwrap(),
+                ));
+            }
+        }
+        for u in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            pairs.push((Value::Int(Cow::Owned(u.to_string())), unsigned(u)));
+        }
+        // 文本：含转义的 JSON 字符串借用原文，与借用的 UTF-8 文本互换。
+        for (i, raw) in escaped.iter().enumerate() {
+            pairs.push((Value::Escaped(raw), column_value(&varchar, i).unwrap()));
+        }
+        for (old, new) in &pairs {
+            assert!(!matches!(new, Value::Int(_)) || matches!(old, Value::Int(t) if t.len() >= 19));
+        }
+        let units = |text: &str| -> Vec<u32> { text.chars().map(u32::from).collect() };
+        let doc = decode(&units("[1, \"a\", 2.5, [3]]")).unwrap().unwrap();
+        let root = doc.root;
+        let others = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(Cow::Borrowed("0")),
+            Value::Int(Cow::Borrowed("-0")),
+            Value::Int(Cow::Borrowed("9223372036854775808")),
+            Value::Int(Cow::Borrowed("-9223372036854775809")),
+            Value::Int(Cow::Borrowed("1000000000000000000000000000000")),
+            Value::Integer(Integer::literal("-1000000000000000000000000000000").unwrap()),
+            Value::Integer(Integer::Small(2)),
+            Value::Float(0.0, false),
+            Value::Float(-0.0, false),
+            Value::Float(1.5, false),
+            Value::Float(-127.5, false),
+            Value::Float(f64::NAN, true),
+            Value::Float(f64::NAN, false),
+            Value::Float(f64::INFINITY, false),
+            Value::Float(f64::NEG_INFINITY, false),
+            Value::Float(9_223_372_036_854_775_808.0, false),
+            Value::Float(-9_223_372_036_854_775_808.0, false),
+            Value::Float(9_007_199_254_740_992.0, false),
+            Value::Float(1e300, false),
+            Value::Escaped("\\ud800\""),
+            Value::Escaped("a\\udfff\""),
+            Value::Escaped("\\ufffd\""),
+            Value::Escaped("\\u0061\""),
+            Value::Escaped("\\ud83d\\ude00\\n\""),
+            Value::Str(Arc::new(vec![0xd800])),
+            Value::Utf8("a"),
+            Value::Utf8("\u{e000}"),
+            Value::Utf8(""),
+            Value::Str(Arc::new(units("ab"))),
+            Value::Decoded(doc, root),
+            Value::List(Arc::new(vec![Shared::Integer(Integer::Small(1))])),
+        ];
+        let mut checks = 0;
+        for (old, new) in &pairs {
+            assert_eq!(
+                observe_alone(old),
+                observe_alone(new),
+                "{}",
+                render(old.clone())
+            );
+            for other in &others {
+                assert_eq!(
+                    observe(old, other),
+                    observe(new, other),
+                    "{} vs {}",
+                    render(old.clone()),
+                    render(other.clone())
+                );
+                checks += 1;
+            }
+            // 两侧都换成新表示（UTF-8 对 UTF-8 按字节、Small 对 Small）。
+            for _ in 0..20 {
+                let (other_old, other_new) = rng.pick(&pairs);
+                assert_eq!(
+                    observe(old, other_old),
+                    observe(new, other_new),
+                    "{} vs {}",
+                    render(old.clone()),
+                    render(other_old.clone())
+                );
+                checks += 1;
+            }
+        }
+        assert!(checks > 20_000, "{checks}");
     }
 }

@@ -1,4 +1,5 @@
 //! S1 先绑定 schema，再按列遍历已发布的有效位；不在读取时重新判定主键版本。
+use super::dynamic::{ColumnRef, ColumnSet, Strings};
 use super::parser::{self, Ast, Kind, Literal};
 use crate::data::ColumnData;
 use crate::error::{EngineError, Result, py_repr, py_repr_list};
@@ -605,7 +606,7 @@ impl Predicate {
         self.evaluate_columns(columns, live)
     }
 
-    pub(super) fn evaluate_columns<C: std::ops::Index<usize, Output = ColumnData> + ?Sized>(
+    pub(super) fn evaluate_columns<C: ColumnSet + ?Sized>(
         &self,
         columns: &C,
         live: &SourceBits,
@@ -642,7 +643,7 @@ impl Predicate {
                         _ => return Err(unsupported()),
                     };
                     compare_column(
-                        &columns[column],
+                        columns.column(column),
                         constant.ok_or_else(unsupported)?,
                         op,
                         live,
@@ -657,8 +658,8 @@ impl Predicate {
                         validate_literal(&Operand::Literal(lit.clone()))?;
                     }
                     let float = if matches!(
-                        columns[*column].values(),
-                        ColumnData::Float(_) | ColumnData::Double(_)
+                        columns.column(*column).data(),
+                        Some(ColumnData::Float(_) | ColumnData::Double(_))
                     ) || values.iter().any(|l| matches!(l, Literal::Float(_)))
                     {
                         64
@@ -671,7 +672,7 @@ impl Predicate {
                     // 往返校验，x86_64 则判为截断。这里按截断处理，越界浮点数（包括 float(i64::MAX - 1)）
                     // 不能命中、更不能删除另一个整数；差异见 0006「与 3.x 的差异」。
                     let integer_set = float != 0
-                        && matches!(columns[*column].values(), ColumnData::Int64(_))
+                        && matches!(columns.column(*column).data(), Some(ColumnData::Int64(_)))
                         && values.iter().all(|literal| match literal {
                             Literal::Int(_) => true,
                             Literal::Float(v) => {
@@ -712,8 +713,8 @@ impl Predicate {
                     // 主键列（不可为空、不需转换）按排序后的键二分查找，与哈希集合判定相同；
                     // `out` 始终是 `live` 的子集。
                     if lookup_precision == 0 {
-                        match &columns[*column] {
-                            ColumnData::Int64(values) => {
+                        match columns.column(*column) {
+                            ColumnRef::Data(ColumnData::Int64(values)) => {
                                 let mut keys: Vec<i64> = set
                                     .iter()
                                     .filter_map(|key| match key {
@@ -727,27 +728,31 @@ impl Predicate {
                                 });
                                 continue;
                             }
-                            ColumnData::VarChar(values) => {
-                                let mut keys: Vec<&str> = set
-                                    .iter()
-                                    .filter_map(|key| match key {
-                                        ScalarKey::String(value) => Some(*value),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                keys.sort_unstable();
-                                out.intersect_matching(live, |row| {
-                                    keys.binary_search(&values[row].as_str()).is_ok()
-                                });
-                                continue;
+                            column => {
+                                // 不可为空的字符串列：VARCHAR 原列或没有空值的借用字符串列。
+                                if column.validity().is_none()
+                                    && let Some(values) = column.strings()
+                                {
+                                    let mut keys: Vec<&str> = set
+                                        .iter()
+                                        .filter_map(|key| match key {
+                                            ScalarKey::String(value) => Some(*value),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    keys.sort_unstable();
+                                    out.intersect_matching(live, |row| {
+                                        keys.binary_search(&values.get(row)).is_ok()
+                                    });
+                                    continue;
+                                }
                             }
-                            _ => {}
                         }
                     }
                     let column_operand = Operand::Column(*column);
                     for row in 0..live.len {
                         if live.get(row) {
-                            if columns[*column].is_null(row) {
+                            if columns.column(*column).is_null(row) {
                                 out.set(row, false);
                                 continue;
                             }
@@ -795,21 +800,18 @@ pub(super) fn validate_literal(op: &Operand) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn operand_precision<C: std::ops::Index<usize, Output = ColumnData> + ?Sized>(
-    op: &Operand,
-    columns: &C,
-) -> u8 {
+pub(super) fn operand_precision<C: ColumnSet + ?Sized>(op: &Operand, columns: &C) -> u8 {
     match op {
         Operand::Literal(Literal::Float(_)) => 64,
-        Operand::Column(i) => match columns[*i].values() {
-            ColumnData::Float(_) => 32,
-            ColumnData::Double(_) => 64,
+        Operand::Column(i) => match columns.column(*i).data() {
+            Some(ColumnData::Float(_)) => 32,
+            Some(ColumnData::Double(_)) => 64,
             _ => 0,
         },
         _ => 0,
     }
 }
-pub(super) fn value<'a, C: std::ops::Index<usize, Output = ColumnData> + ?Sized>(
+pub(super) fn value<'a, C: ColumnSet + ?Sized>(
     op: &'a Operand,
     columns: &'a C,
     row: usize,
@@ -823,17 +825,23 @@ pub(super) fn value<'a, C: std::ops::Index<usize, Output = ColumnData> + ?Sized>
         Operand::Literal(Literal::Float(f)) => Scalar::Float(*f),
         Operand::Literal(Literal::String(s)) => Scalar::String(s),
         Operand::Literal(Literal::Bool(b)) => Scalar::Bool(*b),
-        Operand::Column(i) => match columns[*i].values() {
-            ColumnData::Int8(v) => Scalar::Int(i64::from(v[row])),
-            ColumnData::Int16(v) => Scalar::Int(i64::from(v[row])),
-            ColumnData::Int32(v) => Scalar::Int(i64::from(v[row])),
-            ColumnData::Int64(v) => Scalar::Int(v[row]),
-            ColumnData::Float(v) => Scalar::Float(f64::from(v[row])),
-            ColumnData::Double(v) => Scalar::Float(v[row]),
-            ColumnData::Bool(v) => Scalar::Bool(v[row]),
-            ColumnData::VarChar(v) => Scalar::String(&v[row]),
-            _ => return Err(unsupported()),
-        },
+        Operand::Column(i) => {
+            let column = columns.column(*i);
+            if let Some(strings) = column.strings() {
+                Scalar::String(strings.get(row))
+            } else {
+                match column.data() {
+                    Some(ColumnData::Int8(v)) => Scalar::Int(i64::from(v[row])),
+                    Some(ColumnData::Int16(v)) => Scalar::Int(i64::from(v[row])),
+                    Some(ColumnData::Int32(v)) => Scalar::Int(i64::from(v[row])),
+                    Some(ColumnData::Int64(v)) => Scalar::Int(v[row]),
+                    Some(ColumnData::Float(v)) => Scalar::Float(f64::from(v[row])),
+                    Some(ColumnData::Double(v)) => Scalar::Float(v[row]),
+                    Some(ColumnData::Bool(v)) => Scalar::Bool(v[row]),
+                    _ => return Err(unsupported()),
+                }
+            }
+        }
         _ => return Err(unsupported()),
     };
     if float != 0
@@ -855,19 +863,44 @@ pub(super) fn value<'a, C: std::ops::Index<usize, Output = ColumnData> + ?Sized>
 }
 // 列类型、比较操作与常量在逐行循环之外绑定；浮点安全转换仍检查原来的全部活行。
 fn compare_column(
-    column: &ColumnData,
+    column: ColumnRef<'_>,
     constant: Scalar<'_>,
     op: Comparison,
     live: &SourceBits,
     out: &mut SourceBits,
 ) -> Result<()> {
-    if let ColumnData::Nullable { values, validity } = column {
+    if let Some(validity) = column.validity() {
         let mut valid = live.clone();
         valid.intersect(validity.bits());
-        compare_column(values, constant, op, &valid, out)?;
+        compare_valid(column, constant, op, &valid, out)?;
         out.intersect(&valid);
         return Ok(());
     }
+    compare_valid(column, constant, op, live, out)
+}
+/// 有效位已并入 `live` 之后的比较。
+fn compare_valid(
+    column: ColumnRef<'_>,
+    constant: Scalar<'_>,
+    op: Comparison,
+    live: &SourceBits,
+    out: &mut SourceBits,
+) -> Result<()> {
+    if let Some(strings) = column.strings() {
+        let Scalar::String(constant) = constant else {
+            return Err(unsupported());
+        };
+        match strings {
+            Strings::Owned(values) => {
+                compare_values(values, constant, |v| v.as_str(), op, live, out);
+            }
+            Strings::Borrowed(values) => compare_values(values, constant, |v| *v, op, live, out),
+        }
+        return Ok(());
+    }
+    let Some(column) = column.data() else {
+        return Err(unsupported());
+    };
     macro_rules! integer {
         ($values:expr) => {{
             let values = $values;
@@ -908,12 +941,6 @@ fn compare_column(
                 return Err(unsupported());
             };
             compare_values(values, constant, |v| *v, op, live, out);
-        }
-        ColumnData::VarChar(values) => {
-            let Scalar::String(constant) = constant else {
-                return Err(unsupported());
-            };
-            compare_values(values, constant, |v| v.as_str(), op, live, out);
         }
         _ => return Err(unsupported()),
     }

@@ -38,6 +38,10 @@ impl Budget {
     pub(super) fn reset(&mut self) {
         self.used = 0;
     }
+    #[cfg(test)]
+    pub(super) fn used(&self) -> u64 {
+        self.used
+    }
     pub(super) fn value_error(&self) -> EngineError {
         EngineError::FilterResourceExhausted(format!(
             "filter value exceeds the {}-byte limit",
@@ -436,6 +440,11 @@ pub(super) fn int_float_order(i: IntRef<'_>, float: f64) -> Option<Ordering> {
             Some((**v).cmp(&float_floor(float)))
         }
     }
+}
+
+/// 放不进 i128 的整数文本与有限 double 的 floor（绝对值至少 2^127）比较。
+pub(super) fn big_float_order(text: &str, floor: f64) -> Ordering {
+    text_big_order(text, &float_floor(floor))
 }
 
 /// 有限 double 的 floor，精确转成整数。
