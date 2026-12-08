@@ -2673,22 +2673,25 @@ fn staged_masks(
             &locations[leaf.source][leaf.rows.clone()],
         )
     };
-    compute.for_each(&mut leaves, |leaf| {
-        let (chunks, locations) = leaf_chunks(leaf);
-        let meta: Vec<_> = locations
-            .iter()
-            .map(|&(i, row)| chunks[i].meta.as_ref().map(|m| &m[row]))
-            .collect();
-        leaf.values = keys
-            .iter()
-            .map(|key| crate::filter::key_values(&meta, key))
-            .collect();
-        leaf.scans = leaf
-            .values
-            .iter()
-            .map(|values| crate::filter::KeyScan::scan(values))
-            .collect();
-    });
+    // 键集为空（Python 路线的树）时没有要收集与推断的取值，各叶子的 `values` 与 `scans` 保持为空。
+    if !keys.is_empty() {
+        compute.for_each(&mut leaves, |leaf| {
+            let (chunks, locations) = leaf_chunks(leaf);
+            let meta: Vec<_> = locations
+                .iter()
+                .map(|&(i, row)| chunks[i].meta.as_ref().map(|m| &m[row]))
+                .collect();
+            leaf.values = keys
+                .iter()
+                .map(|key| crate::filter::key_values(&meta, key))
+                .collect();
+            leaf.scans = leaf
+                .values
+                .iter()
+                .map(|values| crate::filter::KeyScan::scan(values))
+                .collect();
+        });
+    }
     // 推断依赖整个源的行序（顶层停止、对象字段的首次出现顺序），逐源按段序合并。
     let mut types: Vec<Vec<crate::filter::KeyType>> = Vec::with_capacity(sources.len());
     let mut merged: Vec<Option<crate::filter::KeyScan>> = Vec::new();
@@ -2711,12 +2714,19 @@ fn staged_masks(
     if current.is_some() {
         types.push(resolve_scans(&mut merged));
     }
-    compute.for_each(&mut leaves, |leaf| {
-        let (chunks, locations) = leaf_chunks(leaf);
-        let rows = dynamic_rows(chunks, locations);
-        leaf.staged = predicate.evaluate_segment(&rows, &types[leaf.source], &leaf.values);
-        leaf.values = Vec::new();
-    });
+    if predicate.python_backend() {
+        // 见 `python_backend`：各段直接判回退 Python，不取列、不求值。
+        for leaf in &mut leaves {
+            leaf.staged = crate::filter::Staged::Python;
+        }
+    } else {
+        compute.for_each(&mut leaves, |leaf| {
+            let (chunks, locations) = leaf_chunks(leaf);
+            let rows = dynamic_rows(chunks, locations);
+            leaf.staged = predicate.evaluate_segment(&rows, &types[leaf.source], &leaf.values);
+            leaf.values = Vec::new();
+        });
+    }
     // 叶子按源连续排列，每个源至少一个叶子（零存活源不进计划）。
     let verdicts: Vec<Verdict> = leaves
         .chunk_by(|a, b| a.source == b.source)

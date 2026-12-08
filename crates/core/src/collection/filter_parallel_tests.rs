@@ -299,21 +299,44 @@ fn errors_keep_the_serial_source_order() {
     }
 }
 
-/// 引用 JSON 列路径的树走 Python 路线，不能逐块求值，整源也不分相：不走批量入口，直接由串行路径求值。
+/// 引用 JSON 列路径的树走 Python 路线，不能逐块求值；整源分相（0046 第 3 步），键集为空，Python 一相并行
+/// 求值，与串行逐位相同。
 #[test]
-fn trees_over_json_do_not_enter_leaves() {
+fn trees_over_json_are_staged_without_keys() {
     let mut schema = random_schema();
     schema
         .fields
         .push(crate::schema::FieldSchema::new("j", DataType::Json));
     let parsed = ParsedFilter::parse("d > 0.5 or j[\"k\"] == 1").unwrap();
     let p = Predicate::from_parsed(&parsed, &schema).unwrap();
-    assert!(p.requires_source_rows() && !p.chunk_local());
-    let mut chunks = int64_source(0, &[(&[1, 2], &[true, true]), (&[3], &[true])]);
+    assert!(p.requires_source_rows() && !p.chunk_local() && p.python_backend());
+    assert_eq!(p.staged_keys(), Some(Vec::new()));
+    let mut chunks = int64_source(0, &[(&[0, 0], &[true, true]), (&[BAD], &[true])]);
+    for (chunk, texts) in chunks
+        .iter_mut()
+        .zip([&[r#"{"k":1}"#, r#"{"k":2}"#][..], &[r#"[1]"#][..]])
+    {
+        Arc::get_mut(&mut chunk.data)
+            .unwrap()
+            .columns
+            .push(ColumnData::Json(
+                texts.iter().map(|t| t.as_bytes().to_vec()).collect(),
+            ));
+    }
+    let serial = outcome(&filter_chunks(&chunks, &p, Filtering::Serial));
+    // Python 语义下整数与浮点精确比较，`d` 列的 2^53 + 1 不报错。
+    assert_eq!(
+        serial,
+        Ok(vec![
+            SourceBits::from_live(&[true, false]),
+            SourceBits::from_live(&[true]),
+        ])
+    );
     assert!(matches!(
         filter_parallel(&mut chunks, &p, &compute(2), MIN),
-        Batch::NotTried
+        Batch::Adopted
     ));
+    assert_eq!(outcome(&Ok(chunks)), serial);
 }
 
 #[test]
@@ -1401,5 +1424,583 @@ fn a_conversion_fallback_precedes_evaluation_errors_of_other_segments() {
     );
     for grain in [MIN, one_leaf()] {
         assert_batch(&chunks, &p, grain, true, "conversion before evaluation");
+    }
+}
+
+/// [`random_schema`] 之后追加 JSON 字段 `j`、ARRAY<INT64> 字段 `arr` 与可分词匹配的 VARCHAR 字段 `t`，都可空。
+fn python_schema(dynamic: bool) -> CollectionSchema {
+    let nullable = |mut field: FieldSchema| {
+        field.nullable = true;
+        field
+    };
+    let mut arr = FieldSchema::new("arr", DataType::Array);
+    arr.element_type = Some(DataType::Int64);
+    arr.max_capacity = Some(4);
+    let mut t = FieldSchema::new("t", DataType::VarChar);
+    t.max_length = Some(32);
+    t.enable_analyzer = true;
+    t.enable_match = true;
+    let mut schema = random_schema();
+    schema.enable_dynamic_field = dynamic;
+    schema.fields.extend([
+        nullable(FieldSchema::new("j", DataType::Json)),
+        nullable(arr),
+        nullable(t),
+    ]);
+    schema
+}
+
+/// `n` 层嵌套的列表，最内层是 1。
+fn deep_list(n: usize) -> String {
+    format!("{}1{}", "[".repeat(n), "]".repeat(n))
+}
+
+/// 干净的 JSON 字段取值：重复键、转义、宽整数、顶层非对象、再解码一层的字符串、无效文本（取值为 None）。
+const JSON_TEXTS: [&str; 11] = [
+    r#"{"k":1,"a":{"b":2},"l":[1,2],"s":"abc"}"#,
+    r#"{"k":2.5,"l":[3,"x"],"s":"a"}"#,
+    r#"{"k":"x","a":{"b":"y"},"l":[[1],2]}"#,
+    r#"{"k":-1,"l":[]}"#,
+    r#"{"k":1,"k":3,"s":"aé"}"#,
+    r#"{"k":9223372036854775808,"a":{"b":1.5}}"#,
+    "[1,2,3]",
+    r#""abc""#,
+    r#""{\"k\":1}""#,
+    "null",
+    "{bad",
+];
+
+/// 逐行报错的 JSON 字段取值：超出深度上限、无效 UTF-8；另有一种取值类型异常、不报错。
+fn dirty_json(rng: &mut Rng) -> Vec<u8> {
+    match rng.below(3) {
+        0 => br#"{"k":[1],"l":[1]}"#.to_vec(),
+        1 => deep_list(9998).into_bytes(),
+        _ => b"{\"k\":\"\xff\"}".to_vec(),
+    }
+}
+
+/// 给每个块追加 [`python_schema`] 的三列。少数源混入逐行报错的 JSON 取值，多数源干净。
+fn with_python_columns(rng: &mut Rng, chunks: Vec<Chunk>) -> Vec<Chunk> {
+    let schema = python_schema(false);
+    let arr = schema.fields.iter().find(|f| f.name == "arr").unwrap();
+    let mut odds = std::collections::HashMap::new();
+    chunks
+        .into_iter()
+        .map(|mut chunk| {
+            let odd = *odds.entry(chunk.source).or_insert_with(|| {
+                if rng.below(4) == 0 {
+                    *rng.pick(&[40, 200])
+                } else {
+                    0
+                }
+            });
+            let n = chunk.live.len;
+            let mut texts = Vec::with_capacity(n);
+            let mut valid = Vec::with_capacity(n);
+            for _ in 0..n {
+                valid.push(rng.below(6) != 0);
+                texts.push(if odd > 0 && rng.below(odd) == 0 {
+                    dirty_json(rng)
+                } else {
+                    rng.pick(&JSON_TEXTS).as_bytes().to_vec()
+                });
+            }
+            let arrays = crate::data::InputValues::Array(
+                (0..n)
+                    .map(|_| {
+                        (rng.below(6) != 0).then(|| {
+                            crate::data::InputValues::Int(
+                                (0..rng.below(5))
+                                    .map(|_| *rng.pick(&[1, 2, 3, -1]))
+                                    .collect(),
+                            )
+                        })
+                    })
+                    .collect(),
+            );
+            let words = ["foo bar", "baz", "", "Foo qux", "bar baz foo", "qux"];
+            let text_valid: Vec<bool> = (0..n).map(|_| rng.below(5) != 0).collect();
+            let text = (0..n).map(|_| rng.pick(&words).to_string()).collect();
+            let columns = &mut Arc::get_mut(&mut chunk.data).unwrap().columns;
+            columns.push(ColumnData::Json(texts).with_validity(&valid));
+            columns.push(crate::data::array::convert(arr, &arrays).unwrap());
+            columns.push(ColumnData::VarChar(text).with_validity(&text_valid));
+            chunk
+        })
+        .collect()
+}
+
+/// Python 路线的叶子：JSON 字段路径、`json_contains`、数组函数、算术、LIKE。
+fn python_leaf(rng: &mut Rng) -> String {
+    let op = *rng.pick(&["==", "!=", "<", ">="]);
+    match rng.below(13) {
+        0 => format!(
+            "j[\"k\"] {op} {}",
+            rng.pick(&["1", "2.5", "\"x\"", "-1", "9223372036854775808"])
+        ),
+        1 => "j[\"a\"][\"b\"] > 1".into(),
+        2 => "j[\"l\"][0] == 1".into(),
+        3 => format!(
+            "json_contains(j[\"l\"], {})",
+            rng.pick(&["1", "\"x\"", "[1]"])
+        ),
+        4 => "json_contains_any(j[\"l\"], [3, 2])".into(),
+        5 => format!("array_contains(arr, {})", rng.pick(&["1", "2", "3"])),
+        6 => "array_contains_all(arr, [1, 2])".into(),
+        7 => format!("array_length(arr) {op} 1"),
+        8 => "arr[0] == 1".into(),
+        9 => "j[\"k\"] + 1 > 1".into(),
+        10 => "j[\"l\"][1] == \"x\"".into(),
+        11 => "j[\"s\"] like \"a%\"".into(),
+        _ => "json_contains(j, 1)".into(),
+    }
+}
+
+fn text_leaf(rng: &mut Rng) -> String {
+    format!(
+        "text_match(t, \"{}\")",
+        rng.pick(&["foo", "bar baz", "qux", "nothing"])
+    )
+}
+
+/// Python 路线的树与含 text_match 的树（列式一相判回退）；与之组合的操作数在列式一相可能先报错（`d` 列的
+/// 2^53 + 1 与浮点比较）或推断回退（动态键）。
+fn python_expr(rng: &mut Rng, dynamic: bool) -> String {
+    let other = |rng: &mut Rng| {
+        if dynamic && rng.below(2) == 0 {
+            dynamic_term(rng, false)
+        } else {
+            boolean(rng, 1)
+        }
+    };
+    match rng.below(7) {
+        0 => python_leaf(rng),
+        1 => format!("{} or {}", python_leaf(rng), other(rng)),
+        2 => {
+            let second = if rng.below(2) == 0 {
+                text_leaf(rng)
+            } else {
+                python_leaf(rng)
+            };
+            format!(
+                "({} and {second}) or not ({})",
+                python_leaf(rng),
+                other(rng)
+            )
+        }
+        3 => text_leaf(rng),
+        4 => format!("{} and {}", other(rng), text_leaf(rng)),
+        5 => format!("not ({} or {})", text_leaf(rng), other(rng)),
+        _ => format!("{} or ({} and {})", other(rng), text_leaf(rng), other(rng)),
+    }
+}
+
+#[derive(Default, Debug)]
+struct PythonSeen {
+    adopted_python: usize,
+    adopted_text: usize,
+    not_tried: usize,
+    failed_ok: usize,
+    failed_err_python: usize,
+    failed_err_text: usize,
+    rejected: usize,
+}
+
+/// 0046 第 3 步：Python 路线的树（键集为空，直接进 Python 一相）与含 text_match 的树（保留列式一相）分相
+/// 并行。判据同 0045：串行报错时并行必须失败；采用时位图逐位相同；Python 路线的树串行不报错时不得失败。
+#[test]
+fn staged_filter_matches_serial_on_python_and_text_match_trees() {
+    let schemas = [python_schema(false), python_schema(true)];
+    let computes: Vec<Compute> = [1, 2, 3, 16].into_iter().map(compute).collect();
+    let mut rng = Rng(0x0046_0003_5eed_0001);
+    let mut seen = PythonSeen::default();
+    for round in 0..4_000 {
+        let dynamic = rng.below(2) == 0;
+        let expr = python_expr(&mut rng, dynamic);
+        let predicate = ParsedFilter::parse(&expr)
+            .and_then(|parsed| Predicate::from_parsed(&parsed, &schemas[usize::from(dynamic)]));
+        let Ok(predicate) = predicate else {
+            seen.rejected += 1;
+            continue;
+        };
+        let text = !predicate.python_backend();
+        assert!(
+            predicate.staged_keys().is_some() && !predicate.chunk_local(),
+            "round {round}: {expr}"
+        );
+        // 同时含 JSON 路径与 text_match 的树走 Python 路线，text_match 在 Python 一相逐行求值。
+        assert!(
+            !text || expr.contains("text_match"),
+            "round {round}: {expr}"
+        );
+        let chunks = if dynamic {
+            dynamic_layout(&mut rng)
+        } else {
+            layout(&mut rng)
+        };
+        let chunks = with_python_columns(&mut rng, chunks);
+        let grain = FilterGrain {
+            leaves_per_thread: *rng.pick(&[1, 2, 64, usize::MAX]),
+            min_leaf_rows: *rng.pick(&[1, 1, 3, 64, 200, 100_000]),
+            min_rows: *rng.pick(&[0, 0, 0, 1, 300]),
+            min_leaves: *rng.pick(&[0, 1, 1, 2, 3]),
+            batch_rows: *rng.pick(&[1, 50, 200, usize::MAX]),
+            max_requests: *rng.pick(&[1, usize::MAX]),
+        };
+        let compute = rng.pick(&computes);
+        let fallbacks_before = crate::filter::PYTHON_FALLBACKS.with(|n| n.get());
+        let serial = outcome(&filter_chunks(&chunks, &predicate, Filtering::Serial));
+        let fallbacks = crate::filter::PYTHON_FALLBACKS.with(|n| n.get()) - fallbacks_before;
+        let parallel = outcome(&filter_chunks(
+            &chunks,
+            &predicate,
+            Filtering::Parallel(compute, grain),
+        ));
+        assert_eq!(
+            parallel,
+            serial,
+            "round {round}: {expr}; grain {grain:?}; threads {}",
+            compute.threads()
+        );
+        let mut scratch = chunks.clone();
+        match filter_parallel(&mut scratch, &predicate, compute, grain) {
+            Batch::Adopted => {
+                assert!(serial.is_ok(), "round {round}: {expr}; grain {grain:?}");
+                assert_eq!(outcome(&Ok(scratch)), serial, "round {round}: {expr}");
+                if text {
+                    seen.adopted_text += 1;
+                } else {
+                    seen.adopted_python += 1;
+                }
+            }
+            Batch::NotTried => seen.not_tried += 1,
+            // 只有含 text_match 的树会有 0045 的保守失败：一段回退、另一段在更后的位置出错。
+            Batch::Failed if serial.is_ok() => {
+                assert!(
+                    text && fallbacks > 0,
+                    "round {round}: {expr}; grain {grain:?}"
+                );
+                seen.failed_ok += 1;
+            }
+            Batch::Failed if text => seen.failed_err_text += 1,
+            Batch::Failed => seen.failed_err_python += 1,
+        }
+    }
+    // 两类树都有采用与报错；含 text_match 的树的保守失败这批语料没有出现（实测 0，上限同 0045 取 20）。被拒的
+    // 只来自 0045 的动态键生成器（`$meta[...] in`、类型不相容的列表）。种子固定，各门槛取实测的约一半，改动
+    // 语料的生成后按新的实测重定。
+    assert!(
+        seen.adopted_python > 450
+            && seen.adopted_text > 650
+            && seen.not_tried > 550
+            && seen.failed_ok < 20
+            && seen.failed_err_python > 140
+            && seen.failed_err_text > 80
+            && seen.rejected < 200,
+        "{seen:?}"
+    );
+}
+
+/// 9996 层的合法文档（深度上限 9997 之内）在计算池线程上求值：校验与定位不递归，片段解码是平面节点，比较
+/// 用工作栈，计算池线程的默认栈够用，结果与串行相同。超出上限的文档两边同样报错。
+#[test]
+fn deep_json_documents_evaluate_on_compute_threads() {
+    let mut schema = random_schema();
+    schema.fields.push(FieldSchema::new("j", DataType::Json));
+    let s = schema.fields.iter().position(|f| f.name == "s").unwrap();
+    let source = |text: &str| {
+        let mut chunks = int64_source(0, &[(&[0], &[true]), (&[0], &[true])]);
+        for chunk in &mut chunks {
+            let columns = &mut Arc::get_mut(&mut chunk.data).unwrap().columns;
+            columns[s] = ColumnData::VarChar(vec![text.to_owned()]);
+            columns.push(ColumnData::Json(vec![text.as_bytes().to_vec()]));
+        }
+        chunks
+    };
+    let valid = source(&deep_list(9996));
+    let too_deep = source(&deep_list(9998));
+    for (expr, chunks, expected) in [
+        ("j[0] == j[0]", &valid, Some(true)),
+        ("json_contains(j, 1)", &valid, Some(false)),
+        ("array_length(j) == 1", &valid, Some(true)),
+        ("j[0] + j[0] != j[0]", &valid, Some(true)),
+        ("s[0] == j[0]", &valid, Some(true)),
+        ("j[0] == 1", &too_deep, None),
+        ("s[0] == 1 or d == 0", &too_deep, None),
+    ] {
+        let p = Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &schema).unwrap();
+        assert!(p.python_backend(), "{expr}");
+        let serial = outcome(&filter_chunks(chunks, &p, Filtering::Serial));
+        match expected {
+            Some(hit) => assert_eq!(serial, Ok(vec![SourceBits::from_live(&[hit]); 2]), "{expr}"),
+            None => assert!(serial.is_err(), "{expr}: {serial:?}"),
+        }
+        for threads in [1, 2] {
+            let compute = compute(threads);
+            let mut scratch = chunks.clone();
+            let batch = filter_parallel(&mut scratch, &p, &compute, MIN);
+            assert_eq!(
+                matches!(batch, Batch::Adopted),
+                expected.is_some(),
+                "{expr}"
+            );
+            if expected.is_some() {
+                assert_eq!(outcome(&Ok(scratch)), serial, "{expr}");
+            }
+            assert_eq!(
+                outcome(&filter_chunks(
+                    chunks,
+                    &p,
+                    Filtering::Parallel(&compute, MIN)
+                )),
+                serial,
+                "{expr}"
+            );
+        }
+    }
+}
+
+/// 生产粒度下 Python 路线的树与含 text_match 的树经公开并行入口分相求值（0046 第 3 步）：都被采用，count /
+/// Query 与串行入口逐项相同；报错的表达式由串行重跑得到相同结果。
+#[cfg(not(feature = "filter-parallel-test"))]
+#[test]
+fn public_parallel_entries_stage_python_trees_at_service_grain() {
+    use crate::data::{InputValues, InsertBatch};
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let mut vector = FieldSchema::new("vec", DataType::FloatVector);
+    vector.dim = Some(8);
+    let mut arr = FieldSchema::new("arr", DataType::Array);
+    arr.element_type = Some(DataType::Int64);
+    arr.max_capacity = Some(8);
+    let mut txt = FieldSchema::new("txt", DataType::VarChar);
+    txt.max_length = Some(64);
+    txt.enable_analyzer = true;
+    txt.enable_match = true;
+    let schema = CollectionSchema {
+        functions: Vec::new(),
+        fields: vec![
+            id,
+            vector,
+            FieldSchema::new("tag", DataType::Int64),
+            FieldSchema::new("j", DataType::Json),
+            arr,
+            txt,
+        ],
+        enable_dynamic_field: true,
+        properties: vec![],
+    };
+    let mut collection = Collection::new("p", schema).unwrap();
+    let mut rng = Rng(0x0046_0003_7a9e_0002);
+    let batch = 1024;
+    let words = ["alpha", "beta", "gamma", "delta", "omega"];
+    for b in 0..40_i64 {
+        let n = batch as usize;
+        let ids: Vec<i64> = (b * batch..(b + 1) * batch).rev().collect();
+        let tags: Vec<i64> = (0..n).map(|_| rng.below(1000) as i64).collect();
+        let docs: Vec<Vec<u8>> = (0..n)
+            .map(|_| {
+                // 一个批里的 `l` 有列表元素：`j["l"][0] + 1` 在这些行上是列表加整数（None），不报错。
+                let first = if b == 21 && rng.below(64) == 0 {
+                    "[1]".to_owned()
+                } else {
+                    rng.below(10).to_string()
+                };
+                format!(
+                    r#"{{"k":{},"c":"c{}","a":{{"b":{}}},"l":[{first},{}]}}"#,
+                    rng.below(1000),
+                    rng.below(20),
+                    rng.below(100),
+                    rng.below(10)
+                )
+                .into_bytes()
+            })
+            .collect();
+        let arrays = InputValues::Array(
+            (0..n)
+                .map(|_| {
+                    Some(InputValues::Int(
+                        (0..1 + rng.below(8))
+                            .map(|_| rng.below(10) as i64)
+                            .collect(),
+                    ))
+                })
+                .collect(),
+        );
+        let texts: Vec<String> = (0..n)
+            .map(|_| format!("{} {}", rng.pick(&words), rng.pick(&words)))
+            .collect();
+        let metas: Vec<Vec<u8>> = (0..n)
+            .map(|_| format!(r#"{{"o":{{"b":{}}}}}"#, rng.below(100)).into_bytes())
+            .collect();
+        collection
+            .insert(InsertBatch {
+                num_rows: n,
+                columns: vec![
+                    ("id".into(), InputValues::Int(ids)),
+                    (
+                        "vec".into(),
+                        InputValues::FloatVector {
+                            dim: 8,
+                            values: vec![0.0; n * 8],
+                        },
+                    ),
+                    ("tag".into(), InputValues::Int(tags)),
+                    ("j".into(), InputValues::Json(docs)),
+                    ("arr".into(), arrays),
+                    ("txt".into(), InputValues::Str(texts)),
+                    (META_FIELD.into(), InputValues::Json(metas)),
+                ],
+            })
+            .unwrap();
+    }
+    collection.load().unwrap();
+    let snapshot = collection.read_snapshot();
+    let compute = compute(3);
+    let adopted = [
+        "j[\"k\"] > 500",
+        "j[\"c\"] == \"c7\"",
+        "j[\"a\"][\"b\"] > 50",
+        "json_contains(j[\"l\"], 3)",
+        "j[\"k\"] > 500 and tag > 700",
+        "$meta[\"o\"][\"b\"] > 50",
+        "array_contains(arr, 3)",
+        "array_length(arr) > 4",
+        "j[\"l\"][0] + 1 > 5",
+        "text_match(txt, \"alpha\")",
+        "tag > 500 and text_match(txt, \"beta gamma\")",
+        "text_match(txt, \"omega\") or o > 50",
+    ];
+    for expr in adopted {
+        let probe =
+            Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &snapshot.schema).unwrap();
+        let mut scratch = snapshot.chunks.clone();
+        assert!(
+            matches!(
+                filter_parallel(&mut scratch, &probe, &compute, FilterGrain::SERVICE),
+                Batch::Adopted
+            ),
+            "{expr}"
+        );
+    }
+    let fields = ["id".to_owned(), "tag".to_owned()];
+    // 超出 int64 的算术按 Python 精确整数求值、不报错；字符串重复超出单行预算（约 80 MB）报错。
+    for expr in adopted.into_iter().chain([
+        "j[\"k\"] + 9223372036854775807 * 2 > 0",
+        "j[\"c\"] * 20000000 == j[\"c\"]",
+    ]) {
+        let parsed = ParsedFilter::parse(expr).unwrap();
+        assert_eq!(
+            snapshot.count_filtered_parsed(&parsed).is_err(),
+            expr.contains("20000000"),
+            "{expr}"
+        );
+        let show = |r: Result<QueryResult>| format!("{r:?}");
+        assert_eq!(
+            format!("{:?}", snapshot.count_filtered_parallel(&parsed, &compute)),
+            format!("{:?}", snapshot.count_filtered_parsed(&parsed)),
+            "{expr}"
+        );
+        for (limit, offset) in [(None, 0), (Some(100), 0), (Some(50), 2000)] {
+            assert_eq!(
+                show(snapshot.query_parallel(&parsed, &fields, limit, offset, &compute)),
+                show(snapshot.query_parsed(&parsed, &fields, limit, offset)),
+                "{expr}"
+            );
+        }
+    }
+}
+
+/// [`python_schema`] 的一个源：一块、全部存活，`d` 列与 JSON 字段 `j`、匹配字段 `t` 按给定值，`arr` 为空列表。
+fn python_source(d: &[i64], j: &[&[u8]], t: &[&str]) -> Vec<Chunk> {
+    let schema = python_schema(false);
+    let arr = schema.fields.iter().find(|f| f.name == "arr").unwrap();
+    let mut chunks = int64_source(0, &[(d, &vec![true; d.len()])]);
+    let columns = &mut Arc::get_mut(&mut chunks[0].data).unwrap().columns;
+    columns.push(ColumnData::Json(j.iter().map(|v| v.to_vec()).collect()));
+    columns.push(
+        crate::data::array::convert(
+            arr,
+            &crate::data::InputValues::Array(
+                (0..d.len())
+                    .map(|_| Some(crate::data::InputValues::Int(Vec::new())))
+                    .collect(),
+            ),
+        )
+        .unwrap(),
+    );
+    columns.push(ColumnData::VarChar(
+        t.iter().map(|s| s.to_string()).collect(),
+    ));
+    chunks
+}
+
+/// 含 text_match 的树保留列式一相：动态键推断为整数而取值超出 int64 时，串行在转换处报溢出，先于求值，也就
+/// 先于 text_match 的回退，分相必须失败；跳过列式一相直接做 Python 求值会按精确整数比较、不报错而被误采用。
+/// 取值都在 int64 内时串行在 text_match 处回退，分相以 Python 一相采用。
+#[test]
+fn text_match_trees_keep_the_columnar_error_order() {
+    use serde_json::json;
+    let schema = python_schema(true);
+    let source = |x: [Value; 2]| -> Vec<Chunk> {
+        let meta = x
+            .iter()
+            .map(|v| [("x".to_owned(), v.clone())].into_iter().collect())
+            .collect();
+        let mut chunks = python_source(&[0, 0], &[b"{}", b"{}"], &["foo", "bar"]);
+        let chunk = chunks.remove(0);
+        vec![with_meta(chunk, meta)]
+    };
+    let wide = source([json!(1), json!(9_223_372_036_854_775_808_u64)]);
+    let narrow = source([json!(1), json!(2)]);
+    for (expr, chunks, expected) in [
+        ("x > 0 and text_match(t, \"foo\")", &wide, None),
+        ("text_match(t, \"foo\") or x > 0", &wide, None),
+        (
+            "x > 1 or text_match(t, \"foo\")",
+            &narrow,
+            Some([true, true]),
+        ),
+        (
+            "text_match(t, \"foo\") and x > 1",
+            &narrow,
+            Some([false, false]),
+        ),
+    ] {
+        let p = Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &schema).unwrap();
+        assert!(
+            !p.python_backend() && p.staged_keys() == Some(vec!["x"]),
+            "{expr}"
+        );
+        let serial = outcome(&filter_chunks(chunks, &p, Filtering::Serial));
+        match expected {
+            Some(hits) => assert_eq!(serial, Ok(vec![SourceBits::from_live(&hits)]), "{expr}"),
+            None => assert!(serial.is_err(), "{expr}: {serial:?}"),
+        }
+        for grain in [MIN, one_leaf()] {
+            assert_batch(chunks, &p, grain, expected.is_some(), expr);
+        }
+    }
+}
+
+/// 含 text_match 的树引用 JSON 字段本身时，列式一相先取列：无效 UTF-8 在取列时报错（串行在回退之前报错），
+/// 分相判取列出错、必须失败。无效的取值放在 `t` 命中的行上，前两个表达式在这一行由 text_match 短路、Python
+/// 求值不读 `j`，所以跳过列式一相或把取列出错当作回退时会被误采用。
+#[test]
+fn text_match_trees_fail_when_columns_cannot_be_read() {
+    let schema = python_schema(false);
+    let chunks = python_source(&[0, 0], &[b"\"x\"", b"\"\xff\""], &["bar", "foo"]);
+    for expr in [
+        "text_match(t, \"foo\") or j == \"x\"",
+        "not text_match(t, \"foo\") and j == \"x\"",
+        "j == \"x\" or text_match(t, \"foo\")",
+    ] {
+        let p = Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &schema).unwrap();
+        assert!(!p.python_backend(), "{expr}");
+        let serial = outcome(&filter_chunks(&chunks, &p, Filtering::Serial));
+        assert!(serial.is_err(), "{expr}: {serial:?}");
+        for grain in [MIN, one_leaf()] {
+            assert_batch(&chunks, &p, grain, false, expr);
+        }
     }
 }

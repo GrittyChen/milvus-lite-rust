@@ -554,21 +554,24 @@ impl Predicate {
     }
 
     /// 整源路线能否分相求值（0045 第 2 步）：能时返回引用的动态键，顺序即 [`Self::evaluate_segment`] 的
-    /// `types` 与 `values` 的顺序。Python 路线的树与含 text_match 的树（列式路线必定回退 Python）不分相。
+    /// `types` 与 `values` 的顺序。需要源内全部行的表达式都能分相（0046 第 3 步）：Python 路线的树不推断
+    /// 类型，键集为空；含 text_match 的树照常收集键，列式一相遇到 text_match 判回退 Python。
     pub(crate) fn staged_keys(&self) -> Option<Vec<&str>> {
         self.field_names.as_ref()?;
         match &self.tree {
-            Some(tree) => {
-                let text_match = tree
-                    .ast
-                    .nodes
-                    .iter()
-                    .any(|node| matches!(node.kind, super::parser::Kind::TextMatch { .. }));
-                (tree.backend != super::tree::Backend::Python && !text_match)
-                    .then(|| super::columns::dynamic_keys(tree).into_iter().collect())
-            }
+            Some(tree) if tree.backend == super::tree::Backend::Python => Some(Vec::new()),
+            Some(tree) => Some(super::columns::dynamic_keys(tree).into_iter().collect()),
             None => Some(super::dynamic::dynamic_keys(self).into_iter().collect()),
         }
+    }
+
+    /// 是否为 Python 路线的树。分相时调用方对这类树的各段直接判回退 Python、不调用 [`Self::evaluate_segment`]：
+    /// 串行对它直接逐行求值，之前没有取列、推断等逐源的检查，没有会先报的错。误调用时列式路线对非 Hybrid
+    /// 的树判出错，只会使请求回串行重跑。
+    pub(crate) fn python_backend(&self) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.backend == super::tree::Backend::Python)
     }
 
     #[cfg(test)]
