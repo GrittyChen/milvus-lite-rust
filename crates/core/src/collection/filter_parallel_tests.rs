@@ -159,6 +159,8 @@ fn parallel_filter_matches_serial_on_random_layouts() {
             min_leaves: *rng.pick(&[0, 1, 1, 2, 3]),
             batch_rows: *rng.pick(&[1, 200, usize::MAX]),
             max_requests: *rng.pick(&[1, usize::MAX]),
+            python_segments_per_thread: *rng.pick(&[1, 16, usize::MAX]),
+            min_python_rows: *rng.pick(&[1, 7, 64, 100_000]),
         };
         let compute = rng.pick(&computes);
         let serial = outcome(&filter_chunks(&chunks, &predicate, Filtering::Serial));
@@ -235,6 +237,8 @@ const MIN: FilterGrain = FilterGrain {
     min_leaves: 1,
     batch_rows: 1,
     max_requests: usize::MAX,
+    python_segments_per_thread: usize::MAX,
+    min_python_rows: 1,
 };
 
 /// 超出 2^53 的整数与浮点字面量比较时报错；`d` 列放这样的值，报错与否就取决于哪些行被求值。
@@ -348,12 +352,19 @@ fn leaf_rows_cap_the_leaves_per_request() {
         min_leaves: 2,
         batch_rows: 1,
         max_requests: usize::MAX,
+        python_segments_per_thread: 16,
+        min_python_rows: 2048,
     };
     assert_eq!(grain.leaf_rows(1_000_000, 16), 31_250);
     assert_eq!(grain.leaf_rows(10_000_000, 16), 312_500);
     assert_eq!(grain.leaf_rows(10_000, 16), 2048);
     assert_eq!(grain.leaf_rows(0, 16), 2048);
     assert_eq!(MIN.leaf_rows(1_000_000, 16), 1);
+    // Python 求值的段数同样随线程数封顶。
+    assert_eq!(grain.python_rows(1_000_000, 16), 3907);
+    assert_eq!(grain.python_rows(10_000_000, 16), 39_063);
+    assert_eq!(grain.python_rows(100_000, 16), 2048);
+    assert_eq!(MIN.python_rows(1_000_000, 16), 1);
 }
 
 /// 打包只取可逐块求值的源中有存活行的块；叶子是相邻、覆盖全部入选块的区间，除最后一个外都达到
@@ -371,6 +382,8 @@ fn leaves_take_live_chunks_of_chunk_local_sources_in_order() {
             min_leaves: 1,
             batch_rows: 1,
             max_requests: usize::MAX,
+            python_segments_per_thread: 1,
+            min_python_rows: 1,
         };
         let threads = *rng.pick(&[1, 2, 3, 16]);
         let plan = plan_leaves(&chunks, chunk_local, grain, threads);
@@ -467,9 +480,11 @@ fn service_grain_is_the_calibrated_one() {
             g.min_rows,
             g.min_leaves,
             g.batch_rows,
-            g.max_requests
+            g.max_requests,
+            g.python_segments_per_thread,
+            g.min_python_rows
         ),
-        (2, 2048, 16384, 2, 1 << 22, 1)
+        (2, 2048, 16384, 2, 1 << 22, 1, 16, 2048)
     );
 }
 
@@ -759,6 +774,8 @@ fn staged_filter_matches_serial_on_random_dynamic_layouts() {
             min_leaves: *rng.pick(&[0, 1, 1, 2, 3]),
             batch_rows: *rng.pick(&[1, 50, 200, usize::MAX]),
             max_requests: *rng.pick(&[1, usize::MAX]),
+            python_segments_per_thread: *rng.pick(&[1, 16, usize::MAX]),
+            min_python_rows: *rng.pick(&[1, 1, 7, 64, 100_000]),
         };
         let compute = rng.pick(&computes);
         let fallbacks_before = crate::filter::PYTHON_FALLBACKS.with(|n| n.get());
@@ -1171,6 +1188,17 @@ fn staged_plan_batches_sources_by_live_rows() {
     assert_eq!(ranges, vec![(0, 10), (2, 30), (3, 5), (4, 100)]);
     assert_eq!(plan.batches, vec![0..2, 2..3, 3..4]);
     assert_eq!(plan.leaf_rows, 1);
+    assert_eq!(plan.python_rows, 1);
+    // Python 段的行数由存活行总数（145）与线程数定：max(3, ⌈145 / (4 × 2)⌉) = 19。
+    let python = FilterGrain {
+        python_segments_per_thread: 2,
+        min_python_rows: 3,
+        ..MIN
+    };
+    assert_eq!(
+        plan_staged(&chunks, &whole, python, 4).unwrap().python_rows,
+        19
+    );
     let one = FilterGrain {
         batch_rows: usize::MAX,
         ..MIN
@@ -1367,7 +1395,8 @@ fn public_parallel_entries_stage_dynamic_fields_at_service_grain() {
 }
 
 /// 并发准入：名额用满时不走批量入口（调用方在自己的线程上串行，结果与串行相同），归还后照常并行。
-/// 按块路线与整源路线共用同一个名额。
+/// 按块路线与整源路线共用同一个名额。串行期间计入计算池的串行过滤数、返回后减回，并行采用时不计入
+/// （0046「按节奏提交」）。
 #[test]
 fn requests_beyond_the_admission_limit_run_serially() {
     use serde_json::json;
@@ -1389,6 +1418,7 @@ fn requests_beyond_the_admission_limit_run_serially() {
             filter_parallel(&mut scratch, p, &compute, grain),
             Batch::NotTried
         ));
+        SERIAL_COUNTED.set(None);
         assert_eq!(
             outcome(&filter_chunks(
                 chunks,
@@ -1397,6 +1427,9 @@ fn requests_beyond_the_admission_limit_run_serially() {
             )),
             serial
         );
+        // 钩子在串行循环内读计数：守卫提前释放（不只是立即丢弃）也会被发现。
+        assert_eq!(SERIAL_COUNTED.get(), Some(1));
+        assert_eq!(compute.serial_filter_count(), 0);
         drop(held);
         ADMISSION_HELD_AT_END.set(false);
         let mut scratch = chunks.clone();
@@ -1406,6 +1439,16 @@ fn requests_beyond_the_admission_limit_run_serially() {
         ));
         assert_eq!(outcome(&Ok(scratch)), serial);
         assert!(ADMISSION_HELD_AT_END.get());
+        SERIAL_COUNTED.set(None);
+        assert_eq!(
+            outcome(&filter_chunks(
+                chunks,
+                p,
+                Filtering::Parallel(&compute, grain)
+            )),
+            serial
+        );
+        assert_eq!(SERIAL_COUNTED.get(), None);
         // 批量入口返回后名额已归还。
         assert!(compute.admit_filter(1).is_some());
     }
@@ -1646,6 +1689,8 @@ fn staged_filter_matches_serial_on_python_and_text_match_trees() {
             min_leaves: *rng.pick(&[0, 1, 1, 2, 3]),
             batch_rows: *rng.pick(&[1, 50, 200, usize::MAX]),
             max_requests: *rng.pick(&[1, usize::MAX]),
+            python_segments_per_thread: *rng.pick(&[1, 16, usize::MAX]),
+            min_python_rows: *rng.pick(&[1, 1, 7, 64, 100_000]),
         };
         let compute = rng.pick(&computes);
         let fallbacks_before = crate::filter::PYTHON_FALLBACKS.with(|n| n.get());
@@ -1933,6 +1978,48 @@ fn python_source(d: &[i64], j: &[&[u8]], t: &[&str]) -> Vec<Chunk> {
         t.iter().map(|s| s.to_string()).collect(),
     ));
     chunks
+}
+
+/// 判 Python 的源按计划的 `python_rows` 另行切段写回，不沿用叶子的切法：10 行、叶子每行一个、Python 段
+/// max(3, ⌈10 / (2 × 1)⌉) = 5 行，写回的是两段，拼起来与串行相同。
+#[test]
+fn python_sources_are_written_back_in_python_segments() {
+    let schema = python_schema(false);
+    let j: Vec<Vec<u8>> = (0..10)
+        .map(|i| format!("{{\"k\": {i}}}").into_bytes())
+        .collect();
+    let j: Vec<&[u8]> = j.iter().map(|v| v.as_slice()).collect();
+    let chunks = python_source(&[0; 10], &j, &["a"; 10]);
+    let predicate =
+        Predicate::from_parsed(&ParsedFilter::parse("j[\"k\"] > 3").unwrap(), &schema).unwrap();
+    assert!(predicate.python_backend());
+    let grain = FilterGrain {
+        python_segments_per_thread: 1,
+        min_python_rows: 3,
+        ..MIN
+    };
+    let compute = compute(2);
+    let whole = source_ranges(&chunks);
+    let plan = plan_staged(&chunks, &whole, grain, compute.threads()).unwrap();
+    assert_eq!((plan.leaf_rows, plan.python_rows), (1, 5));
+    let keys = predicate.staged_keys().unwrap();
+    let (_, masks) =
+        staged_masks(&chunks, &plan.sources, &keys, &predicate, &compute, &plan).unwrap();
+    let ranges: Vec<_> = masks.iter().map(|(s, r, _)| (*s, r.clone())).collect();
+    assert_eq!(ranges, vec![(0, 0..5), (0, 5..10)]);
+    let bits: Vec<bool> = masks
+        .iter()
+        .flat_map(|(_, r, m)| (0..r.len()).map(move |i| m.get(i)))
+        .collect();
+    assert_eq!(bits, (0..10).map(|i| i > 3).collect::<Vec<_>>());
+    assert_eq!(
+        outcome(&filter_chunks(
+            &chunks,
+            &predicate,
+            Filtering::Parallel(&compute, grain)
+        )),
+        outcome(&filter_chunks(&chunks, &predicate, Filtering::Serial))
+    );
 }
 
 /// 含 text_match 的树保留列式一相：动态键推断为整数而取值超出 int64 时，串行在转换处报溢出，先于求值，也就

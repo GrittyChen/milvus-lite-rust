@@ -52,9 +52,11 @@ static COUNTING: Counting = Counting;
 
 /// 串行入口跑全部语料；并行入口在服务粒度（`FilterGrain::SERVICE`）下至少 16384 行才并行，只跑
 /// [`PARALLEL`]：解释器与列式物化两个入口共用，并行独有的是分相的取值与写回，几条路线各取代表即可。
-/// 判据是 N 与 2N 行的计数之差，与行数无关的分配互相抵消，串行行数不必更大。
+/// 判据是 N 与 2N 行的计数之差，与行数无关的分配互相抵消，串行行数不必更大。并行的叶子与 Python 求值
+/// 的段各有行数下限，到了按线程数封顶的规模，个数才不随行数变化：Python 的段在 [`THREADS`] × 16 段 ×
+/// 2048 行处封顶，并行行数取这个值。
 const SERIAL_ROWS: usize = 2048;
-const PARALLEL_ROWS: usize = 16384;
+const PARALLEL_ROWS: usize = THREADS * 16 * 2048;
 const BATCHES: usize = 8;
 const THREADS: usize = 2;
 
