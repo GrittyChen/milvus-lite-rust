@@ -33,6 +33,8 @@ pub(super) struct Tree {
     /// 列式路线、只引用 schema 中的非 JSON 列：每行结果只取决于本行的列值，可以逐块在原列上求值。
     /// 动态字段要按整个源推断类型，JSON 列在整源路径里先转成文本，二者都不满足。
     pub(super) chunk_local: bool,
+    /// `in` 节点的成员键，列式路线第一次求值时建好（[`super::columns::Memberships`]）。
+    pub(super) memberships: super::columns::Memberships,
 }
 
 /// 几何谓词编译期解析好的参数。3.x 每行重新解析字面量；解析是纯函数，结果与只解析一次相同。
@@ -588,12 +590,14 @@ impl Tree {
                 Operand::Literal(_) => true,
                 Operand::Dynamic(_) | Operand::Absent => false,
             });
+        let memberships = super::columns::Memberships::new(ast.nodes.len());
         Ok(Self {
             ast,
             operands,
             names: schema.fields.iter().map(|f| f.name.clone()).collect(),
             backend,
             chunk_local,
+            memberships,
             patterns,
             text_queries,
             geometries,

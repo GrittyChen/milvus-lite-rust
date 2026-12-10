@@ -12,6 +12,7 @@ use crate::error::{EngineError, Result};
 use crate::storage::visibility::SourceBits;
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 enum Failure {
     Kernel(EngineError),
@@ -851,15 +852,8 @@ fn matching(root: &Column<'_>, n: usize) -> ColumnResult<SourceBits> {
     ))
 }
 
-fn in_list(
-    column: &Column<'_>,
-    literals: &[Literal],
-    negate: bool,
-    n: usize,
-) -> ColumnResult<Column<'static>> {
-    if literals.is_empty() {
-        return Ok(booleans(vec![negate; n], all(n)));
-    }
+/// `in` 的字面量校验与按列形状的转换；与行无关。
+fn in_converted(column: &Column<'_>, literals: &[Literal]) -> ColumnResult<Vec<Literal>> {
     for literal in literals {
         eval::validate_literal(&Operand::Literal(literal.clone())).map_err(Failure::Fatal)?;
     }
@@ -885,9 +879,16 @@ fn in_list(
         }
         return Err(kernel("no matching membership kernel"));
     };
-    if column.shape == Shape::Null {
-        return Ok(booleans(vec![negate; n], all(n)));
-    }
+    Ok(converted)
+}
+
+/// `in` 的成员集合，以及是否要先转换列的类型（`Some(位宽)`，0 表示转成整数）；与行无关。
+fn in_set<'a>(
+    column: &Column<'_>,
+    literals: &[Literal],
+    converted: &'a [Literal],
+) -> ColumnResult<(Vec<Scalar<'a>>, Option<u8>)> {
+    let set_float = literals.iter().any(|l| matches!(l, Literal::Float(_)));
     let bits = integer_bits(column.data.column());
     let target_float = if matches!(column.data.column(), ColumnData::Float(_)) {
         32
@@ -896,7 +897,7 @@ fn in_list(
     };
     let mut set = Vec::new();
     let mut cast_column = None;
-    for literal in &converted {
+    for literal in converted {
         let value = match (column.shape, literal) {
             (Shape::Int, Literal::Int(raw)) => {
                 let value = raw.parse::<i64>().map_err(|_| {
@@ -963,17 +964,35 @@ fn in_list(
             }
         }
     }
+    Ok((set, cast_column))
+}
+
+fn in_list(
+    column: &Column<'_>,
+    literals: &[Literal],
+    negate: bool,
+    n: usize,
+) -> ColumnResult<Column<'static>> {
+    if literals.is_empty() {
+        return Ok(booleans(vec![negate; n], all(n)));
+    }
+    let converted = in_converted(column, literals)?;
+    if column.shape == Shape::Null {
+        return Ok(booleans(vec![negate; n], all(n)));
+    }
+    let (set, cast_column) = in_set(column, literals, &converted)?;
     if cast_column.is_none()
         && !column.scalar
-        && let Some(found) = typed_members(column, &set, n)
+        && let Some(found) =
+            Membership::from_set(column, &set).and_then(|keys| keys.lookup(column, negate, n))
     {
-        let values = found
-            .into_iter()
-            .enumerate()
-            .map(|(row, found)| (found && column.valid(row)) != negate)
-            .collect();
-        return Ok(booleans(values, all(n)));
+        return Ok(found);
     }
+    let target_float = if matches!(column.data.column(), ColumnData::Float(_)) {
+        32
+    } else {
+        64
+    };
     let set: std::collections::HashSet<_> = set.into_iter().map(|value| value.key()).collect();
     let mut values = vec![false; n];
     let pair = Pair(column.data.get(), column.data.get());
@@ -1007,78 +1026,246 @@ fn in_list(
     Ok(booleans(values, all(n)))
 }
 
-/// 不需要转换列类型时的成员判定：集合按列的类型排序后二分查找，与按 `ScalarKey` 哈希的结果相同（浮点按位
-/// 比较，区分 ±0 与 NaN 的位型）。不看有效位；类型不在这里的回到逐行路径。
-fn typed_members(column: &Column<'_>, set: &[Scalar<'_>], n: usize) -> Option<Vec<bool>> {
-    fn sorted<T: Ord>(mut keys: Vec<T>) -> Vec<T> {
-        keys.sort_unstable();
-        keys.dedup();
-        keys
-    }
-    let ints = || {
-        sorted(
-            set.iter()
-                .filter_map(|value| match value {
-                    Scalar::Int(value) => Some(*value),
-                    _ => None,
-                })
-                .collect(),
-        )
+/// `in` 节点的求值：槽位里的键与这一列相符时直接查找；否则取出字面量，槽位还空时准备一次，仍用不上时走
+/// [`in_list`]。字面量只在用不上缓存时才取：逐块克隆它们正是要省掉的分配。
+fn in_node(
+    slot: &OnceLock<Option<Membership>>,
+    column: &Column<'_>,
+    literals: impl FnOnce() -> ColumnResult<Vec<Literal>>,
+    negate: bool,
+    n: usize,
+) -> ColumnResult<Column<'static>> {
+    let lookup = |prepared: &Option<Membership>| {
+        prepared
+            .as_ref()
+            .and_then(|keys| keys.lookup(column, negate, n))
     };
-    let floats = || {
-        sorted(
-            set.iter()
-                .filter_map(|value| match value {
-                    Scalar::Float(value) => Some(value.to_bits()),
-                    _ => None,
-                })
-                .collect(),
-        )
-    };
-    macro_rules! lookup {
-        ($keys:expr, $values:expr, $key:expr) => {{
-            let (keys, values) = ($keys, $values);
-            (0..n)
-                .map(|row| keys.binary_search(&$key(&values[row])).is_ok())
-                .collect()
-        }};
+    if let Some(found) = slot.get().and_then(lookup) {
+        return Ok(found);
     }
-    Some(match column.data.column().values() {
-        ColumnData::Int8(values) => lookup!(ints(), values, |v: &i8| i64::from(*v)),
-        ColumnData::Int16(values) => lookup!(ints(), values, |v: &i16| i64::from(*v)),
-        ColumnData::Int32(values) => lookup!(ints(), values, |v: &i32| i64::from(*v)),
-        ColumnData::Int64(values) => lookup!(ints(), values, |v: &i64| *v),
-        ColumnData::Float(values) => {
-            lookup!(floats(), values, |v: &f32| f64::from(*v).to_bits())
+    let literals = literals()?;
+    if slot.get().is_none() && keyed(column, &literals) {
+        let prepared = Membership::prepare(column, &literals)?;
+        if let Some(found) = lookup(slot.get_or_init(|| prepared)) {
+            return Ok(found);
         }
-        ColumnData::Double(values) => lookup!(floats(), values, |v: &f64| v.to_bits()),
-        ColumnData::VarChar(_) => {
-            let values = column.data.get().strings()?;
-            let keys = sorted(
+    }
+    in_list(column, &literals, negate, n)
+}
+
+/// 每个 `in` 节点一格的成员键缓存：键只取决于字面量与列的存储类型和形状，与块无关。第一次用到时算好、之后
+/// 只读，按块路线的各个叶子共用（逐块重做这些转换与分配，在节奏提交下会放大为分配器的锁争用）。准备出错不
+/// 缓存，照旧在每次求值时报出。
+pub(super) struct Memberships(Vec<OnceLock<Option<Membership>>>);
+impl std::fmt::Debug for Memberships {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Memberships")
+    }
+}
+impl Memberships {
+    pub(super) fn new(nodes: usize) -> Self {
+        Self((0..nodes).map(|_| OnceLock::new()).collect())
+    }
+}
+
+/// 不转换列类型的成员判定所用的键。记下建键时列的存储类型与形状：同一节点在不同的源上可能遇到不同的列
+/// （动态字段按源推断形状），不一致时不用，回到 [`in_list`]。
+pub(super) struct Membership {
+    kind: StorageKind,
+    shape: Shape,
+    keys: MembershipKeys,
+}
+/// 列的存储类型，决定成员集合的转换（整数位宽、float32 精度）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageKind {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Float,
+    Double,
+    VarChar,
+    Bool,
+}
+/// 整数键的取值跨度小于它时用位图查找，否则二分查找。
+const INT_BITMAP_SPAN: u64 = 1 << 16;
+/// 与按 `ScalarKey` 哈希的结果相同：浮点按位比较，区分 ±0 与 NaN 的位型。
+enum MembershipKeys {
+    IntBits { min: i64, span: u64, bits: Vec<u64> },
+    Ints(Vec<i64>),
+    Floats(Vec<u64>),
+    Strings(Vec<String>),
+    Bools(Vec<bool>),
+}
+fn storage_kind(column: &Column<'_>) -> Option<StorageKind> {
+    Some(match column.data.column().values() {
+        ColumnData::Int8(_) => StorageKind::Int8,
+        ColumnData::Int16(_) => StorageKind::Int16,
+        ColumnData::Int32(_) => StorageKind::Int32,
+        ColumnData::Int64(_) => StorageKind::Int64,
+        ColumnData::Float(_) => StorageKind::Float,
+        ColumnData::Double(_) => StorageKind::Double,
+        ColumnData::VarChar(_) => StorageKind::VarChar,
+        ColumnData::Bool(_) => StorageKind::Bool,
+        _ => return None,
+    })
+}
+/// [`in_list`] 在这些列上不查成员键。它们是这一列自身的情形，不说明同一节点的其他列，不据此占用槽位。
+fn keyed(column: &Column<'_>, literals: &[Literal]) -> bool {
+    !column.scalar && !literals.is_empty() && column.shape != Shape::Null
+}
+impl Membership {
+    /// 与 [`in_list`] 走同一段与行无关的准备；需要转换列类型、或列不能按类型查找时为 `None`。
+    fn prepare(column: &Column<'_>, literals: &[Literal]) -> ColumnResult<Option<Self>> {
+        if !keyed(column, literals) {
+            return Ok(None);
+        }
+        let converted = in_converted(column, literals)?;
+        let (set, cast_column) = in_set(column, literals, &converted)?;
+        Ok(if cast_column.is_some() {
+            None
+        } else {
+            Self::from_set(column, &set)
+        })
+    }
+    /// `set` 须是不转换列类型时 [`in_set`] 给出的集合。
+    fn from_set(column: &Column<'_>, set: &[Scalar<'_>]) -> Option<Self> {
+        fn sorted<T: Ord>(mut keys: Vec<T>) -> Vec<T> {
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        }
+        let kind = storage_kind(column)?;
+        let keys = match kind {
+            StorageKind::Int8 | StorageKind::Int16 | StorageKind::Int32 | StorageKind::Int64 => {
+                let keys: Vec<i64> = sorted(
+                    set.iter()
+                        .filter_map(|value| match value {
+                            Scalar::Int(value) => Some(*value),
+                            _ => None,
+                        })
+                        .collect(),
+                );
+                match (keys.first(), keys.last()) {
+                    (Some(&min), Some(&max)) if max.abs_diff(min) < INT_BITMAP_SPAN => {
+                        let span = max.abs_diff(min) + 1;
+                        let mut bits = vec![0u64; span.div_ceil(64) as usize];
+                        for key in &keys {
+                            let offset = key.abs_diff(min);
+                            bits[(offset >> 6) as usize] |= 1 << (offset & 63);
+                        }
+                        MembershipKeys::IntBits { min, span, bits }
+                    }
+                    _ => MembershipKeys::Ints(keys),
+                }
+            }
+            StorageKind::Float | StorageKind::Double => MembershipKeys::Floats(sorted(
                 set.iter()
                     .filter_map(|value| match value {
-                        Scalar::String(value) => Some(*value),
+                        Scalar::Float(value) => Some(value.to_bits()),
                         _ => None,
                     })
                     .collect(),
-            );
-            (0..n)
-                .map(|row| keys.binary_search(&values.get(row)).is_ok())
-                .collect()
-        }
-        ColumnData::Bool(values) => {
-            let keys = sorted(
+            )),
+            StorageKind::VarChar => MembershipKeys::Strings(sorted(
+                set.iter()
+                    .filter_map(|value| match value {
+                        Scalar::String(value) => Some((*value).to_owned()),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+            StorageKind::Bool => MembershipKeys::Bools(sorted(
                 set.iter()
                     .filter_map(|value| match value {
                         Scalar::Bool(value) => Some(*value),
                         _ => None,
                     })
                     .collect(),
-            );
-            lookup!(keys, values, |v: &bool| *v)
+            )),
+        };
+        Some(Self {
+            kind,
+            shape: column.shape,
+            keys,
+        })
+    }
+    /// 列与建键时不一致、或字符串列读不出值时为 `None`。
+    fn lookup(&self, column: &Column<'_>, negate: bool, n: usize) -> Option<Column<'static>> {
+        if column.scalar || column.shape != self.shape || storage_kind(column)? != self.kind {
+            return None;
         }
-        _ => return None,
-    })
+        macro_rules! search {
+            ($keys:expr, $values:expr, $key:expr) => {{
+                let (keys, values) = ($keys, $values);
+                (0..n)
+                    .map(|row| {
+                        (keys.binary_search(&$key(&values[row])).is_ok() && column.valid(row))
+                            != negate
+                    })
+                    .collect()
+            }};
+        }
+        // 键的最大值 min + span - 1 不超过 i64::MAX，所以小于 min 的值回绕后也不会落进 [0, span)。
+        macro_rules! bitmap {
+            ($min:expr, $span:expr, $bits:expr, $values:expr, $key:expr) => {{
+                let (min, span, bits, values) = ($min, $span, $bits, $values);
+                (0..n)
+                    .map(|row| {
+                        let offset = ($key(&values[row]) as i64).wrapping_sub(min) as u64;
+                        let hit = offset < span
+                            && (bits[(offset >> 6) as usize] >> (offset & 63)) & 1 == 1;
+                        (hit && column.valid(row)) != negate
+                    })
+                    .collect()
+            }};
+        }
+        let values: Vec<bool> = match (&self.keys, column.data.column().values()) {
+            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int8(v)) => {
+                bitmap!(*min, *span, bits, v, |v: &i8| i64::from(*v))
+            }
+            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int16(v)) => {
+                bitmap!(*min, *span, bits, v, |v: &i16| i64::from(*v))
+            }
+            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int32(v)) => {
+                bitmap!(*min, *span, bits, v, |v: &i32| i64::from(*v))
+            }
+            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int64(v)) => {
+                bitmap!(*min, *span, bits, v, |v: &i64| *v)
+            }
+            (MembershipKeys::Ints(keys), ColumnData::Int8(v)) => {
+                search!(keys, v, |v: &i8| i64::from(*v))
+            }
+            (MembershipKeys::Ints(keys), ColumnData::Int16(v)) => {
+                search!(keys, v, |v: &i16| i64::from(*v))
+            }
+            (MembershipKeys::Ints(keys), ColumnData::Int32(v)) => {
+                search!(keys, v, |v: &i32| i64::from(*v))
+            }
+            (MembershipKeys::Ints(keys), ColumnData::Int64(v)) => search!(keys, v, |v: &i64| *v),
+            (MembershipKeys::Floats(keys), ColumnData::Float(v)) => {
+                search!(keys, v, |v: &f32| f64::from(*v).to_bits())
+            }
+            (MembershipKeys::Floats(keys), ColumnData::Double(v)) => {
+                search!(keys, v, |v: &f64| v.to_bits())
+            }
+            (MembershipKeys::Strings(keys), ColumnData::VarChar(_)) => {
+                let values = column.data.get().strings()?;
+                (0..n)
+                    .map(|row| {
+                        (keys
+                            .binary_search_by(|key| key.as_str().cmp(values.get(row)))
+                            .is_ok()
+                            && column.valid(row))
+                            != negate
+                    })
+                    .collect()
+            }
+            (MembershipKeys::Bools(keys), ColumnData::Bool(v)) => search!(keys, v, |v: &bool| *v),
+            _ => return None,
+        };
+        Some(booleans(values, all(n)))
+    }
 }
 
 /// `live` 只屏蔽叶子列的有效位：读值的内核都以有效位为门，`live` 之外的行的值不会被读到；但字面量、
@@ -1292,19 +1479,20 @@ fn evaluate_bound(
                 list,
                 negate,
             } => {
-                let Kind::List(ids) = &tree.ast.nodes[*list].kind else {
-                    return Err(Failure::Fatal(EngineError::Storage(
-                        "IN lost literal list".into(),
-                    )));
+                let literals = || {
+                    let Kind::List(ids) = &tree.ast.nodes[*list].kind else {
+                        return Err(Failure::Fatal(EngineError::Storage(
+                            "IN lost literal list".into(),
+                        )));
+                    };
+                    ids.iter()
+                        .map(|&id| match &tree.ast.nodes[id].kind {
+                            Kind::Lit(l) => Ok(l.clone()),
+                            _ => Err(Failure::Fatal(eval::unsupported())),
+                        })
+                        .collect::<ColumnResult<Vec<_>>>()
                 };
-                let literals = ids
-                    .iter()
-                    .map(|&id| match &tree.ast.nodes[id].kind {
-                        Kind::Lit(l) => Ok(l.clone()),
-                        _ => Err(Failure::Fatal(eval::unsupported())),
-                    })
-                    .collect::<ColumnResult<Vec<_>>>()?;
-                in_list(get(*field)?, &literals, *negate, n)?
+                in_node(&tree.memberships.0[id], get(*field)?, literals, *negate, n)?
             }
             _ => {
                 return Err(Failure::Fatal(EngineError::Storage(

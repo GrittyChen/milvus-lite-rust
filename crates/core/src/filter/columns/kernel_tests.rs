@@ -844,3 +844,234 @@ fn old_numeric_arithmetic(
         temporal: Temporal::None,
     })
 }
+
+/// 整数成员键的边界：位图跨度两侧与 i64 两端。
+const INT_EDGES: [i64; 12] = [
+    0,
+    1,
+    -1,
+    65_535,
+    65_536,
+    -65_536,
+    -65_537,
+    i64::MAX,
+    i64::MAX - 1,
+    i64::MIN,
+    i64::MIN + 1,
+    127,
+];
+
+fn in_literals(rng: &mut Rng, kind: usize) -> Vec<Literal> {
+    let family = match kind {
+        0..=5 => [0, 1],
+        6 => [3, 3],
+        7 => [2, 2],
+        _ => [0, 3],
+    };
+    (0..rng.below(6))
+        .map(|_| {
+            if kind <= 5 && rng.below(4) == 0 {
+                Literal::Int(rng.pick(&INT_EDGES).to_string())
+            } else {
+                let kind = if rng.below(10) == 0 {
+                    rng.below(4)
+                } else {
+                    *rng.pick(&family)
+                };
+                literal(rng, kind)
+            }
+        })
+        .collect()
+}
+
+/// 同一节点在各块上遇到的列：大多与首块同类型，也有别的类型、标量，以及动态键那样形状与存储类型
+/// 不一致的列。
+fn chunk_column(rng: &mut Rng, n: usize, kind: usize) -> Column<'static> {
+    let kind = if rng.below(6) == 0 {
+        rng.below(9)
+    } else {
+        kind
+    };
+    let scalar = rng.below(10) == 0;
+    let mut column = random_column(rng, n, kind, scalar);
+    if kind == 3 && rng.below(2) == 0 && !column.scalar {
+        column.data = Data::Column(Cow::Owned(ColumnData::Int64(
+            (0..n).map(|_| *rng.pick(&INT_EDGES)).collect(),
+        )));
+    }
+    // 动态键推断为空或复合形状时物化成占位的 BOOL 列（`materialize_values`）。
+    if kind == 7 && rng.below(4) == 0 {
+        column.shape = *rng.pick(&[Shape::Null, Shape::Complex]);
+    }
+    column
+}
+
+/// 成员键在一个槽位里准备一次、之后跨块复用（[`in_node`]）：每块的结果、有效位与错误都与逐行模型相同；
+/// 出错时槽位保持原样，下一块照样报错。
+#[test]
+fn cached_in_node_matches_the_row_model() {
+    let mut rng = Rng(0x0bad_cafe_f00d_1234);
+    let (mut hits, mut bitmaps, mut searches, mut texts) = (0, 0, 0, 0);
+    for round in 0..20_000 {
+        let kind = rng.below(9);
+        let literals = in_literals(&mut rng, kind);
+        let negate = rng.below(2) == 0;
+        let slot = OnceLock::new();
+        for chunk in 0..4 {
+            let n = *rng.pick(&ROWS);
+            let column = chunk_column(&mut rng, n, kind);
+            let before = slot.get().is_some();
+            let prepared = slot.get().is_some_and(Option::is_some);
+            let expected = outcome(old_in_list(&column, &literals, negate, n));
+            let actual = outcome(in_node(&slot, &column, || Ok(literals.clone()), negate, n));
+            assert_eq!(
+                actual, expected,
+                "round {round} chunk {chunk}: kind {kind} shape {:?} scalar {} {literals:?} \
+                 negate={negate} n={n}",
+                column.shape, column.scalar
+            );
+            // 准备阶段的错误与行无关、不缓存；出错时槽位至多记下「需要转换列类型、不用键」，错误来自逐行转换。
+            if actual.is_err() && !before {
+                assert!(
+                    slot.get().is_none_or(Option::is_none),
+                    "round {round} chunk {chunk}: keys cached on error"
+                );
+            }
+            if prepared
+                && let Some(Some(keys)) = slot.get()
+                && keys.lookup(&column, negate, n).is_some()
+            {
+                hits += 1;
+                match keys.keys {
+                    MembershipKeys::IntBits { .. } => bitmaps += 1,
+                    MembershipKeys::Ints(_) => searches += 1,
+                    _ => {}
+                }
+            }
+            // 整源路线借用的字符串列与原列共用同一份键。
+            if let Data::Column(data) = &column.data
+                && let ColumnData::VarChar(values) = data.as_ref()
+                && !column.scalar
+            {
+                let borrowed = Texts {
+                    values: values.iter().map(String::as_str).collect(),
+                    validity: None,
+                };
+                let text = Column {
+                    data: Data::Text(&borrowed),
+                    ..column.clone()
+                };
+                let actual = outcome(in_node(&slot, &text, || Ok(literals.clone()), negate, n));
+                assert_eq!(
+                    actual, expected,
+                    "round {round} chunk {chunk}: borrowed texts"
+                );
+                texts += 1;
+            }
+        }
+    }
+    assert!(hits > 15_000, "{hits}");
+    assert!(bitmaps > 3_000 && searches > 300, "{bitmaps} {searches}");
+    assert!(texts > 3_000, "{texts}");
+}
+
+/// 位图查找在 i64 两端不因回绕误命中，跨度恰为上限时仍用位图、超过时改用二分查找。
+#[test]
+fn int_membership_bitmap_edges() {
+    let column = |values: Vec<i64>| {
+        let n = values.len();
+        Column {
+            shape: Shape::Int,
+            data: Data::Column(Cow::Owned(ColumnData::Int64(values))),
+            valid: all(n),
+            scalar: false,
+            temporal: Temporal::None,
+        }
+    };
+    let probe = column(INT_EDGES.to_vec());
+    let n = INT_EDGES.len();
+    for (keys, bitmap) in [
+        (vec![i64::MAX - 1, i64::MAX], true),
+        (vec![i64::MIN, i64::MIN + 1], true),
+        (vec![0, 65_535], true),
+        (vec![0, 65_536], false),
+        (vec![-1, 65_535], false),
+        (vec![i64::MIN, i64::MAX], false),
+    ] {
+        let literals: Vec<_> = keys.iter().map(|k| Literal::Int(k.to_string())).collect();
+        let prepared = Membership::prepare(&probe, &literals)
+            .ok()
+            .flatten()
+            .expect("integer keys need no cast");
+        assert_eq!(
+            matches!(prepared.keys, MembershipKeys::IntBits { .. }),
+            bitmap,
+            "{keys:?}"
+        );
+        for negate in [false, true] {
+            let expected = outcome(old_in_list(&probe, &literals, negate, n));
+            assert_eq!(
+                outcome(Ok(prepared.lookup(&probe, negate, n).expect("same column"))),
+                expected,
+                "{keys:?} negate={negate}"
+            );
+        }
+    }
+}
+
+/// 按块路线经树上的槽位求值：同一列上两个字面量不同的 `in` 各用自己的一格，键建一次、跨块复用，结果不变。
+#[test]
+fn in_nodes_keep_their_own_slot_across_chunks() {
+    use crate::filter::ParsedFilter;
+    use crate::schema::{CollectionSchema, DataType, FieldSchema};
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let schema = CollectionSchema {
+        functions: Vec::new(),
+        fields: vec![id, FieldSchema::new("x", DataType::Int64)],
+        enable_dynamic_field: false,
+        properties: vec![],
+    };
+    let parsed = ParsedFilter::parse("x in [1, 2] or x in [300, 4000000]").unwrap();
+    let tree = Tree::compile(&parsed, &schema).unwrap();
+    assert!(tree.chunk_local);
+    for values in [vec![1, 2, 3, 300, 5], vec![4_000_000, 2, 9], vec![300, 7]] {
+        let n = values.len();
+        let expected: Vec<bool> = values
+            .iter()
+            .map(|v| [1, 2, 300, 4_000_000].contains(v))
+            .collect();
+        let columns = [
+            ColumnData::Int64((0..n as i64).collect()),
+            ColumnData::Int64(values),
+        ];
+        let mask = evaluate_chunk(&tree, &columns, &SourceBits::from_live(&vec![true; n]))
+            .expect("chunk-local tree");
+        assert_eq!(
+            (0..n).map(|row| mask.get(row)).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    // 一格是位图（跨度 2），另一格跨度超过上限改用二分查找：两格都已建好且互不相同。
+    let prepared: Vec<_> = tree
+        .memberships
+        .0
+        .iter()
+        .filter_map(|slot| slot.get().and_then(Option::as_ref))
+        .collect();
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(
+        prepared
+            .iter()
+            .filter(|keys| matches!(keys.keys, MembershipKeys::IntBits { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        prepared
+            .iter()
+            .filter(|keys| matches!(keys.keys, MembershipKeys::Ints(_)))
+            .count(),
+        1
+    );
+}
