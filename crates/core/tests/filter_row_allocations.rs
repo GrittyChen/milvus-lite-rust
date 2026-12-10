@@ -5,12 +5,14 @@
 //! 动态字段等不同表示，逐行分配往往只出现在其中一种组合上。登记的例外（容器的比较与算术、超出 int64 的
 //! 整数、字符串的重复与拼接）每行一次按输入大小分配，只要求不 realloc。
 //!
-//! 计数用进程级的全局分配器，所以本文件只有一个测试，测量期间不打印；测试构建取最小并行粒度时不运行。
+//! 计数用进程级的全局分配器，只在计数窗口内记执行求值的线程，所以本文件只有一个测试，测量期间不打印；
+//! 测试构建取最小并行粒度时不运行。
 #![cfg(not(feature = "filter-parallel-test"))]
 #![allow(clippy::unwrap_used)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use milvus_lite_core::filter::ParsedFilter;
 use milvus_lite_core::{
@@ -20,19 +22,75 @@ use milvus_lite_core::{
 
 static MALLOC: AtomicU64 = AtomicU64::new(0);
 static REALLOC: AtomicU64 = AtomicU64::new(0);
+/// 计算池线程记入的 malloc：池线程靠名字识别，名字对不上时它恒为 0，据此报错，而不是静默少计。
+static POOL_MALLOC: AtomicU64 = AtomicU64::new(0);
+static WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// `Compute::new` 给工作线程起的名字前缀。
+const POOL_PREFIX: &str = "milvus-lite-cpu-";
+
+/// 线程在计数中的角色。只记执行求值的线程（测试线程与计算池线程）：libtest 的主线程在测试运行满
+/// 60 秒时打印提示，这一次分配两块，进程级计数会把它算进恰好处在计数窗口里的那个表达式。
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Unknown,
+    Resolving,
+    Test,
+    Pool,
+    Other,
+}
+
+thread_local! {
+    // const 初始化、无析构，分配器里任何时候都能访问。
+    static ROLE: Cell<Role> = const { Cell::new(Role::Unknown) };
+}
+
+/// 当前分配是否计入；计入且来自计算池时返回 `Some(true)`。
+fn counted() -> Option<bool> {
+    if !WINDOW.load(Relaxed) {
+        return None;
+    }
+    let role = ROLE.with(|role| {
+        if role.get() == Role::Unknown {
+            // 识别期间的分配（若有）不计，也不会递归识别。
+            role.set(Role::Resolving);
+            let pool = std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with(POOL_PREFIX));
+            role.set(if pool { Role::Pool } else { Role::Other });
+        }
+        role.get()
+    });
+    match role {
+        Role::Test => Some(false),
+        Role::Pool => Some(true),
+        Role::Unknown | Role::Resolving | Role::Other => None,
+    }
+}
+
+fn note_malloc() {
+    if let Some(pool) = counted() {
+        MALLOC.fetch_add(1, Relaxed);
+        if pool {
+            POOL_MALLOC.fetch_add(1, Relaxed);
+        }
+    }
+}
 
 struct Counting;
 
-// SAFETY: 每个方法原样转给 System，只多一次原子计数，满足 GlobalAlloc 的全部约定。
+// SAFETY: 每个方法原样转给 System，只多读写线程局部的角色与原子计数，满足 GlobalAlloc 的全部约定。角色是
+// const 初始化、无析构的线程局部量，访问不分配；首次识别调用 `thread::current()`，即使它分配，重入的
+// 分配也因角色为 Resolving 而不再识别。窗口内识别的只有测试线程与计算池线程，都在线程局部量销毁前完成。
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        MALLOC.fetch_add(1, Relaxed);
+        note_malloc();
         // SAFETY: 调用方对 alloc 的约定原样传给 System。
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        MALLOC.fetch_add(1, Relaxed);
+        note_malloc();
         // SAFETY: 同上。
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -41,7 +99,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        REALLOC.fetch_add(1, Relaxed);
+        if counted().is_some() {
+            REALLOC.fetch_add(1, Relaxed);
+        }
         // SAFETY: ptr 由本分配器（即 System）以 layout 分配。
         unsafe { System.realloc(ptr, layout, size) }
     }
@@ -466,7 +526,10 @@ fn count(run: impl Fn() -> Result<usize, String>) -> Result<(u64, u64), String> 
     run()?;
     run()?;
     let (malloc, realloc) = (MALLOC.load(Relaxed), REALLOC.load(Relaxed));
-    run()?;
+    WINDOW.store(true, Relaxed);
+    let result = run();
+    WINDOW.store(false, Relaxed);
+    result?;
     Ok((
         MALLOC.load(Relaxed) - malloc,
         REALLOC.load(Relaxed) - realloc,
@@ -479,8 +542,10 @@ fn per_row(small: u64, large: u64, slack: u64) -> Option<u64> {
     (diff > slack).then_some(diff)
 }
 
-/// 缓冲都按每次求值或每个源分配、容量一次给足，与行数无关，所以两次计数本应相同。malloc 留 2 次，给并行
-/// 切分叶子时的少量波动；realloc 不留：随行数倍增扩容的缓冲在 2N 行上恰好多一次 realloc，也算违规。
+/// 缓冲都按每次求值或每个源分配、容量一次给足，与行数无关，所以两次计数本应相同。malloc 留 2 次给并行
+/// 入口：任务从池外提交进 crossbeam 的注入队列，它每 63 个任务分配一块，两次计数的任务数相同（前提是
+/// [`PARALLEL_ROWS`] 达到段数封顶的规模），但在进程累计的提交序列里位置不同，跨过的块边界可差一块（实测 ±1）。realloc 不留：随行数倍增扩容的缓冲在 2N
+/// 行上恰好多一次 realloc，也算违规。
 const MALLOC_SLACK: u64 = 2;
 const REALLOC_SLACK: u64 = 0;
 
@@ -520,6 +585,7 @@ fn measure(
 
 #[test]
 fn filters_do_not_allocate_per_row() {
+    ROLE.with(|role| role.set(Role::Test));
     let compute = Compute::new(std::num::NonZeroUsize::new(THREADS).unwrap()).unwrap();
     let serial = [collection(SERIAL_ROWS), collection(2 * SERIAL_ROWS)];
     let parallel = [collection(PARALLEL_ROWS), collection(2 * PARALLEL_ROWS)];
@@ -583,6 +649,11 @@ fn filters_do_not_allocate_per_row() {
         .zip(&measured)
         .filter(|(_, count)| **count < MIN_PER_NODE)
         .collect();
+    // 池线程一次都没计入，说明它的名字已不是 POOL_PREFIX，并行路径的分配会被全部漏计。
+    assert!(
+        POOL_MALLOC.load(Relaxed) > 0,
+        "no allocation counted on threads named {POOL_PREFIX}*"
+    );
     assert!(violations.is_empty(), "{} violations", violations.len());
     // 固定的条目都要能求值；节点模板的覆盖不得低于下限。
     assert!(errors.is_empty(), "{} fixed entries failed", errors.len());
