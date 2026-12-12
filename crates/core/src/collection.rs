@@ -2765,11 +2765,14 @@ fn filter_staged(
         };
         for (source, rows, mask) in leaves {
             let base = sources[source].0.start;
-            for (j, &(chunk, row)) in locations[source][rows].iter().enumerate() {
-                if !mask.get(j) {
-                    chunks[base + chunk].live.set(row, false);
-                }
-            }
+            clear_rows(
+                &mut chunks[base..],
+                locations[source][rows]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| !mask.get(j))
+                    .map(|(_, &location)| location),
+            );
         }
     }
     true
@@ -2964,12 +2967,28 @@ fn filter_whole_source(chunks: &mut [Chunk], predicate: &crate::filter::Predicat
         let rows = dynamic_rows(chunks, &locations);
         predicate.evaluate_source_rows(&rows)?
     };
-    for (index, (chunk, row)) in locations.into_iter().enumerate() {
-        if !matching.get(index) {
-            chunks[chunk].live.set(row, false);
+    clear_rows(
+        chunks,
+        locations
+            .into_iter()
+            .enumerate()
+            .filter(|&(index, _)| !matching.get(index))
+            .map(|(_, location)| location),
+    );
+    Ok(())
+}
+
+/// 清掉（块，块内行）各行的有效位。行按块相邻时复用同一个写视图，不逐行经 `SourceBits::set`
+/// （见 [`SourceBits::clearer`]）。
+fn clear_rows(chunks: &mut [Chunk], rows: impl IntoIterator<Item = (usize, usize)>) {
+    let mut rows = rows.into_iter().peekable();
+    while let Some((chunk, row)) = rows.next() {
+        let mut clear = chunks[chunk].live.clearer();
+        clear.clear(row);
+        while let Some((_, row)) = rows.next_if(|&(next, _)| next == chunk) {
+            clear.clear(row);
         }
     }
-    Ok(())
 }
 
 /// 源内的存活行，按 3.x 的遍历先后：segment 按物理行，活跃代按主键位次。

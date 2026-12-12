@@ -1043,7 +1043,8 @@ fn membership<'l>(
     Ok(Some(false))
 }
 pub(super) fn evaluate_terms(terms: &[Term], rows: &[DynamicRow<'_>]) -> Result<SourceBits> {
-    let mut matching = SourceBits::new(rows.len());
+    // 按字组装，不逐行经 `SourceBits::set`（见 [`SourceBits::clearer`]）。
+    let mut words = vec![0_u64; rows.len().div_ceil(64)];
     for (i, row) in rows.iter().enumerate() {
         let mut unknown = false;
         let mut matched = true;
@@ -1063,9 +1064,9 @@ pub(super) fn evaluate_terms(terms: &[Term], rows: &[DynamicRow<'_>]) -> Result<
             }
             unknown |= value.is_none();
         }
-        matching.set(i, matched && !unknown);
+        words[i / 64] |= u64::from(matched && !unknown) << (i % 64);
     }
-    Ok(matching)
+    Ok(SourceBits::from_words(rows.len(), words))
 }
 
 /// 参与算术的 Python 值的类别；按 `Atom` 穷尽划分，新增的值形式必须在这里决定归类。
@@ -1284,7 +1285,7 @@ pub(super) fn evaluate_tree_with(
     rows: &[DynamicRow<'_>],
     limits: Limits,
 ) -> Result<SourceBits> {
-    let mut matching = SourceBits::new(rows.len());
+    let mut words = vec![0_u64; rows.len().div_ceil(64)];
     let mut budget = Budget::new(limits);
     let uses = path_uses(tree);
     let mut checked = Checked::default();
@@ -1592,12 +1593,11 @@ pub(super) fn evaluate_tree_with(
                 }
             }
         }
-        matching.set(
-            row_index,
-            node_value(&mut values, tree.ast.root)?.boolean()? == Some(true),
-        );
+        words[row_index / 64] |=
+            u64::from(node_value(&mut values, tree.ast.root)?.boolean()? == Some(true))
+                << (row_index % 64);
     }
-    Ok(matching)
+    Ok(SourceBits::from_words(rows.len(), words))
 }
 
 #[cfg(test)]

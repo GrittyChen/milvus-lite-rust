@@ -124,6 +124,16 @@ impl SourceBits {
         }
     }
 
+    /// 逐行清位的写视图：只在这里经一次 `Arc::make_mut`。逐行 `set` 每次都要经它，热循环里它是否被
+    /// 内联取决于代码生成单元的划分，无关文件的改动就能让百万行的过滤慢一成；写视图只能清位，填充位
+    /// 保持为零。
+    pub(crate) fn clearer(&mut self) -> Clearer<'_> {
+        Clearer {
+            len: self.len,
+            words: Arc::make_mut(&mut self.bits).as_mut_slice(),
+        }
+    }
+
     pub(crate) fn set(&mut self, row: usize, live: bool) {
         let word = &mut Arc::make_mut(&mut self.bits)[row / 64];
         let mask = 1_u64 << (row % 64);
@@ -184,6 +194,19 @@ impl SourceBits {
             *last &= (1 << (len % 64)) - 1;
         }
         Some(result)
+    }
+}
+
+/// [`SourceBits::clearer`] 的写视图。
+pub(crate) struct Clearer<'a> {
+    len: usize,
+    words: &'a mut [u64],
+}
+
+impl Clearer<'_> {
+    pub(crate) fn clear(&mut self, row: usize) {
+        debug_assert!(row < self.len, "row {row} outside {} source rows", self.len);
+        self.words[row / 64] &= !(1_u64 << (row % 64));
     }
 }
 
@@ -912,6 +935,24 @@ mod tests {
             &[u64::MAX]
         );
         assert_eq!(SourceBits::from_words(65, Vec::new()), SourceBits::new(65));
+    }
+
+    #[test]
+    fn clearer_matches_per_row_set_and_leaves_shared_copies_alone() {
+        let live: Vec<_> = (0..131).map(|i| i % 5 != 2).collect();
+        let original = SourceBits::from_live(&live);
+        let mut cleared = original.clone();
+        let mut expected = original.clone();
+        {
+            let mut clear = cleared.clearer();
+            for row in (0..131).filter(|row| row % 3 == 0 || *row == 130) {
+                clear.clear(row);
+                expected.set(row, false);
+            }
+        }
+        assert_eq!(cleared, expected);
+        assert_eq!(cleared.count_live(), expected.count_live());
+        assert_eq!(original, SourceBits::from_live(&live));
     }
 
     #[test]

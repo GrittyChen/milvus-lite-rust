@@ -511,9 +511,10 @@ impl Predicate {
                 .collect();
             let matching = self.evaluate_source_rows(&rows)?;
             let mut out = live.clone();
+            let mut clear = out.clearer();
             for (index, row) in live.live_rows().enumerate() {
                 if !matching.get(index) {
-                    out.set(row, false);
+                    clear.clear(row);
                 }
             }
             Ok(out)
@@ -753,15 +754,16 @@ impl Predicate {
                         }
                     }
                     let column_operand = Operand::Column(*column);
+                    let mut clear = out.clearer();
                     for row in 0..live.len {
                         if live.get(row) {
                             if columns.column(*column).is_null(row) {
-                                out.set(row, false);
+                                clear.clear(row);
                                 continue;
                             }
                             let a = value(&column_operand, columns, row, lookup_precision)?;
                             if !set.contains(&a.key()) {
-                                out.set(row, false);
+                                clear.clear(row);
                             }
                         }
                     }
