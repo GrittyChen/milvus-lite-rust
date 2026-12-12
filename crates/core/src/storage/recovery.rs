@@ -528,7 +528,7 @@ pub fn load_committed(collection_dir: &Path) -> Result<RecoveredCollection, Reco
         for relative_path in &files.data_files {
             let path = partition_dir.join(relative_path);
             regular_file(&path)?;
-            let batches = parquet_file::read_all(&path)?;
+            let batches = parquet_file::read_all(&path, Some(crate::collection::CHUNK_ROWS))?;
             if !batches.iter().any(|batch| batch.num_rows() > 0) {
                 return Err(RecoveryError::EmptyReferencedFile { path, kind: "data" });
             }
@@ -568,7 +568,7 @@ pub fn load_committed(collection_dir: &Path) -> Result<RecoveredCollection, Reco
         for relative_path in &files.delta_files {
             let path = partition_dir.join(relative_path);
             regular_file(&path)?;
-            let batches = parquet_file::read_all(&path)?;
+            let batches = parquet_file::read_all(&path, None)?;
             if !batches.iter().any(|batch| batch.num_rows() > 0) {
                 return Err(RecoveryError::EmptyReferencedFile {
                     path,

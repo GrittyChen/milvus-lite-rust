@@ -9,6 +9,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 #[cfg(test)]
+mod chunk_layout_tests;
+#[cfg(test)]
 mod filter_parallel_tests;
 mod partition_key;
 
@@ -2046,6 +2048,106 @@ pub(crate) struct ChunkData {
     pub(crate) graphs: GraphCache,
 }
 
+/// 一个已提交块的解码数据与范数，发布时成为一块（0047）。
+#[derive(Debug)]
+pub(crate) struct Piece {
+    pub(crate) data: DecodedData,
+    pub(crate) norms: Vec<f32>,
+}
+
+impl Piece {
+    pub(crate) fn new(data: DecodedData) -> Self {
+        let norms = flat::row_norms(&data.columns);
+        Self { data, norms }
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.data.seqs.len()
+    }
+}
+
+/// 对批按 [`CHUNK_ROWS`] 取零复制切片，逐片解码；解码本来就复制一次，峰值与整批解码相同。
+/// 空批也产生一片，交给发布校验拒绝，而不是静默当作没有数据。
+pub(crate) fn decode_pieces(
+    schema: &CollectionSchema,
+    batch: &arrow_array::RecordBatch,
+) -> std::result::Result<Vec<Piece>, crate::storage::arrow_data::ArrowDataError> {
+    decode_slices(schema, batch, CHUNK_ROWS)
+}
+
+fn decode_slices(
+    schema: &CollectionSchema,
+    batch: &arrow_array::RecordBatch,
+    rows: usize,
+) -> std::result::Result<Vec<Piece>, crate::storage::arrow_data::ArrowDataError> {
+    let total = batch.num_rows();
+    let mut pieces = Vec::with_capacity(total.div_ceil(rows).max(1));
+    let mut offset = 0;
+    loop {
+        let len = rows.min(total - offset);
+        let slice = batch.slice(offset, len);
+        pieces.push(Piece::new(crate::storage::arrow_data::decode_data_batch(
+            schema, &slice,
+        )?));
+        offset += len;
+        if offset == total {
+            return Ok(pieces);
+        }
+    }
+}
+
+/// 发布前核对一个源的块片满足 0047 的不变量 1、2，返回总行数：除最后一片外都恰为 [`CHUNK_ROWS`] 行，
+/// 每片非空，范数与行数相符。源内行号由此按 [`piece_of`] 换算成块片与片内行号。
+fn piece_rows(pieces: &[Piece], vectors: usize) -> Result<usize> {
+    let mut rows = 0_usize;
+    for (index, piece) in pieces.iter().enumerate() {
+        let n = piece.rows();
+        if n == 0 || n > CHUNK_ROWS || (index + 1 < pieces.len() && n != CHUNK_ROWS) {
+            return Err(EngineError::Storage(
+                "published blocks do not follow the block size".into(),
+            ));
+        }
+        if piece.norms.len() != n * vectors {
+            return Err(EngineError::Storage(
+                "published vector norms are incomplete".into(),
+            ));
+        }
+        rows += n;
+    }
+    Ok(rows)
+}
+
+/// 源内行号所在的块片与片内行号；块片须已经 [`piece_rows`] 核对。
+fn piece_of(row: usize) -> (usize, usize) {
+    (row / CHUNK_ROWS, row % CHUNK_ROWS)
+}
+
+/// 由块片建一个已提交块；`orders` 与 `live` 为片内各行的。
+fn committed_chunk(
+    piece: Piece,
+    orders: Vec<u64>,
+    live: SourceBits,
+    source: SourceId,
+    row_start: usize,
+) -> Chunk {
+    Chunk {
+        data: Arc::new(ChunkData {
+            columns: piece.data.columns,
+            meta: piece.data.meta,
+            seqs: piece.data.seqs,
+            norms: piece.norms,
+            orders,
+            sparse: SparseCache::default(),
+            graphs: GraphCache::default(),
+        }),
+        live,
+        generation: 0,
+        source,
+        row_start,
+        source_rank: 0,
+    }
+}
+
 /// 已提交块上每个稀疏字段的倒排（0030，3.x 的 `Segment.sparse_indexes`）。随块共享、随块释放；
 /// 克隆块数据时不复制。只在计算池之外读写，计算任务只构建、不碰槽位（0005）。
 struct SparseCache(crate::lock_order::Mutex<Vec<(usize, Arc<crate::sparse_index::Postings>)>, 6>);
@@ -3412,8 +3514,7 @@ impl Collection {
         generation: &Arc<crate::storage::runtime::FrozenGeneration>,
         manifest: crate::storage::manifest::Manifest,
         mapping: &[Option<usize>],
-        decoded: Option<DecodedData>,
-        norms: Vec<f32>,
+        pieces: Vec<Piece>,
         retry_manifest: bool,
     ) -> Result<()> {
         let old_source = generation.table.source();
@@ -3423,16 +3524,13 @@ impl Collection {
             .filter(|(_, c)| c.source == old_source)
             .map(|(&id, _)| id)
             .collect();
-        let rows = decoded.as_ref().map_or(0, |data| data.seqs.len());
+        // 新块与分区 flush、compaction 一样从 `next_chunk` 连续分配，同源块的 ID 顺序即 `row_start` 顺序。
+        let first = self.next_chunk;
         let prepared = (|| -> Result<_> {
-            if decoded.is_some() && rows == 0 {
-                return Err(EngineError::Storage("published data batch is empty".into()));
-            }
-            if norms.len() != rows * self.schema.vector_count() {
-                return Err(EngineError::Storage(
-                    "published vector norms are incomplete".into(),
-                ));
-            }
+            let rows = piece_rows(&pieces, self.schema.vector_count())?;
+            first
+                .checked_add(pieces.len())
+                .ok_or_else(|| EngineError::Storage("read chunk ID space exhausted".into()))?;
             let mut orders = vec![0; rows];
             let mut live = vec![false; rows];
             let mut seen = vec![false; rows];
@@ -3458,12 +3556,11 @@ impl Collection {
                                 "frozen read mapping has invalid targets".into(),
                             ));
                         }
-                        let data = decoded.as_ref().ok_or_else(|| {
-                            EngineError::Storage("published data is missing".into())
-                        })?;
+                        let (piece, at) = piece_of(target);
+                        let data = &pieces[piece].data;
                         let pk = pk_at(&chunk.columns[self.pk_pos], row);
-                        if chunk.seqs[row] != data.seqs[target]
-                            || pk != pk_at(&data.columns[self.pk_pos], target)
+                        if chunk.seqs[row] != data.seqs[at]
+                            || pk != pk_at(&data.columns[self.pk_pos], at)
                         {
                             return Err(EngineError::Storage(
                                 "published data does not match frozen rows".into(),
@@ -3473,12 +3570,12 @@ impl Collection {
                         orders[target] = chunk.orders[row];
                         live[target] = chunk.live.get(row);
                         if live[target] {
-                            let at = self.pk_index.get(&pk).ok_or_else(|| {
+                            let reference = self.pk_index.get(&pk).ok_or_else(|| {
                                 EngineError::Storage(
                                     "live frozen row has no primary reference".into(),
                                 )
                             })?;
-                            if at.chunk != id || at.row != row {
+                            if reference.chunk != id || reference.row != row {
                                 return Err(EngineError::Storage(
                                     "live frozen primary reference does not match".into(),
                                 ));
@@ -3487,8 +3584,8 @@ impl Collection {
                                 pk,
                                 RowRef {
                                     order: orders[target],
-                                    chunk: ids[0],
-                                    row: target,
+                                    chunk: first + piece,
+                                    row: at,
                                 },
                             ));
                         }
@@ -3505,9 +3602,9 @@ impl Collection {
                     "published mapping does not cover frozen physical rows".into(),
                 ));
             }
-            Ok((orders, live, refs, source_rows))
+            Ok((rows, orders, live, refs, source_rows))
         })();
-        let (orders, live, refs, source_rows) = match prepared {
+        let (rows, orders, live, refs, source_rows) = match prepared {
             Ok(value) => value,
             Err(error) => {
                 if let Some(persistent) = self.persistent.as_mut() {
@@ -3537,27 +3634,22 @@ impl Collection {
         for &id in &ids {
             self.chunks.remove(&id);
         }
-        if let Some(decoded) = decoded {
-            let chunk = Chunk {
-                data: Arc::new(ChunkData {
-                    columns: decoded.columns,
-                    meta: decoded.meta,
-                    seqs: decoded.seqs,
-                    norms,
-                    orders,
-                    sparse: SparseCache::default(),
-                    graphs: GraphCache::default(),
-                }),
-                live: SourceBits::from_live(&live),
+        self.next_chunk = first + pieces.len();
+        let mut row_start = 0;
+        for (offset, piece) in pieces.into_iter().enumerate() {
+            let range = row_start..row_start + piece.rows();
+            row_start = range.end;
+            let chunk = committed_chunk(
+                piece,
+                orders[range.clone()].to_vec(),
+                SourceBits::from_live(&live[range.clone()]),
                 source,
-                row_start: 0,
-                source_rank: 0,
-                generation: 0,
-            };
-            self.chunks.insert(ids[0], chunk);
-            for (pk, at) in refs {
-                self.pk_index.insert(pk, at);
-            }
+                range.start,
+            );
+            self.chunks.insert(first + offset, chunk);
+        }
+        for (pk, at) in refs {
+            self.pk_index.insert(pk, at);
         }
         Ok(())
     }
@@ -3589,11 +3681,13 @@ impl Collection {
             .data
             .sort_by_key(|data| ordered.iter().position(|id| *id == data.id));
         let prepared = (|| -> Result<_> {
-            if publication
+            let vectors = self.schema.vector_count();
+            let sizes = publication
                 .data
                 .iter()
-                .any(|data| data.data.seqs.is_empty())
-            {
+                .map(|data| piece_rows(&data.pieces, vectors))
+                .collect::<Result<Vec<_>>>()?;
+            if sizes.contains(&0) {
                 return Err(EngineError::Storage(
                     "published partition data is empty".into(),
                 ));
@@ -3607,16 +3701,8 @@ impl Collection {
                     "published partition is not registered".into(),
                 ));
             }
-            let mut seen: Vec<_> = publication
-                .data
-                .iter()
-                .map(|data| vec![false; data.data.seqs.len()])
-                .collect();
-            let mut orders: Vec<_> = publication
-                .data
-                .iter()
-                .map(|data| vec![0; data.data.seqs.len()])
-                .collect();
+            let mut seen: Vec<_> = sizes.iter().map(|&n| vec![false; n]).collect();
+            let mut orders: Vec<_> = sizes.iter().map(|&n| vec![0; n]).collect();
             let mut rows = Vec::with_capacity(publication.mapping.len());
             let mut offset = 0;
             for &id in &ids {
@@ -3641,12 +3727,15 @@ impl Collection {
                             .ok_or_else(|| {
                                 EngineError::Storage("published partition data missing".into())
                             })?;
-                        let data = &publication.data[index];
-                        if *target >= data.data.seqs.len()
-                            || seen[index][*target]
-                            || data.norms.len() != data.data.seqs.len() * self.schema.vector_count()
-                            || data.data.seqs[*target] != chunk.seqs[row]
-                            || pk_at(&data.data.columns[self.pk_pos], *target) != pk
+                        if *target >= sizes[index] || seen[index][*target] {
+                            return Err(EngineError::Storage(
+                                "published partition data differs from frozen row".into(),
+                            ));
+                        }
+                        let (piece, at) = piece_of(*target);
+                        let data = &publication.data[index].pieces[piece].data;
+                        if data.seqs[at] != chunk.seqs[row]
+                            || pk_at(&data.columns[self.pk_pos], at) != pk
                         {
                             return Err(EngineError::Storage(
                                 "published partition data differs from frozen row".into(),
@@ -3679,8 +3768,12 @@ impl Collection {
                     "partition publication mapping is incomplete".into(),
                 ));
             }
-            self.next_chunk
-                .checked_add(publication.data.len())
+            let pieces = publication
+                .data
+                .iter()
+                .try_fold(0_usize, |total, data| total.checked_add(data.pieces.len()));
+            pieces
+                .and_then(|pieces| self.next_chunk.checked_add(pieces))
                 .ok_or_else(|| EngineError::Storage("read chunk ID space exhausted".into()))?;
             Ok((rows, orders))
         })();
@@ -3708,7 +3801,7 @@ impl Collection {
         let snapshot = p.visibility.snapshot();
         let built = (|| -> Result<_> {
             let mut built = Vec::new();
-            for (offset, (data, orders)) in publication.data.into_iter().zip(orders).enumerate() {
+            for (data, orders) in publication.data.into_iter().zip(orders) {
                 let source = targets
                     .iter()
                     .find(|(id, _)| *id == data.id)
@@ -3719,26 +3812,24 @@ impl Collection {
                 let live = snapshot.source_bits(source).cloned().ok_or_else(|| {
                     EngineError::Storage("published partition bitmap missing".into())
                 })?;
-                let id = self.next_chunk + offset;
-                built.push((
-                    id,
-                    Chunk {
-                        data: Arc::new(ChunkData {
-                            columns: data.data.columns,
-                            meta: data.data.meta,
-                            seqs: data.data.seqs,
-                            norms: data.norms,
-                            orders,
-                            sparse: SparseCache::default(),
-                            graphs: GraphCache::default(),
-                        }),
-                        live,
+                if live.len != orders.len() {
+                    return Err(EngineError::Storage(
+                        "published partition bitmap length differs".into(),
+                    ));
+                }
+                let mut row_start = 0;
+                for piece in data.pieces {
+                    let range = row_start..row_start + piece.rows();
+                    row_start = range.end;
+                    let bits: Vec<_> = range.clone().map(|row| live.get(row)).collect();
+                    built.push(committed_chunk(
+                        piece,
+                        orders[range.clone()].to_vec(),
+                        SourceBits::from_live(&bits),
                         source,
-                        row_start: 0,
-                        source_rank: 0,
-                        generation: 0,
-                    },
-                ));
+                        range.start,
+                    ));
+                }
             }
             Ok(built)
         })();
@@ -3754,8 +3845,10 @@ impl Collection {
         for id in ids {
             self.chunks.remove(&id);
         }
+        let first = self.next_chunk;
         self.next_chunk += built.len();
-        for (id, chunk) in built {
+        for (offset, chunk) in built.into_iter().enumerate() {
+            let id = first + offset;
             for row in chunk.live.live_rows() {
                 self.pk_index.insert(
                     pk_at(&chunk.columns[self.pk_pos], row),
@@ -3908,11 +4001,12 @@ impl Collection {
         &self,
         prepared: &crate::storage::compaction::Prepared,
     ) -> Result<()> {
-        let mut seen: Vec<_> = prepared
+        let vectors = self.schema.vector_count();
+        let mut seen = prepared
             .outputs
             .iter()
-            .map(|o| vec![false; o.data.seqs.len()])
-            .collect();
+            .map(|o| piece_rows(&o.pieces, vectors).map(|rows| vec![false; rows]))
+            .collect::<Result<Vec<_>>>()?;
         for (i, input) in prepared.inputs.iter().enumerate() {
             let current: Vec<_> = self
                 .chunks
@@ -3943,15 +4037,15 @@ impl Collection {
                             .ok_or_else(|| {
                                 EngineError::Storage("compaction target out of range".into())
                             })?;
-                        let output_pk = match output.data.columns.get(self.pk_pos) {
-                            Some(ColumnData::Int64(v)) => v.get(target.row).copied().map(Pk::Int64),
-                            Some(ColumnData::VarChar(v)) => {
-                                v.get(target.row).cloned().map(Pk::VarChar)
-                            }
+                        let (piece, at) = piece_of(target.row);
+                        let data = &output.pieces[piece].data;
+                        let output_pk = match data.columns.get(self.pk_pos) {
+                            Some(ColumnData::Int64(v)) => v.get(at).copied().map(Pk::Int64),
+                            Some(ColumnData::VarChar(v)) => v.get(at).cloned().map(Pk::VarChar),
                             _ => None,
                         };
                         if *marked
-                            || output.data.seqs.get(target.row) != Some(&chunk.seqs[row])
+                            || data.seqs.get(at) != Some(&chunk.seqs[row])
                             || output_pk.as_ref() != Some(&pk)
                         {
                             return Err(EngineError::Storage(
@@ -4010,14 +4104,24 @@ impl Collection {
         let ids = p
             .compaction_sources(prepared.outputs.len())
             .map_err(EngineError::Storage)?;
-        let end = self
-            .next_chunk
-            .checked_add(ids.len())
+        // 各输出的块从 `next_chunk` 起按输出、块序连续分配；输出内行号 r 在其首块之后第 r / CHUNK_ROWS 块。
+        let end = prepared
+            .outputs
+            .iter()
+            .try_fold(self.next_chunk, |end, output| {
+                end.checked_add(output.pieces.len())
+            })
             .ok_or_else(|| EngineError::Storage("read block ID exhausted".into()))?;
+        let mut first_chunk = Vec::with_capacity(prepared.outputs.len());
+        let mut next = self.next_chunk;
+        for output in &prepared.outputs {
+            first_chunk.push(next);
+            next += output.pieces.len();
+        }
         let mut live: Vec<_> = prepared
             .outputs
             .iter()
-            .map(|o| vec![false; o.data.seqs.len()])
+            .map(|o| vec![false; o.rows()])
             .collect();
         let mut refs = Vec::new();
         let mut physical_rows = Vec::new();
@@ -4031,11 +4135,12 @@ impl Collection {
                         && chunk.live.get(row)
                     {
                         live[t.output][t.row] = true;
+                        let (piece, at) = piece_of(t.row);
                         refs.push((
                             pk.clone(),
                             RowRef {
-                                chunk: self.next_chunk + t.output,
-                                row: t.row,
+                                chunk: first_chunk[t.output] + piece,
+                                row: at,
                                 order: t.row as u64,
                             },
                         ));
@@ -4063,27 +4168,24 @@ impl Collection {
             .map_err(EngineError::Storage)?;
         self.chunks
             .retain(|_, c| !prepared.inputs.iter().any(|i| i.source == c.source));
+        let mut id = self.next_chunk;
         for (i, output) in prepared.outputs.drain(..).enumerate() {
-            let orders = (0..output.data.seqs.len() as u64).collect();
-            self.chunks.insert(
-                self.next_chunk + i,
-                Chunk {
-                    data: Arc::new(ChunkData {
-                        columns: output.data.columns,
-                        meta: output.data.meta,
-                        seqs: output.data.seqs,
-                        norms: output.norms,
-                        orders,
-                        sparse: SparseCache::default(),
-                        graphs: GraphCache::default(),
-                    }),
-                    live: SourceBits::from_live(&live[i]),
-                    generation: 0,
-                    source: ids[i],
-                    row_start: 0,
-                    source_rank: 0,
-                },
-            );
+            let mut row_start = 0;
+            for piece in output.pieces {
+                let range = row_start..row_start + piece.rows();
+                row_start = range.end;
+                // 位次即输出内的行号，与切块前相同（0047 不变量 3）。
+                let orders = (range.start as u64..range.end as u64).collect();
+                let chunk = committed_chunk(
+                    piece,
+                    orders,
+                    SourceBits::from_live(&live[i][range.clone()]),
+                    ids[i],
+                    range.start,
+                );
+                self.chunks.insert(id, chunk);
+                id += 1;
+            }
         }
         self.next_chunk = end;
         for (pk, at) in refs {
@@ -6049,6 +6151,21 @@ fn graph_queries_per_wave(threads: usize, segments: usize, take: usize) -> usize
 
 /// 每个行块的计算量约为这么多个浮点数（0005，初值，由基准调整）。
 pub(crate) const BLOCK_ELEMS: usize = 1 << 20;
+
+/// 已提交块的行数（0047）：恢复、flush 与 compaction 都按它切块，块的大小因而与数据怎样进入内存无关。
+/// 同一源的块按 `row_start` 首尾相接，除最后一块外都恰为这个行数。
+#[cfg(not(feature = "filter-parallel-test"))]
+pub(crate) const CHUNK_ROWS: usize = 8192;
+/// 隔离构建取小块，使测试的小数据也落在多块布局上，走到切块、发布重映射与多块读路径（同 0045 的最小粒度）。
+#[cfg(feature = "filter-parallel-test")]
+pub(crate) const CHUNK_ROWS: usize = 8;
+
+// compaction 逐块写出一个输出：块长是写入分片的整数倍时，写入的调用序列与整批写入相同，文件逐字节一致
+// （`parquet_file::SegmentWriter`）。隔离构建的小块只要求整除分片，不要求文件逐字节一致。
+#[cfg(not(feature = "filter-parallel-test"))]
+const _: () = assert!(CHUNK_ROWS.is_multiple_of(crate::storage::parquet_file::WRITE_SLICE_ROWS));
+#[cfg(feature = "filter-parallel-test")]
+const _: () = assert!(crate::storage::parquet_file::WRITE_SLICE_ROWS.is_multiple_of(CHUNK_ROWS));
 
 /// 扫描顺序上连续的一段行。
 struct Segment {
@@ -8632,14 +8749,7 @@ mod tests {
         assert!(
             handle
                 .write()
-                .publish_generation(
-                    &work,
-                    outcome.manifest,
-                    &mapping,
-                    outcome.data,
-                    outcome.norms,
-                    true
-                )
+                .publish_generation(&work, outcome.manifest, &mapping, outcome.pieces, true)
                 .is_err()
         );
         assert!(matches!(
@@ -8954,13 +9064,9 @@ mod tests {
             c.persistent_mut().unwrap().freeze_active(false).unwrap();
             let work = c.persistent().unwrap().front().unwrap();
             let materialized = work.table.materialize(c.schema()).unwrap();
-            let mut decoded = crate::storage::arrow_data::decode_data_batch(
-                c.schema(),
-                materialized.data.as_ref().unwrap(),
-            )
-            .unwrap();
+            let mut pieces =
+                super::decode_pieces(c.schema(), materialized.data.as_ref().unwrap()).unwrap();
             let mut mapping = materialized.mapping;
-            let mut norms = vec![1.0, 2.0];
             match mode {
                 0 => mapping.swap(0, 1),
                 1 => mapping[0] = Some(8),
@@ -8968,22 +9074,15 @@ mod tests {
                 3 => {
                     mapping.pop();
                 }
-                4 => norms.clear(),
-                _ => decoded.seqs[0] += 1,
+                4 => pieces[0].norms.clear(),
+                _ => pieces[0].data.seqs[0] += 1,
             }
             let manifest = c.persistent().unwrap().manifest.clone();
             let sources: Vec<_> = c.chunks.values().map(|c| c.source).collect();
             let seq = c.next_seq;
             assert!(
-                c.publish_generation(
-                    &work,
-                    manifest.clone(),
-                    &mapping,
-                    Some(decoded),
-                    norms,
-                    false
-                )
-                .is_err()
+                c.publish_generation(&work, manifest.clone(), &mapping, pieces, false)
+                    .is_err()
             );
             assert_eq!(c.persistent().unwrap().manifest, manifest);
             assert_eq!(

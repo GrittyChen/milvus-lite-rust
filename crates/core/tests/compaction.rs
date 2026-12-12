@@ -752,6 +752,7 @@ fn active_delete_does_not_shadow_the_committed_delete_used_to_remove_old_rows() 
             .path()
             .join("collections/c/partitions/_default")
             .join(data),
+        None,
     )
     .unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
@@ -818,6 +819,7 @@ fn recovery_keeps_committed_delete_separate_from_newer_wal_delete() {
             .path()
             .join("collections/c/partitions/_default")
             .join(data),
+        None,
     )
     .unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);

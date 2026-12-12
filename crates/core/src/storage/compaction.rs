@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::collection::Chunk;
+use crate::collection::{CHUNK_ROWS, Chunk, Piece};
 use crate::data::{ColumnData, Pk};
 use crate::error::{EngineError, Result};
 use crate::schema::CollectionSchema;
@@ -49,10 +49,16 @@ pub(crate) struct Target {
 
 #[derive(Debug)]
 pub(crate) struct Output {
-    pub data: DecodedData,
-    pub norms: Vec<f32>,
+    /// 按 [`CHUNK_ROWS`] 切好的块（0047）；`Target::row` 是输出内的行号，不按块重新编号。
+    pub pieces: Vec<Piece>,
     pub temp: PathBuf,
     pub relative: Option<String>,
+}
+
+impl Output {
+    pub fn rows(&self) -> usize {
+        self.pieces.iter().map(Piece::rows).sum()
+    }
 }
 
 #[derive(Debug)]
@@ -277,48 +283,51 @@ pub(crate) fn prepare(
         outputs: Vec::new(),
         input_rows,
     };
+    let vectors = schema.vector_count();
     for (output, rows) in retained.chunks(OUTPUT_ROWS).enumerate() {
         if cancelled() {
             return Err(EngineError::Closed);
         }
-        let mut data = DecodedData {
-            columns: schema.fields.iter().map(ColumnData::empty).collect(),
-            seqs: Vec::with_capacity(rows.len()),
-            meta: schema
-                .enable_dynamic_field
-                .then(|| Vec::with_capacity(rows.len())),
-        };
-        let vectors = schema.vector_count();
-        let mut norms = Vec::with_capacity(rows.len() * vectors);
-        for (target, &(seq, i, block, row, physical)) in rows.iter().enumerate() {
-            let chunk = &prepared.inputs[i].chunks[block];
-            for (dst, src) in data.columns.iter_mut().zip(&chunk.columns) {
-                dst.push_row(src, row);
-            }
-            data.seqs.push(seq);
-            norms.extend_from_slice(
-                chunk
-                    .norms
-                    .get(row * vectors..(row + 1) * vectors)
-                    .ok_or_else(|| storage("compaction vector norm missing"))?,
-            );
-            if let Some(meta) = &mut data.meta {
-                meta.push(
+        // 拼的时候就按块切开：整个输出不再以一份数据加一份 Arrow 批同时存在。
+        let mut pieces = Vec::with_capacity(rows.len().div_ceil(CHUNK_ROWS));
+        for (piece, rows) in rows.chunks(CHUNK_ROWS).enumerate() {
+            let mut data = DecodedData {
+                columns: schema.fields.iter().map(ColumnData::empty).collect(),
+                seqs: Vec::with_capacity(rows.len()),
+                meta: schema
+                    .enable_dynamic_field
+                    .then(|| Vec::with_capacity(rows.len())),
+            };
+            let mut norms = Vec::with_capacity(rows.len() * vectors);
+            for (offset, &(seq, i, block, row, physical)) in rows.iter().enumerate() {
+                let chunk = &prepared.inputs[i].chunks[block];
+                for (dst, src) in data.columns.iter_mut().zip(&chunk.columns) {
+                    dst.push_row(src, row);
+                }
+                data.seqs.push(seq);
+                norms.extend_from_slice(
                     chunk
-                        .meta
-                        .as_ref()
-                        .and_then(|v| v.get(row))
-                        .ok_or_else(|| storage("compaction meta missing"))?
-                        .clone(),
+                        .norms
+                        .get(row * vectors..(row + 1) * vectors)
+                        .ok_or_else(|| storage("compaction vector norm missing"))?,
                 );
+                if let Some(meta) = &mut data.meta {
+                    meta.push(
+                        chunk
+                            .meta
+                            .as_ref()
+                            .and_then(|v| v.get(row))
+                            .ok_or_else(|| storage("compaction meta missing"))?
+                            .clone(),
+                    );
+                }
+                prepared.mapping[i][physical] = Some(Target {
+                    output,
+                    row: piece * CHUNK_ROWS + offset,
+                });
             }
-            prepared.mapping[i][physical] = Some(Target {
-                output,
-                row: target,
-            });
+            pieces.push(Piece { data, norms });
         }
-        let batch = arrow_data::data_batch(schema, &data.seqs, &data.columns, data.meta.as_deref())
-            .map_err(storage)?;
         let temp = dir
             .join("partitions")
             .join(&partition)
@@ -328,19 +337,45 @@ pub(crate) fn prepare(
                 std::process::id(),
                 TEMP_NUMBER.fetch_add(1, Ordering::Relaxed)
             ));
-        // write_new 在返回前完成 Parquet 收尾和文件 fsync；提交锁只负责目录与 manifest。
+        // 先登记再创建文件：中途失败时由 Prepared 的 Drop 清理临时名。
         prepared.outputs.push(Output {
-            data,
-            norms,
+            pieces,
             temp,
             relative: None,
         });
-        parquet_file::write_new(&prepared.outputs[output].temp, &batch).map_err(storage)?;
+        write_output(schema, &prepared.outputs[output])?;
         if cancelled() {
             return Err(EngineError::Closed);
         }
     }
     Ok(prepared)
+}
+
+/// 逐块转成 Arrow 依次写入同一个文件；块长是写入分片的整数倍，文件与整批写入逐字节相同（0047）。
+/// 返回前完成 Parquet 收尾和文件 fsync；提交锁只负责目录与 manifest。
+fn write_output(schema: &CollectionSchema, output: &Output) -> Result<()> {
+    let mut writer = None;
+    for piece in &output.pieces {
+        let batch = arrow_data::data_batch(
+            schema,
+            &piece.data.seqs,
+            &piece.data.columns,
+            piece.data.meta.as_deref(),
+        )
+        .map_err(storage)?;
+        let writer = match &mut writer {
+            Some(writer) => writer,
+            None => writer.insert(
+                parquet_file::SegmentWriter::create(&output.temp, batch.schema())
+                    .map_err(storage)?,
+            ),
+        };
+        writer.write(&batch).map_err(storage)?;
+    }
+    writer
+        .ok_or_else(|| storage("compaction output is empty"))?
+        .finish()
+        .map_err(storage)
 }
 
 pub(crate) fn sequence_range(relative: &str) -> Result<(u64, u64)> {
@@ -364,15 +399,16 @@ pub(crate) fn sequence_range(relative: &str) -> Result<(u64, u64)> {
 pub(crate) fn promote(dir: &Path, prepared: &mut Prepared, pins: &PinnedFiles) -> Result<()> {
     let partition = dir.join("partitions").join(&prepared.partition);
     for output in &mut prepared.outputs {
+        // 输出按 `_seq` 升序：首块的首行与末块的末行就是整个输出的范围。
         let min = *output
-            .data
-            .seqs
+            .pieces
             .first()
+            .and_then(|piece| piece.data.seqs.first())
             .ok_or_else(|| storage("compaction output is empty"))?;
         let mut max = *output
-            .data
-            .seqs
+            .pieces
             .last()
+            .and_then(|piece| piece.data.seqs.last())
             .ok_or_else(|| storage("compaction output is empty"))?;
         let mut chosen = None;
         for _ in 0..10_000 {
@@ -629,22 +665,26 @@ mod tests {
             input_rows: 2,
             outputs: vec![
                 Output {
-                    data: DecodedData {
-                        columns: Vec::new(),
-                        meta: None,
-                        seqs: vec![1],
-                    },
-                    norms: Vec::new(),
+                    pieces: vec![Piece {
+                        data: DecodedData {
+                            columns: Vec::new(),
+                            meta: None,
+                            seqs: vec![1],
+                        },
+                        norms: Vec::new(),
+                    }],
                     temp: first.clone(),
                     relative: None,
                 },
                 Output {
-                    data: DecodedData {
-                        columns: Vec::new(),
-                        meta: None,
-                        seqs: vec![2],
-                    },
-                    norms: Vec::new(),
+                    pieces: vec![Piece {
+                        data: DecodedData {
+                            columns: Vec::new(),
+                            meta: None,
+                            seqs: vec![2],
+                        },
+                        norms: Vec::new(),
+                    }],
                     temp: root.path().join("missing.tmp"),
                     relative: None,
                 },

@@ -1331,7 +1331,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("d.parquet");
         crate::storage::parquet_file::write_new(&path, &batch).unwrap();
-        let read = crate::storage::parquet_file::read_all(&path).unwrap();
+        let read = crate::storage::parquet_file::read_all(&path, None).unwrap();
         let read_list = read[0]
             .column(2)
             .as_any()

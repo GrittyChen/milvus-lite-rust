@@ -788,15 +788,18 @@ mod tests {
             include_bytes!("../../tests/fixtures/schema_3x.json"),
         )
         .unwrap();
-        let source = crate::storage::parquet_file::read_all(&{
-            let path = root.path().join("source.parquet");
-            fs::write(
-                &path,
-                include_bytes!("../../tests/fixtures/data_3x.parquet"),
-            )
-            .unwrap();
-            path
-        })
+        let source = crate::storage::parquet_file::read_all(
+            &{
+                let path = root.path().join("source.parquet");
+                fs::write(
+                    &path,
+                    include_bytes!("../../tests/fixtures/data_3x.parquet"),
+                )
+                .unwrap();
+                path
+            },
+            None,
+        )
         .unwrap();
         let data = source[0].clone();
         let delta_schema = Arc::new(Schema::new(vec![
@@ -932,7 +935,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/data_3x.parquet"),
         )
         .unwrap();
-        let data = crate::storage::parquet_file::read_all(&fixture).unwrap();
+        let data = crate::storage::parquet_file::read_all(&fixture, None).unwrap();
         let error = flush_generation(
             &collection,
             &Manifest::default(),
@@ -969,7 +972,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/data_3x.parquet"),
         )
         .unwrap();
-        let data = crate::storage::parquet_file::read_all(&fixture).unwrap();
+        let data = crate::storage::parquet_file::read_all(&fixture, None).unwrap();
         let too_low = flush_generation(
             &collection,
             &Manifest::default(),
@@ -1019,7 +1022,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/data_3x.parquet"),
         )
         .unwrap();
-        let data = crate::storage::parquet_file::read_all(&fixture).unwrap();
+        let data = crate::storage::parquet_file::read_all(&fixture, None).unwrap();
 
         fs_commit::inject_manifest_dir_sync_failure_once();
         let error = flush_generation(

@@ -113,8 +113,8 @@ pub(crate) struct Part<'a> {
     pub norms: &'a [f32],
 }
 
-/// 一个 segment 的向量列。重开后一个段按 Parquet 行组分成多块，flush 刚写出时是一块；图的行号一律是
-/// 段内行号（块起点 + 块内行号），两种布局建出、读入的是同一张图。范数（[`flat::norm`]，只有 COSINE 使用）
+/// 一个 segment 的向量列。已提交段按 `CHUNK_ROWS` 分成多块，重开与 flush 刚写出时相同（0047）；图的行号一律是
+/// 段内行号（块起点 + 块内行号），与块的边界无关，建出、读入的是同一张图。范数（[`flat::norm`]，只有 COSINE 使用）
 /// 沿用块上 `行号 * 向量列数 + 向量列序号` 的交错布局（[`flat::row_norms`]）。
 #[derive(Clone, Copy)]
 pub(crate) struct Vectors<'a> {

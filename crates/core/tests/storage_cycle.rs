@@ -144,7 +144,7 @@ fn wal_memtable_flush_bitmap_and_reopen_keep_dict_order() {
     let path = collection_dir
         .join("partitions/_default")
         .join(&reopened.manifest.partitions["_default"].data_files[0]);
-    let parquet = parquet_file::read_all(&path).unwrap();
+    let parquet = parquet_file::read_all(&path, None).unwrap();
     let decoded = arrow_data::decode_data_batch(&schema, &parquet[0]).unwrap();
     assert_eq!(decoded.columns[0], ColumnData::Int64(vec![1, 3, 2]));
     assert_eq!(decoded.seqs, [4, 3, 6]);

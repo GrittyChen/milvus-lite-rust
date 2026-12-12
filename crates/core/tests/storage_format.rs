@@ -88,7 +88,7 @@ fn reads_data_parquet_written_by_3x() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("data_000001_000002.parquet");
     fs::write(&path, include_bytes!("fixtures/data_3x.parquet")).unwrap();
-    let batches = parquet_file::read_all(&path).unwrap();
+    let batches = parquet_file::read_all(&path, None).unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
     let ids: Vec<i64> = batches
         .iter()
@@ -142,7 +142,7 @@ fn reads_delta_wal_and_parquet_written_by_3x() {
     assert_eq!(decoded.pks, [milvus_lite_core::Pk::Int64(10)]);
     assert_eq!(decoded.seqs, [3]);
 
-    let parquet = parquet_file::read_all(&parquet_path).unwrap();
+    let parquet = parquet_file::read_all(&parquet_path, None).unwrap();
     assert_eq!(parquet.len(), 1);
     let decoded = arrow_data::decode_delta_batch(&schema, &parquet[0]).unwrap();
     assert_eq!(decoded.pks, [milvus_lite_core::Pk::Int64(10)]);

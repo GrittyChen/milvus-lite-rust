@@ -150,16 +150,20 @@ pub struct FlushOutcome {
     pub(crate) partitioned: Option<PartitionFlushOutcome>,
     pub manifest: Manifest,
     pub mapping: Vec<Option<usize>>,
-    /// 与实际写出 Parquet 相同的批次，锁外解码后交给读取视图。
-    pub data: Option<DecodedData>,
-    pub norms: Vec<f32>,
+    /// 与实际写出 Parquet 相同的批次，锁外按块切片解码后交给读取视图；没有数据时为空。
+    pub(crate) pieces: Vec<crate::collection::Piece>,
     pub post_commit_error: Option<PostCommitError>,
 }
 
 pub(crate) struct FlushedPartition {
     pub id: u32,
-    pub data: DecodedData,
-    pub norms: Vec<f32>,
+    pub pieces: Vec<crate::collection::Piece>,
+}
+
+impl FlushedPartition {
+    pub fn rows(&self) -> usize {
+        self.pieces.iter().map(crate::collection::Piece::rows).sum()
+    }
 }
 pub(crate) struct PartitionFlushOutcome {
     pub mapping: Vec<Option<(u32, usize)>>,
@@ -372,7 +376,7 @@ impl PersistentCollection {
             .outputs
             .iter()
             .zip(ids)
-            .map(|(o, id)| (*id, o.data.seqs.len()))
+            .map(|(o, id)| (*id, o.rows()))
             .collect();
         self.visibility.compacted(rows, &outputs, order)?;
         self.next_source = self
@@ -1024,7 +1028,7 @@ impl PersistentCollection {
             targets.push((data.id, source));
             sources.push((
                 source,
-                data.data.seqs.len(),
+                data.rows(),
                 crate::storage::visibility::partitions::SourceKind::Immutable(data.id),
             ));
             names.push(((name.to_owned(), added[0].clone()), source));
@@ -1208,77 +1212,73 @@ pub fn flush_one(
     if generation.partitioned {
         return flush_one_partitioned(dir, manifest, generation, schema, sync_inherited_files);
     }
-    let (materialized, data, norms) =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(feature = "fault-injection")]
-            if PREPARE_PANIC.with(|slot| slot.replace(false)) {
-                panic!("injected flush preparation panic");
-            }
-            let materialized =
-                generation
-                    .table
-                    .materialize(schema)
-                    .map_err(|error| FlushError {
-                        path: dir.to_path_buf(),
-                        phase: CommitPhase::BeforeReplace,
-                        reason: error.to_string(),
-                        committed_manifest: None,
-                        cleanup_failed: false,
-                    })?;
-            let data = materialized
-                .data
-                .as_ref()
-                .map(|batch| arrow_data::decode_data_batch(schema, batch))
-                .transpose()
-                .map_err(|error| FlushError {
+    let (materialized, pieces) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(feature = "fault-injection")]
+        if PREPARE_PANIC.with(|slot| slot.replace(false)) {
+            panic!("injected flush preparation panic");
+        }
+        let materialized = generation
+            .table
+            .materialize(schema)
+            .map_err(|error| FlushError {
+                path: dir.to_path_buf(),
+                phase: CommitPhase::BeforeReplace,
+                reason: error.to_string(),
+                committed_manifest: None,
+                cleanup_failed: false,
+            })?;
+        // 没有数据行的代（例如只有删除）没有数据批，也就没有块。
+        let pieces = match &materialized.data {
+            Some(batch) => {
+                crate::collection::decode_pieces(schema, batch).map_err(|error| FlushError {
                     path: dir.to_path_buf(),
                     phase: CommitPhase::BeforeReplace,
                     reason: error.to_string(),
                     committed_manifest: None,
                     cleanup_failed: false,
-                })?;
-            let norms = data
-                .as_ref()
-                .map_or_else(Vec::new, |decoded| crate::flat::row_norms(&decoded.columns));
-            // 钩子的诊断失败必须落在提交点之前，不能跳过已提交数据的锁内发布。
-            #[cfg(feature = "fault-injection")]
-            BEFORE_COMMIT_PAUSE.with(|slot| -> Result<(), FlushError> {
-                if let Some((entered, resume)) = slot.borrow_mut().take() {
-                    let error = |reason: String| FlushError {
-                        path: dir.to_path_buf(),
-                        phase: CommitPhase::BeforeReplace,
-                        reason,
-                        committed_manifest: None,
-                        cleanup_failed: false,
-                    };
-                    entered.send(()).map_err(|cause| error(cause.to_string()))?;
-                    resume.recv().map_err(|cause| error(cause.to_string()))?;
-                }
-                Ok(())
-            })?;
-            generation
-                .sync_and_close_wal(dir)
-                .map_err(|reason| FlushError {
-                    path: dir.join("wal"),
+                })?
+            }
+            None => Vec::new(),
+        };
+        // 钩子的诊断失败必须落在提交点之前，不能跳过已提交数据的锁内发布。
+        #[cfg(feature = "fault-injection")]
+        BEFORE_COMMIT_PAUSE.with(|slot| -> Result<(), FlushError> {
+            if let Some((entered, resume)) = slot.borrow_mut().take() {
+                let error = |reason: String| FlushError {
+                    path: dir.to_path_buf(),
                     phase: CommitPhase::BeforeReplace,
                     reason,
                     committed_manifest: None,
                     cleanup_failed: false,
-                })?;
-            Ok::<_, FlushError>((materialized, data, norms))
-        }))
-        .unwrap_or_else(|payload| {
-            Err(FlushError {
-                path: dir.to_path_buf(),
+                };
+                entered.send(()).map_err(|cause| error(cause.to_string()))?;
+                resume.recv().map_err(|cause| error(cause.to_string()))?;
+            }
+            Ok(())
+        })?;
+        generation
+            .sync_and_close_wal(dir)
+            .map_err(|reason| FlushError {
+                path: dir.join("wal"),
                 phase: CommitPhase::BeforeReplace,
-                reason: format!(
-                    "flush preparation panicked: {}",
-                    crate::error::panic_description(payload.as_ref())
-                ),
+                reason,
                 committed_manifest: None,
                 cleanup_failed: false,
-            })
-        })?;
+            })?;
+        Ok::<_, FlushError>((materialized, pieces))
+    }))
+    .unwrap_or_else(|payload| {
+        Err(FlushError {
+            path: dir.to_path_buf(),
+            phase: CommitPhase::BeforeReplace,
+            reason: format!(
+                "flush preparation panicked: {}",
+                crate::error::panic_description(payload.as_ref())
+            ),
+            committed_manifest: None,
+            cleanup_failed: false,
+        })
+    })?;
     match flush::flush_generation_with_inherited_sync(
         dir,
         manifest,
@@ -1292,8 +1292,7 @@ pub fn flush_one(
             partitioned: None,
             manifest,
             mapping: materialized.mapping,
-            data,
-            norms,
+            pieces,
             post_commit_error: None,
         }),
         Err(error) if error.phase == CommitPhase::AfterReplace => {
@@ -1311,8 +1310,7 @@ pub fn flush_one(
                 partitioned: None,
                 manifest: (**manifest).clone(),
                 mapping: materialized.mapping,
-                data,
-                norms,
+                pieces,
                 post_commit_error: Some(if error.cleanup_failed {
                     PostCommitError::WalCleanup(error.reason)
                 } else {
@@ -1354,14 +1352,9 @@ fn flush_one_partitioned(
         let mut data = Vec::new();
         for (&id, batch) in &materialized.batches {
             if let Some(batch) = &batch.data {
-                let decoded = arrow_data::decode_data_batch(schema, batch)
+                let pieces = crate::collection::decode_pieces(schema, batch)
                     .map_err(|error| prepare_error(dir, error))?;
-                let norms = crate::flat::row_norms(&decoded.columns);
-                data.push(FlushedPartition {
-                    id,
-                    data: decoded,
-                    norms,
-                });
+                data.push(FlushedPartition { id, pieces });
             }
         }
         #[cfg(feature = "fault-injection")]
@@ -1441,8 +1434,7 @@ fn flush_one_partitioned(
             data,
         }),
         mapping: Vec::new(),
-        data: None,
-        norms: Vec::new(),
+        pieces: Vec::new(),
         post_commit_error,
     })
 }

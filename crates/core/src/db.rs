@@ -4556,8 +4556,7 @@ fn publish_flushed(
                 work,
                 outcome.manifest,
                 &outcome.mapping,
-                outcome.data,
-                outcome.norms,
+                outcome.pieces,
                 retry_manifest,
             )?;
         }
