@@ -4692,7 +4692,7 @@ fn recovery_error(error: recovery::RecoveryError) -> EngineError {
 
 fn cacheable_recovery_error(error: &recovery::RecoveryError) -> bool {
     use std::error::Error;
-    // 扫描失败及 WAL 真 I/O 故障可随环境恢复；引用文件缺失属于确定的目录损坏，WAL 中的 null 同样不会自愈。
+    // 扫描失败、WAL 真 I/O 故障与内存不足可随环境恢复；引用文件缺失属于确定的目录损坏，WAL 中的 null 同样不会自愈。
     match error {
         recovery::RecoveryError::Cleanup { .. } => return false,
         recovery::RecoveryError::Wal(crate::storage::wal::WalError::NullInRequiredColumn {
@@ -4705,6 +4705,9 @@ fn cacheable_recovery_error(error: &recovery::RecoveryError) -> bool {
     loop {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return io.kind() == std::io::ErrorKind::NotFound;
+        }
+        if cause.is::<std::collections::TryReserveError>() {
+            return false;
         }
         match cause.source() {
             Some(source) => cause = source,
@@ -4836,7 +4839,7 @@ mod tests {
                 c.get(&[Pk::Int64(1)], &["v".into()]).unwrap().rows.fields[0].1,
                 crate::ColumnData::FloatVector {
                     dim: 2,
-                    values: vec![4., 0.]
+                    values: vec![4., 0.].into()
                 }
             );
             drop(c);
@@ -5088,7 +5091,7 @@ mod tests {
             old.query("", &["v".into()], None, 0).unwrap().rows.fields[0].1,
             crate::ColumnData::FloatVector {
                 dim: 2,
-                values: vec![3., 0.]
+                values: vec![3., 0.].into()
             }
         );
         assert_eq!(
@@ -5133,7 +5136,7 @@ mod tests {
                 .1,
             crate::ColumnData::FloatVector {
                 dim: 2,
-                values: vec![5., 0.]
+                values: vec![5., 0.].into()
             }
         );
         reopened.close();
@@ -5847,6 +5850,7 @@ mod tests {
         };
         let deterministic = [
             RecoveryError::Arrow(ArrowDataError::ColumnCount),
+            RecoveryError::Arrow(ArrowDataError::VectorBuffer("broken layout".into())),
             RecoveryError::Visibility(VisibilityError::UnknownSource(SourceId(1))),
             RecoveryError::MemTable(MemTableError::PositionExhausted),
             RecoveryError::Unsupported("future content".into()),
@@ -5874,6 +5878,16 @@ mod tests {
             ),
         )));
         assert!(!cacheable_recovery_error(&nested_io));
+        let out_of_memory = || ArrowDataError::VectorAllocation {
+            values: usize::MAX,
+            source: Vec::<f32>::new().try_reserve_exact(usize::MAX).unwrap_err(),
+        };
+        assert!(!cacheable_recovery_error(&RecoveryError::Arrow(
+            out_of_memory()
+        )));
+        assert!(!cacheable_recovery_error(&RecoveryError::MemTable(
+            MemTableError::Arrow(out_of_memory())
+        )));
     }
 
     #[test]

@@ -109,7 +109,7 @@ fn drop_new_winner_restores_other_partition_and_get_keeps_order_and_duplicates()
         selected.rows.fields[0].1,
         milvus_lite_core::ColumnData::FloatVector {
             dim: 2,
-            values: vec![1., 0., 1., 0.]
+            values: vec![1., 0., 1., 0.].into()
         }
     );
     db.drop_partition("", "c", "a").unwrap();
@@ -123,7 +123,7 @@ fn drop_new_winner_restores_other_partition_and_get_keeps_order_and_duplicates()
             .1,
         milvus_lite_core::ColumnData::FloatVector {
             dim: 2,
-            values: vec![1., 0.]
+            values: vec![1., 0.].into()
         }
     );
     db.close();

@@ -106,65 +106,47 @@ fn int_param(value: Option<&serde_json::Value>, default: usize) -> Option<usize>
     usize::try_from(n).ok()
 }
 
-/// 一个 segment 在内存中的一块：从段内第 `start` 行起的向量（按行展开）与范数。
-pub(crate) struct Part<'a> {
-    pub start: usize,
-    pub values: &'a [f32],
-    pub norms: &'a [f32],
-}
-
-/// 一个 segment 的向量列。已提交段按 `CHUNK_ROWS` 分成多块，重开与 flush 刚写出时相同（0047）；图的行号一律是
-/// 段内行号（块起点 + 块内行号），与块的边界无关，建出、读入的是同一张图。范数（[`flat::norm`]，只有 COSINE 使用）
-/// 沿用块上 `行号 * 向量列数 + 向量列序号` 的交错布局（[`flat::row_norms`]）。
+/// 一个 segment 的向量列：源的整段连续向量（按行展开）与整段范数。已提交段按 `CHUNK_ROWS` 分成多块，
+/// 各块只持有源缓冲区上的一段视图（0047「同源向量连续存放」）；图的行号是段内行号，按 `行号 × 维度`
+/// 直接定位，与块的边界无关。束搜索按邻居随机读取向量，整源一段连续内存时页表项最少。范数（[`flat::norm`]，
+/// 只有 COSINE 使用）沿用 `行号 * 向量列数 + 向量列序号` 的交错布局（[`flat::row_norms`]）。
 #[derive(Clone, Copy)]
 pub(crate) struct Vectors<'a> {
-    parts: &'a [Part<'a>],
+    values: &'a [f32],
+    norms: &'a [f32],
     dim: usize,
     norm_stride: usize,
     norm_offset: usize,
-    /// 除最后一块外各块等长时为块长，按除法定位；否则为 0，按起点二分查找。
-    uniform: usize,
     rows: usize,
 }
 
 impl<'a> Vectors<'a> {
-    /// `parts` 须按 `start` 升序、首块从 0 开始且首尾相接；不满足时返回 None。
+    /// `values` 恰为整行、`norms` 恰为每行 `norm_stride` 个；不满足时返回 None。
     pub(crate) fn new(
-        parts: &'a [Part<'a>],
+        values: &'a [f32],
+        norms: &'a [f32],
         dim: usize,
         norm_stride: usize,
         norm_offset: usize,
     ) -> Option<Self> {
-        if dim == 0 || norm_stride == 0 || norm_offset >= norm_stride {
+        if dim == 0
+            || norm_stride == 0
+            || norm_offset >= norm_stride
+            || !values.len().is_multiple_of(dim)
+        {
             return None;
         }
-        let mut next = 0usize;
-        for part in parts {
-            let len = part.values.len() / dim;
-            if part.start != next
-                || part.values.len() != len * dim
-                || part.norms.len() < len * norm_stride
-            {
-                return None;
-            }
-            next += len;
+        let rows = values.len() / dim;
+        if Some(norms.len()) != rows.checked_mul(norm_stride) {
+            return None;
         }
-        let first = parts.first().map_or(0, |p| p.values.len() / dim);
-        let uniform = if first > 0
-            && parts.iter().enumerate().all(|(i, p)| {
-                p.start == i * first && (i + 1 == parts.len() || p.values.len() / dim == first)
-            }) {
-            first
-        } else {
-            0
-        };
         Some(Self {
-            parts,
+            values,
+            norms,
             dim,
             norm_stride,
             norm_offset,
-            uniform,
-            rows: next,
+            rows,
         })
     }
 
@@ -172,24 +154,13 @@ impl<'a> Vectors<'a> {
         self.rows
     }
 
-    fn locate(&self, i: u32) -> (&'a Part<'a>, usize) {
-        let i = i as usize;
-        let p = match i.checked_div(self.uniform) {
-            Some(p) => p,
-            None => self.parts.partition_point(|p| p.start <= i) - 1,
-        };
-        let part = &self.parts[p];
-        (part, i - part.start)
-    }
-
     fn row(&self, i: u32) -> &'a [f32] {
-        let (part, local) = self.locate(i);
-        &part.values[local * self.dim..(local + 1) * self.dim]
+        let i = i as usize;
+        &self.values[i * self.dim..(i + 1) * self.dim]
     }
 
     fn norm(&self, i: u32) -> f32 {
-        let (part, local) = self.locate(i);
-        part.norms[local * self.norm_stride + self.norm_offset]
+        self.norms[i as usize * self.norm_stride + self.norm_offset]
     }
 
     /// 提示 CPU 预取一行向量。图上的邻居在内存中随机分布，束搜索的时间大半花在等候选向量读入
@@ -1188,12 +1159,7 @@ mod tests {
     }
 
     fn vecs<'a>(values: &'a [f32], norms: &'a [f32]) -> Vectors<'a> {
-        let parts = Box::leak(Box::new([Part {
-            start: 0,
-            values,
-            norms,
-        }]));
-        Vectors::new(parts, DIM, 1, 0).expect("valid layout")
+        Vectors::new(values, norms, DIM, 1, 0).expect("valid layout")
     }
 
     fn params() -> Params {
@@ -1489,22 +1455,13 @@ mod tests {
         );
     }
 
-    /// 线程数只决定工作怎么分：1、2、3、8 条线程建出同一张图。规模走到批上限，含不在图中的行、多块布局、
+    /// 线程数只决定工作怎么分：1、2、3、8 条线程建出同一张图。规模走到批上限，含不在图中的行、
     /// 三种度量与多层。
     #[test]
     fn any_worker_count_builds_the_same_graph() {
         let values = data(6000, 43);
         let n = norms(&values, DIM);
-        let cuts = [0, 2500, 4001, 6000];
-        let parts: Vec<Part> = cuts
-            .windows(2)
-            .map(|w| Part {
-                start: w[0],
-                values: &values[w[0] * DIM..w[1] * DIM],
-                norms: &n[w[0]..w[1]],
-            })
-            .collect();
-        let v = Vectors::new(&parts, DIM, 1, 0).expect("valid layout");
+        let v = vecs(&values, &n);
         let present = |r: u32| r % 9 != 1;
         for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
             let build = |workers: usize| {
@@ -1991,69 +1948,23 @@ mod tests {
         let n = norms(&values, DIM);
         let interleaved: Vec<f32> = n.iter().flat_map(|&x| [f32::NAN, x]).collect();
         let a = build(Metric::Cosine, &values, &n);
-        let parts = [Part {
-            start: 0,
-            values: &values,
-            norms: &interleaved,
-        }];
-        let v = Vectors::new(&parts, DIM, 2, 1).expect("valid layout");
+        let v = Vectors::new(&values, &interleaved, DIM, 2, 1).expect("valid layout");
         let b = Graph::build(Metric::Cosine, v, params(), 7, &|_| true, &|| false, &|| 3)
             .expect("built");
         assert_eq!(a, b);
     }
 
-    /// 重开后一个段分成多块：等长与不等长的切分都与整块建出同一张图，检索结果也相同。
+    /// 向量不是整行、范数与行数不符时不构造。
     #[test]
-    fn a_segment_split_into_parts_builds_the_same_graph() {
-        let values = data(2500, 37);
+    fn vectors_require_whole_rows_and_matching_norms() {
+        let values = data(3, 37);
         let n = norms(&values, DIM);
-        let whole = build(Metric::Cosine, &values, &n);
-        for cuts in [vec![0, 1024, 2048], vec![0, 7, 1500, 2499]] {
-            let parts: Vec<Part> = cuts
-                .iter()
-                .enumerate()
-                .map(|(i, &start)| {
-                    let end = cuts.get(i + 1).copied().unwrap_or(2500);
-                    Part {
-                        start,
-                        values: &values[start * DIM..end * DIM],
-                        norms: &n[start..end],
-                    }
-                })
-                .collect();
-            let v = Vectors::new(&parts, DIM, 1, 0).expect("valid layout");
-            let g = Graph::build(Metric::Cosine, v, params(), 7, &|_| true, &|| false, &|| 3)
-                .expect("built");
-            assert_eq!(g, whole, "{cuts:?}");
-            let q = &data(1, 38)[..];
-            let query = Query::new(Metric::Cosine, q);
-            let mut scratch = Scratch::new();
-            assert_eq!(
-                bits(&hits(g.search(&query, v, 10, 64, None, None, &mut scratch))),
-                bits(&hits(whole.search(
-                    &query,
-                    vecs(&values, &n),
-                    10,
-                    64,
-                    None,
-                    None,
-                    &mut scratch
-                )))
-            );
-        }
-        let gap = [
-            Part {
-                start: 0,
-                values: &values[..DIM],
-                norms: &n[..1],
-            },
-            Part {
-                start: 2,
-                values: &values[DIM..2 * DIM],
-                norms: &n[1..2],
-            },
-        ];
-        assert!(Vectors::new(&gap, DIM, 1, 0).is_none());
+        assert!(Vectors::new(&values, &n, DIM, 1, 0).is_some());
+        assert!(Vectors::new(&values[..DIM * 2 + 1], &n, DIM, 1, 0).is_none());
+        assert!(Vectors::new(&values, &n[..2], DIM, 1, 0).is_none());
+        assert!(Vectors::new(&values, &n, DIM, 2, 1).is_none());
+        assert!(Vectors::new(&values, &n, DIM, 1, 1).is_none());
+        assert!(Vectors::new(&values, &n, 0, 1, 0).is_none());
     }
 
     #[test]

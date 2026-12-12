@@ -43,7 +43,7 @@ struct PreparedBucket {
     seqs: Vec<u64>,
     columns: Vec<ColumnData>,
     meta: Option<Vec<Map<String, Value>>>,
-    norms: Vec<f32>,
+    norms: crate::data::FloatBuf,
     wal: Option<arrow_array::RecordBatch>,
     decoded: Option<DecodedData>,
     partition: u32,
@@ -280,7 +280,7 @@ impl Collection {
                     })
                     .collect::<Vec<_>>()
             });
-            let norms = flat::row_norms(column_values);
+            let norms = flat::row_norms(column_values).into();
             let partition = self.resolve_write_partition(&name(bucket))?;
             let (wal, decoded) = if let Some(normalized) = normalized {
                 let wal = normalized
@@ -678,7 +678,7 @@ mod tests {
             ColumnData::Int64(vec![0]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1., 1.],
+                values: vec![1., 1.].into(),
             },
             crate::data::array::convert(
                 &s.fields[3],
@@ -946,7 +946,7 @@ mod tests {
             ColumnData::Int64(vec![0]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1., 1.],
+                values: vec![1., 1.].into(),
             },
             crate::data::array::convert(
                 &s.fields[3],

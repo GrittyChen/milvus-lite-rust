@@ -150,7 +150,7 @@ fn nullable_typed_columns_match_reference_all_routes() {
             ColumnData::Int64(vec![1, 2, 3, 4]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+                values: vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0].into(),
             },
             column,
             ColumnData::Json(
@@ -322,7 +322,8 @@ fn all_routes_match_reference_tree_corpus() {
                             .iter()
                             .flat_map(|v| v.as_array().unwrap())
                             .map(|v| v.as_f64().unwrap() as f32)
-                            .collect(),
+                            .collect::<Vec<f32>>()
+                            .into(),
                     },
                     DataType::Array => panic!("ARRAY is covered by its own truth fixture"),
                     DataType::Timestamptz => panic!("TIMESTAMPTZ has its own fixtures"),
@@ -467,7 +468,7 @@ fn array_columns_match_reference_routes_and_masks() {
             ColumnData::Int64(vec![1, 2, 3, 4]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1., 0., 1., 0., 1., 0., 1., 0.],
+                values: vec![1., 0., 1., 0., 1., 0., 1., 0.].into(),
             },
             column,
             ColumnData::Json(
@@ -645,7 +646,8 @@ fn arithmetic_matches_reference_corpus() {
                     .iter()
                     .flat_map(|v| v.as_array().unwrap())
                     .map(|v| v.as_f64().unwrap() as f32)
-                    .collect(),
+                    .collect::<Vec<f32>>()
+                    .into(),
             },
             DataType::Array => {
                 let input = crate::data::InputValues::Array(
@@ -779,7 +781,7 @@ fn arithmetic_ignores_out_of_range_values_in_null_slots() {
         ColumnData::Int64(vec![1, 2]),
         ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 0.0, 1.0, 0.0],
+            values: vec![1.0, 0.0, 1.0, 0.0].into(),
         },
         ColumnData::Nullable {
             values: Box::new(ColumnData::Int64(vec![1 << 62, 5])),
@@ -855,7 +857,7 @@ fn python_arithmetic_respects_resource_limits() {
         ColumnData::Int64(vec![1, 2]),
         ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 0.0, 1.0, 0.0],
+            values: vec![1.0, 0.0, 1.0, 0.0].into(),
         },
         crate::data::array::convert(
             &arr,
@@ -1021,7 +1023,7 @@ fn python_arithmetic_edge_values() {
         ColumnData::Int64(vec![1, 2]),
         ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 0.0, 1.0, 0.0],
+            values: vec![1.0, 0.0, 1.0, 0.0].into(),
         },
         ColumnData::Array(crate::data::array::ArrayData {
             element_type: DataType::Double,
@@ -1146,7 +1148,7 @@ fn json_field_paths_validate_then_locate() {
             ColumnData::Int64((1..=texts.len() as i64).collect()),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1.0; 2 * texts.len()],
+                values: vec![1.0; 2 * texts.len()].into(),
             },
             ColumnData::Json(texts.to_vec()),
             ColumnData::Json(others.to_vec()),
@@ -1318,7 +1320,7 @@ fn python_route_reads_integer_and_text_columns() {
         ColumnData::Int64(vec![1, 2, 3]),
         ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0; 6],
+            values: vec![1.0; 6].into(),
         },
         ColumnData::Int8(vec![i8::MIN, i8::MAX, 0]),
         ColumnData::Int16(vec![i16::MIN, i16::MAX, 0]),
@@ -1676,7 +1678,7 @@ pub(crate) fn random_columns(rng: &mut Rng, n: usize) -> Vec<ColumnData> {
         ColumnData::Int64((0..n as i64).collect()),
         ColumnData::FloatVector {
             dim: 1,
-            values: vec![0.0; n],
+            values: vec![0.0; n].into(),
         },
         column(a, rng),
         column(b, rng),

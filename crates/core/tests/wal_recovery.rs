@@ -42,7 +42,7 @@ fn batch(schema: &CollectionSchema, kind: WalKind, n: i64) -> RecordBatch {
         ColumnData::Int64(ids),
         ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.25, -2.5, 0.0, 3.75],
+            values: vec![1.25, -2.5, 0.0, 3.75].into(),
         },
         ColumnData::VarChar(vec!["中文".into(), "longer text".into()]),
         ColumnData::Json(vec![br#"{"x":1}"#.to_vec(), br#"{"x":[2,3]}"#.to_vec()]),

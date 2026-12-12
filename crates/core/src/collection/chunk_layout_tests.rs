@@ -247,7 +247,7 @@ fn pieces_decode_like_the_whole_batch() {
     let empty = decode_pieces(&schema, &batch.slice(0, 0)).unwrap();
     assert_eq!(empty.len(), 1);
     assert_eq!(empty[0].rows(), 0);
-    assert!(piece_rows(&empty, schema.vector_count()).is_err());
+    assert!(piece_rows(&empty).is_err());
 }
 
 #[test]
@@ -267,28 +267,38 @@ fn piece_rows_enforce_the_block_size() {
         chunk.meta.as_deref(),
     )
     .unwrap();
-    let vectors = schema.vector_count();
     let pieces = decode_pieces(&schema, &batch).unwrap();
     assert_eq!(
         pieces.iter().map(Piece::rows).collect::<Vec<_>>(),
         [CHUNK_ROWS, CHUNK_ROWS, 3]
     );
-    assert_eq!(piece_rows(&pieces, vectors).unwrap(), total);
+    assert_eq!(piece_rows(&pieces).unwrap(), total);
     assert_eq!(piece_of(CHUNK_ROWS + 1), (1, 1));
     // 非末片不足一块、末片超过一块、范数缺失都拒绝。
     let short = decode_slices(&schema, &batch, CHUNK_ROWS - 1).unwrap();
-    assert!(piece_rows(&short, vectors).is_err());
+    assert!(piece_rows(&short).is_err());
     let long = decode_slices(&schema, &batch, CHUNK_ROWS + 1).unwrap();
-    assert!(piece_rows(&long, vectors).is_err());
+    assert!(piece_rows(&long).is_err());
     let mut pieces = pieces;
-    pieces[2].norms.pop();
-    assert!(piece_rows(&pieces, vectors).is_err());
+    let norms = pieces[2].norms.clone();
+    pieces[2].norms = norms.slice(0..norms.len() - 1);
+    assert!(piece_rows(&pieces).is_err());
+    pieces[2].norms = norms;
+    assert!(piece_rows(&pieces).is_ok());
+    // 没有换上视图的向量占位列拒绝。
+    for column in &mut pieces[2].data.columns {
+        if let ColumnData::FloatVector { values, .. } = column.values_mut() {
+            *values = FloatBuf::default();
+            break;
+        }
+    }
+    assert!(piece_rows(&pieces).is_err());
 }
 
 impl Collection {
     /// 0047 的布局不变量与主键引用（测试专用）：已提交块（代号 0）不超过 [`CHUNK_ROWS`] 行；同源已提交块按
-    /// 块 ID 顺序首尾相接、从 0 开始，除最后一块外都恰为 [`CHUNK_ROWS`] 行；每个主键引用指向主键相同、
-    /// 位次相同的存活行，存活行都有引用。
+    /// 块 ID 顺序首尾相接、从 0 开始，除最后一块外都恰为 [`CHUNK_ROWS`] 行，每个向量字段与范数都落在源的
+    /// 同一个连续缓冲区上（[`source_view`]）；每个主键引用指向主键相同、位次相同的存活行，存活行都有引用。
     pub(super) fn check_layout(&self) {
         let mut sources: BTreeMap<SourceId, Vec<(usize, &Chunk)>> = BTreeMap::new();
         for (&id, chunk) in &self.chunks {
@@ -311,6 +321,17 @@ impl Collection {
                     assert_eq!(chunk.live.len, CHUNK_ROWS, "{source:?}");
                 }
                 start += chunk.live.len;
+            }
+            for (pos, field) in self.schema.fields.iter().enumerate() {
+                if field.data_type == DataType::FloatVector {
+                    let view = source_view(
+                        chunks.iter().map(|(_, c)| (c.row_start, &*c.data)),
+                        pos,
+                        self.schema.vector_count(),
+                    )
+                    .unwrap_or_else(|| panic!("{source:?} {}", field.name));
+                    assert_eq!(view.values.len(), start * view.dim);
+                }
             }
         }
         let mut live = 0;
@@ -456,9 +477,538 @@ fn committed_blocks_keep_the_layout_through_every_publication() {
     let before = check(&db, &model);
     db.close();
 
+    // 恢复不漏出占位列：每批的向量列与范数都覆盖本批的行，同一段的各批共享源缓冲区。
+    let recovered =
+        crate::storage::recovery::load_committed(&root.path().join("collections/c")).unwrap();
+    let vectors = recovered.schema.vector_count();
+    for segment in &recovered.segments {
+        assert_eq!(segment.norms.len(), segment.batches.len());
+        for (batch, norms) in segment.batches.iter().zip(&segment.norms) {
+            let n = batch.seqs.len();
+            assert_eq!(norms.len(), n * vectors);
+            assert!(norms.same_buffer(&segment.norms[0]));
+            for column in &batch.columns {
+                if let ColumnData::FloatVector { dim, values } = column.values() {
+                    assert_eq!(values.len(), n * dim);
+                }
+            }
+        }
+    }
+    drop(recovered);
+
     // 重开后按读批切块，内容与 `_seq` 不变。
     let db = open(root.path());
     let after = check(&db, &model);
     assert_eq!(after, before);
+    db.close();
+}
+
+// ---- 同源向量连续存放（0047 第 1b 步） ----
+
+/// 主键、一个非 nullable 向量 `a`（3 维）与一个 nullable 向量 `v`（4 维，每 13 行一个空行）：
+/// 范数按行交错两列，`v` 的范数在第 1 列，错位会在 COSINE 下暴露。
+fn two_vector_batch(n: usize) -> (CollectionSchema, arrow_array::RecordBatch) {
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let mut a = FieldSchema::new("a", DataType::FloatVector);
+    a.dim = Some(3);
+    let mut v = field("v", DataType::FloatVector, true);
+    v.dim = Some(4);
+    let schema = CollectionSchema {
+        functions: Vec::new(),
+        fields: vec![id, a, v],
+        enable_dynamic_field: false,
+        properties: Vec::new(),
+    };
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let a_values: Vec<f32> = (0..n * 3).map(|_| next()).collect();
+    let valid: Vec<bool> = (0..n).map(|row| row % 13 != 5).collect();
+    let v_values: Vec<f32> = (0..n)
+        .flat_map(|row| {
+            let values: [f32; 4] = std::array::from_fn(|_| next());
+            if valid[row] { values } else { [0.0; 4] }
+        })
+        .collect();
+    let columns = vec![
+        ColumnData::Int64((0..n as i64).collect()),
+        ColumnData::FloatVector {
+            dim: 3,
+            values: a_values.into(),
+        },
+        ColumnData::FloatVector {
+            dim: 4,
+            values: v_values.into(),
+        }
+        .with_validity(&valid),
+    ];
+    let seqs: Vec<u64> = (1..=n as u64).collect();
+    let batch = crate::storage::arrow_data::data_batch(&schema, &seqs, &columns, None).unwrap();
+    (schema, batch)
+}
+
+fn source_chunks(pieces: Vec<Piece>) -> Vec<Chunk> {
+    let mut row_start = 0;
+    pieces
+        .into_iter()
+        .map(|piece| {
+            let n = piece.rows();
+            let chunk = committed_chunk(
+                piece,
+                (row_start as u64..(row_start + n) as u64).collect(),
+                SourceBits::from_live(&vec![true; n]),
+                SourceId(1),
+                row_start,
+            );
+            row_start += n;
+            chunk
+        })
+        .collect()
+}
+
+fn graph_task(
+    metric: crate::index::Metric,
+    epoch: &Arc<std::sync::atomic::AtomicU64>,
+) -> crate::graph_build::GraphTask {
+    crate::graph_build::GraphTask {
+        collection: std::sync::Weak::new(),
+        chunks: Vec::new(),
+        epoch: Arc::clone(epoch),
+        seen: 0,
+        field_pos: 2,
+        field_name: "v".into(),
+        metric,
+        dim: 4,
+        norm_stride: 2,
+        norm_offset: 1,
+        params: crate::hnsw::Params {
+            m: 8,
+            ef_construction: 32,
+        },
+        indexes_dir: std::path::PathBuf::from("indexes"),
+        segment_path: std::path::PathBuf::from("data_1.parquet"),
+        attempts: 0,
+        not_before: None,
+    }
+}
+
+fn build_graph(
+    task: &crate::graph_build::GraphTask,
+    chunks: &[Chunk],
+) -> Result<Option<crate::hnsw::Graph>> {
+    let chunks: Vec<(usize, Arc<ChunkData>)> = chunks
+        .iter()
+        .map(|c| (c.row_start, Arc::clone(&c.data)))
+        .collect();
+    crate::graph_build::build(
+        task,
+        &chunks,
+        &std::sync::atomic::AtomicBool::new(false),
+        &|| 2,
+    )
+}
+
+/// 改一块的向量与范数视图。
+type EditViews = fn(&mut FloatBuf, &mut FloatBuf);
+
+/// 用 `edit` 改一块的向量 `v` 与范数的视图。
+fn edit_views(chunk: &mut Chunk, edit: EditViews) {
+    let mut data = (*chunk.data).clone();
+    if let ColumnData::FloatVector { values, .. } = data.columns[2].values_mut() {
+        edit(values, &mut data.norms);
+    }
+    chunk.data = Arc::new(data);
+}
+
+/// 把一块的向量 `v` 换成独占的副本：值不变，只是不再落在源缓冲区上。
+fn detach_vectors(chunk: &mut Chunk) {
+    edit_views(chunk, |values, _| *values = values.to_vec().into());
+}
+
+/// 布局核对的每一项各由一种错误布局守住：向量或范数不在同一缓冲区、起点错位（长度仍相符）、没有覆盖
+/// 整个源。
+#[test]
+fn source_view_rejects_detached_misplaced_and_partial_views() {
+    let n = CHUNK_ROWS * 2 + 5;
+    let (schema, batch) = two_vector_batch(n);
+    let layout = || source_chunks(decode_pieces(&schema, &batch).unwrap());
+    let view = |chunks: &[Chunk]| {
+        source_view(chunks.iter().map(|c| (c.row_start, &*c.data)), 2, 2).is_some()
+    };
+    assert!(view(&layout()));
+    // 起点与长度都不变，只换成另一个内容相同的缓冲区。
+    fn elsewhere(view: &FloatBuf) -> FloatBuf {
+        let copy = FloatBuf::from(view.whole().to_vec());
+        copy.slice(view.offset()..view.offset() + view.len())
+    }
+    let broken: [(&str, EditViews); 4] = [
+        ("detached vectors", |v, _| *v = elsewhere(v)),
+        ("detached norms", |_, n| *n = elsewhere(n)),
+        ("misplaced vectors", |v, _| *v = v.whole().slice(0..v.len())),
+        ("misplaced norms", |_, n| *n = n.whole().slice(0..n.len())),
+    ];
+    for (name, edit) in broken {
+        for index in [1, 2] {
+            let mut chunks = layout();
+            edit_views(&mut chunks[index], edit);
+            assert!(!view(&chunks), "{name} in block {index}");
+        }
+    }
+    assert!(!view(&layout()[..2]), "missing last block");
+    assert!(!view(&[]));
+}
+
+/// 解码出的各片、换上视图后的各块，向量与范数都落在同一个源缓冲区上，首尾相接；源缓冲区恰为整源。
+#[test]
+fn decoded_pieces_share_one_source_buffer() {
+    let n = CHUNK_ROWS * 2 + 5;
+    let (schema, batch) = two_vector_batch(n);
+    let pieces = decode_pieces(&schema, &batch).unwrap();
+    assert_eq!(pieces.len(), 3);
+    let chunks = source_chunks(pieces);
+    for field_pos in [1, 2] {
+        let view = source_view(chunks.iter().map(|c| (c.row_start, &*c.data)), field_pos, 2)
+            .expect("contiguous source view");
+        assert_eq!(view.values.len(), n * view.dim);
+        assert_eq!(view.norms.len(), n * 2);
+        for chunk in &chunks {
+            let (dim, values, _) = vector_values(&chunk.columns[field_pos]);
+            assert!(std::ptr::eq(
+                values.as_ptr(),
+                view.values[chunk.row_start * dim..].as_ptr()
+            ));
+        }
+    }
+    // 值与整批解码逐位相同。
+    let whole = crate::storage::arrow_data::decode_data_batch(&schema, &batch).unwrap();
+    let view = source_view(chunks.iter().map(|c| (c.row_start, &*c.data)), 2, 2).unwrap();
+    assert_eq!(&*view.values, vector_values(&whole.columns[2]).1);
+    assert_eq!(&*view.norms, flat::row_norms(&whole.columns).as_slice());
+}
+
+/// 多块的段与同样数据放在一段独立的连续内存里（切块之前的布局）时建出同一张图，检索结果逐位相同
+/// （L2 与 COSINE）；向量视图不相接、块长不规则或超过 [`CHUNK_ROWS`] 时建图报错。
+#[test]
+fn a_multi_block_segment_builds_and_searches_like_one_buffer() {
+    use crate::index::Metric;
+    let n = CHUNK_ROWS + 300;
+    let (schema, batch) = two_vector_batch(n);
+    let decoded = crate::storage::arrow_data::decode_data_batch(&schema, &batch).unwrap();
+    let ColumnData::FloatVector { values, .. } = decoded.columns[2].values() else {
+        panic!("vector column");
+    };
+    let values = values.to_vec();
+    let norms = flat::row_norms(&decoded.columns);
+    let present = |row: u32| !decoded.columns[2].is_null(row as usize);
+    let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    for metric in [Metric::L2, Metric::Cosine] {
+        let task = graph_task(metric, &epoch);
+        let multi = source_chunks(decode_pieces(&schema, &batch).unwrap());
+        assert!(multi.len() > 1);
+        let graph = build_graph(&task, &multi).unwrap().expect("built");
+        let alone = crate::hnsw::Vectors::new(&values, &norms, 4, 2, 1).unwrap();
+        let expected = crate::hnsw::Graph::build(
+            metric,
+            alone,
+            task.params,
+            task.seed().unwrap(),
+            &present,
+            &|| false,
+            &|| 2,
+        )
+        .expect("built");
+        assert_eq!(graph, expected, "{metric:?}");
+        let view = source_view(multi.iter().map(|c| (c.row_start, &*c.data)), 2, 2).unwrap();
+        let shared = crate::hnsw::Vectors::new(&view.values, &view.norms, 4, 2, 1).unwrap();
+        let q = [0.25, -0.5, 0.75, 0.1];
+        let query = flat::Query::new(metric, &q);
+        let [a, b] = [shared, alone].map(|vectors| {
+            match graph.search(
+                &query,
+                vectors,
+                10,
+                32,
+                None,
+                None,
+                &mut crate::hnsw::Scratch::new(),
+            ) {
+                crate::hnsw::Search::Hits(hits) => hits
+                    .into_iter()
+                    .map(|(score, row)| (score.to_bits(), row))
+                    .collect::<Vec<_>>(),
+                crate::hnsw::Search::OverBudget => panic!("no budget was set"),
+            }
+        });
+        assert_eq!(a.len(), 10);
+        assert_eq!(a, b, "{metric:?}");
+
+        let mut detached = multi;
+        detach_vectors(&mut detached[1]);
+        assert!(build_graph(&task, &detached).is_err());
+        let irregular = source_chunks(decode_slices(&schema, &batch, CHUNK_ROWS - 1).unwrap());
+        assert!(build_graph(&task, &irregular).is_err());
+        let oversized = source_chunks(decode_slices(&schema, &batch, n).unwrap());
+        assert!(build_graph(&task, &oversized).is_err());
+    }
+}
+
+/// 检索时 graph_plan 先核对布局：块长不规则（不变量 2）或向量视图不相接的段即使挂着图也不走图，
+/// 改走 FLAT，结果与没有图时相同；布局正确的同一份数据走图。
+#[test]
+fn graph_plan_skips_segments_whose_layout_fails_the_check() {
+    use crate::index::Metric;
+    // 有效行须多于 ef × GRAPH_FLAT_FACTOR（ef 10）才走图。
+    let n = (CHUNK_ROWS + 300).max(10 * GRAPH_FLAT_FACTOR + 100);
+    let (schema, batch) = two_vector_batch(n);
+    let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let task = graph_task(Metric::L2, &epoch);
+    let regular = source_chunks(decode_pieces(&schema, &batch).unwrap());
+    let graph = Arc::new(build_graph(&task, &regular).unwrap().expect("built"));
+    let mut detached = source_chunks(decode_pieces(&schema, &batch).unwrap());
+    detach_vectors(detached.last_mut().unwrap());
+    let irregular = source_chunks(decode_slices(&schema, &batch, CHUNK_ROWS - 1).unwrap());
+    let indexes = [IndexSpec {
+        field_name: "v".into(),
+        index_type: "HNSW".into(),
+        metric_type: "L2".into(),
+        params: Map::new(),
+        search_params: Map::new(),
+    }];
+    let params: Map<String, Value> = [("ef".to_owned(), json!(10))].into_iter().collect();
+    for (chunks, uses_graph) in [(&regular, true), (&detached, false), (&irregular, false)] {
+        assert!(
+            chunks[0]
+                .data
+                .graphs
+                .publish(2, Arc::clone(&graph), &epoch, 0)
+        );
+        let plan = graph_plan(
+            &indexes,
+            chunks,
+            &schema.fields[2],
+            2,
+            2,
+            Metric::L2,
+            &params,
+            10,
+        );
+        assert_eq!(plan.segments.len(), usize::from(uses_graph));
+        assert_eq!(plan.excluded.iter().any(|&e| e), uses_graph);
+        if uses_graph {
+            continue;
+        }
+        let search = |indexes: &[IndexSpec]| {
+            let mut collection = Collection::new("c", schema.clone()).unwrap();
+            collection.chunks = chunks.iter().cloned().enumerate().collect();
+            collection.next_chunk = chunks.len();
+            collection.indexes = indexes.to_vec();
+            collection.load_state = LoadState::Loaded;
+            let request = SearchRequest {
+                anns_field: Some("v".into()),
+                vectors: QueryVectors::Dense(vec![vec![0.25, -0.5, 0.75, 0.1]]),
+                metric_type: Some("L2".into()),
+                limit: 10,
+                offset: 0,
+                output_fields: Vec::new(),
+                params: params.clone(),
+                negative_top_k: false,
+            };
+            collection
+                .search(
+                    request,
+                    &Compute::new(std::num::NonZeroUsize::new(2).unwrap()).unwrap(),
+                )
+                .unwrap()
+        };
+        let (with_graph, flat) = (search(&indexes), search(&[]));
+        assert_eq!(with_graph.hits.len(), 1);
+        assert_eq!(with_graph.hits, flat.hits);
+    }
+}
+
+fn vector_schema(partition_key: bool) -> CollectionSchema {
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let mut v = FieldSchema::new("v", DataType::FloatVector);
+    v.dim = Some(2);
+    let mut fields = vec![id, v];
+    if partition_key {
+        let mut k = FieldSchema::new("k", DataType::Int64);
+        k.is_partition_key = true;
+        fields.push(k);
+    }
+    CollectionSchema {
+        functions: Vec::new(),
+        fields,
+        enable_dynamic_field: false,
+        properties: Vec::new(),
+    }
+}
+
+fn vector_rows(ids: std::ops::Range<i64>, partition_key: bool) -> InsertBatch {
+    let n = ids.clone().count();
+    let mut columns = vec![
+        ("id".into(), InputValues::Int(ids.clone().collect())),
+        (
+            "v".into(),
+            InputValues::FloatVector {
+                dim: 2,
+                values: ids.clone().flat_map(|i| [i as f32, -(i as f32)]).collect(),
+            },
+        ),
+    ];
+    if partition_key {
+        // 同一次写入的各桶依次进块与 memtable，相邻桶随即尾合并；只用一个桶，写入后的共享才看得到。
+        columns.push(("k".into(), InputValues::Int(ids.map(|_| 7).collect())));
+    }
+    InsertBatch {
+        num_rows: n,
+        columns,
+    }
+}
+
+fn vector_buf(column: &ColumnData) -> &FloatBuf {
+    match column.values() {
+        ColumnData::FloatVector { values, .. } => values,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 每行的 id 与向量首值。
+type VectorRows = Vec<(i64, f32)>;
+
+/// 写入块与 memtable 批的向量，按块 ID 与批的次序。
+fn written_vectors(c: &Collection) -> (VectorRows, VectorRows) {
+    let rows = |columns: &[ColumnData]| {
+        let ColumnData::Int64(ids) = &columns[0] else {
+            panic!("int64 ids");
+        };
+        let values = vector_buf(&columns[1]);
+        ids.iter()
+            .enumerate()
+            .map(|(row, &id)| (id, values[row * 2]))
+            .collect::<Vec<_>>()
+    };
+    let chunks = c
+        .chunks
+        .values()
+        .filter(|chunk| chunk.generation != 0)
+        .flat_map(|chunk| rows(&chunk.columns))
+        .collect();
+    let batches = c
+        .persistent()
+        .unwrap()
+        .active
+        .read_batches()
+        .iter()
+        .flat_map(|batch| rows(&batch.columns))
+        .collect();
+    (chunks, batches)
+}
+
+/// 写入（普通集合与 partition key 集合）时块与 memtable 的批共享同一份向量；任一侧尾合并之后，
+/// 两边的值仍与写入的相同，互不影响。
+#[test]
+fn writes_share_vectors_with_the_memtable_until_a_tail_merge() {
+    for partition_key in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let db = open(root.path());
+        db.create_collection("", "c", vector_schema(partition_key))
+            .unwrap();
+        db.insert("", "c", vector_rows(0..3, partition_key))
+            .unwrap();
+        let handle = db.collection("", "c").unwrap();
+        {
+            let c = handle.read();
+            let batches = c.persistent().unwrap().active.read_batches();
+            for chunk in c.chunks.values().filter(|chunk| chunk.generation != 0) {
+                let values = vector_buf(&chunk.columns[1]);
+                assert!(
+                    batches
+                        .iter()
+                        .any(|batch| vector_buf(&batch.columns[1]).same_buffer(values)),
+                    "partition key {partition_key}"
+                );
+            }
+        }
+        db.insert("", "c", vector_rows(3..5, partition_key))
+            .unwrap();
+        db.insert("", "c", vector_rows(5..6, partition_key))
+            .unwrap();
+        let (mut chunks, mut batches) = written_vectors(&handle.read());
+        chunks.sort_by_key(|row| row.0);
+        batches.sort_by_key(|row| row.0);
+        let expected: Vec<(i64, f32)> = (0..6).map(|i| (i, i as f32)).collect();
+        assert_eq!(chunks, expected, "partition key {partition_key}");
+        assert_eq!(batches, expected, "partition key {partition_key}");
+        drop(handle);
+        db.close();
+    }
+}
+
+/// 等某个源缓冲区释放：维护线程可能还短暂持有刚退役的块。
+fn wait_released(weak: &std::sync::Weak<Vec<f32>>, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while weak.upgrade().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} buffer is still alive"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// 源缓冲区随块退役释放：flush 退役写入块与 memtable，compaction 退役输入段，drop 退役输出段。
+#[test]
+fn source_buffers_are_released_with_their_blocks() {
+    let root = tempfile::tempdir().unwrap();
+    let db = open(root.path());
+    db.create_collection("", "c", vector_schema(false)).unwrap();
+    let span = (CHUNK_ROWS + 5) as i64;
+    let first_weak = |db: &Db, generation_zero: bool| {
+        let handle = db.collection("", "c").unwrap();
+        let c = handle.read();
+        let chunk = c
+            .chunks
+            .values()
+            .find(|chunk| (chunk.generation == 0) == generation_zero)
+            .unwrap();
+        vector_buf(&chunk.columns[1]).weak()
+    };
+    db.insert("", "c", vector_rows(0..span, false)).unwrap();
+    let written = first_weak(&db, false);
+    db.flush_collection("", "c").unwrap();
+    wait_released(&written, "written");
+    let segment = first_weak(&db, true);
+    // 四个行数相同的段落在同一档，由维护线程合并。
+    for k in 1..4 {
+        db.insert("", "c", vector_rows(k * span..(k + 1) * span, false))
+            .unwrap();
+        db.flush_collection("", "c").unwrap();
+    }
+    let handle = db.collection("", "c").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while handle.read().persistent().unwrap().manifest.partitions["_default"]
+        .data_files
+        .len()
+        != 1
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "compaction did not run"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(handle);
+    wait_released(&segment, "compaction input");
+    let output = first_weak(&db, true);
+    assert!(output.upgrade().is_some());
+    db.drop_collection("", "c").unwrap();
+    wait_released(&output, "compaction output");
     db.close();
 }

@@ -284,12 +284,34 @@ pub(crate) fn prepare(
         input_rows,
     };
     let vectors = schema.vector_count();
+    // 每个 FLOAT_VECTOR 字段在源缓冲区中的序号；其余字段为 None。
+    let mut ordinal = 0;
+    let slots: Vec<Option<usize>> = schema
+        .fields
+        .iter()
+        .map(|field| {
+            (field.data_type == crate::schema::DataType::FloatVector).then(|| {
+                ordinal += 1;
+                ordinal - 1
+            })
+        })
+        .collect();
     for (output, rows) in retained.chunks(OUTPUT_ROWS).enumerate() {
         if cancelled() {
             return Err(EngineError::Closed);
         }
-        // 拼的时候就按块切开：整个输出不再以一份数据加一份 Arrow 批同时存在。
-        let mut pieces = Vec::with_capacity(rows.len().div_ceil(CHUNK_ROWS));
+        // 拼的时候就按块切开：整个输出不再以一份数据加一份 Arrow 批同时存在。向量与范数不经
+        // push_row，直接从输入块追加到该输出的连续缓冲区，各块持有其中一段（0047「同源向量连续存放」）。
+        let mut sink = arrow_data::SourceVectors::reserve(schema, rows.len()).map_err(storage)?;
+        let mut norms = Vec::new();
+        norms
+            .try_reserve_exact(
+                rows.len()
+                    .checked_mul(vectors)
+                    .ok_or_else(|| storage("compaction vector norms overflow"))?,
+            )
+            .map_err(storage)?;
+        let mut parts = Vec::with_capacity(rows.len().div_ceil(CHUNK_ROWS));
         for (piece, rows) in rows.chunks(CHUNK_ROWS).enumerate() {
             let mut data = DecodedData {
                 columns: schema.fields.iter().map(ColumnData::empty).collect(),
@@ -298,11 +320,23 @@ pub(crate) fn prepare(
                     .enable_dynamic_field
                     .then(|| Vec::with_capacity(rows.len())),
             };
-            let mut norms = Vec::with_capacity(rows.len() * vectors);
+            let mut valid = vec![Vec::with_capacity(rows.len()); vectors];
             for (offset, &(seq, i, block, row, physical)) in rows.iter().enumerate() {
                 let chunk = &prepared.inputs[i].chunks[block];
-                for (dst, src) in data.columns.iter_mut().zip(&chunk.columns) {
-                    dst.push_row(src, row);
+                for ((dst, src), slot) in data.columns.iter_mut().zip(&chunk.columns).zip(&slots) {
+                    let Some(k) = *slot else {
+                        dst.push_row(src, row);
+                        continue;
+                    };
+                    let ColumnData::FloatVector { dim, values } = src.values() else {
+                        return Err(storage("compaction input vector column has another type"));
+                    };
+                    sink.field(k).extend_from_slice(
+                        values
+                            .get(row * dim..(row + 1) * dim)
+                            .ok_or_else(|| storage("compaction vector value missing"))?,
+                    );
+                    valid[k].push(!src.is_null(row));
                 }
                 data.seqs.push(seq);
                 norms.extend_from_slice(
@@ -326,8 +360,22 @@ pub(crate) fn prepare(
                     row: piece * CHUNK_ROWS + offset,
                 });
             }
-            pieces.push(Piece { data, norms });
+            // 与逐行 push_row 相同：片内确有空行才带有效位（0038）。
+            for ((column, field), slot) in data.columns.iter_mut().zip(&schema.fields).zip(&slots) {
+                if let Some(k) = *slot {
+                    *column = ColumnData::empty(field).with_validity(&valid[k]);
+                }
+            }
+            parts.push(data);
         }
+        let norms = sink
+            .freeze(Some(norms), parts.iter_mut())
+            .map_err(storage)?;
+        let pieces: Vec<Piece> = parts
+            .into_iter()
+            .zip(norms)
+            .map(|(data, norms)| Piece { data, norms })
+            .collect();
         let temp = dir
             .join("partitions")
             .join(&partition)
@@ -671,7 +719,7 @@ mod tests {
                             meta: None,
                             seqs: vec![1],
                         },
-                        norms: Vec::new(),
+                        norms: Default::default(),
                     }],
                     temp: first.clone(),
                     relative: None,
@@ -683,7 +731,7 @@ mod tests {
                             meta: None,
                             seqs: vec![2],
                         },
-                        norms: Vec::new(),
+                        norms: Default::default(),
                     }],
                     temp: root.path().join("missing.tmp"),
                     relative: None,

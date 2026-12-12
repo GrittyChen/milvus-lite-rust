@@ -509,7 +509,7 @@ fn compaction_new_source_requires_a_sidecar_on_the_next_metric_load() {
                 ColumnData::Int64(vec![i as i64]),
                 ColumnData::FloatVector {
                     dim: 2,
-                    values: vec![1., 0.],
+                    values: vec![1., 0.].into(),
                 },
             ],
             None,

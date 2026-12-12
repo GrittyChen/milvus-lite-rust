@@ -441,7 +441,7 @@ mod tests {
                 ColumnData::Int64(vec![1, 2, 3]),
                 ColumnData::FloatVector {
                     dim: 1,
-                    values: vec![0.0, 0.0, 0.0],
+                    values: vec![0.0, 0.0, 0.0].into(),
                 },
                 ColumnData::Int32(vec![1, 5, 9]),
                 ColumnData::VarChar(vec!["ab".into(), "ac".into(), "b".into()]),

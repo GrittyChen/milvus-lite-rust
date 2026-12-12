@@ -173,13 +173,17 @@ pub(crate) fn row_norms(columns: &[ColumnData]) -> Vec<f32> {
             _ => None,
         })
         .collect();
-    let Some(&(first_dim, first_values)) = vectors.first() else {
-        return Vec::new();
-    };
-    let rows = first_values.len().checked_div(first_dim).unwrap_or(0);
+    let rows = vectors.first().map_or(0, |&(dim, values)| {
+        values.len().checked_div(dim).unwrap_or(0)
+    });
+    interleaved_norms(&vectors, rows)
+}
+
+/// 各向量字段（维度与前 `rows` 行的值）的范数，按 [`row_norms`] 的交错布局展开。
+pub(crate) fn interleaved_norms(vectors: &[(usize, &[f32])], rows: usize) -> Vec<f32> {
     let mut norms = Vec::with_capacity(rows * vectors.len());
     for row in 0..rows {
-        for (dim, values) in &vectors {
+        for (dim, values) in vectors {
             norms.push(norm(&values[row * dim..(row + 1) * dim]));
         }
     }

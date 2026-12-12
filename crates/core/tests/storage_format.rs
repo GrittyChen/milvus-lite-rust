@@ -118,7 +118,7 @@ fn reads_data_parquet_written_by_3x() {
         decoded.columns[1],
         milvus_lite_core::ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 2.0, 3.0, 4.0],
+            values: vec![1.0, 2.0, 3.0, 4.0].into(),
         }
     );
 }
@@ -202,7 +202,7 @@ fn sample_columns() -> [ColumnData; 3] {
         ColumnData::Int64(vec![99]),
         ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 2.0],
+            values: vec![1.0, 2.0].into(),
         },
     ]
 }

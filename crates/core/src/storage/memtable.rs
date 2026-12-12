@@ -701,7 +701,7 @@ mod tests {
         let mut malformed = data(&[2], &[2, 3]);
         malformed.columns[1] = ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 0.0, 1.0, 0.0],
+            values: vec![1.0, 0.0, 1.0, 0.0].into(),
         };
         mem.batches.push(Arc::new(malformed));
         mem.active.insert(
@@ -753,7 +753,7 @@ mod tests {
                 ColumnData::Int64(ids.to_vec()),
                 ColumnData::FloatVector {
                     dim: 2,
-                    values: [1.0, 2.0].repeat(ids.len()),
+                    values: [1.0, 2.0].repeat(ids.len()).into(),
                 },
             ],
             meta: None,

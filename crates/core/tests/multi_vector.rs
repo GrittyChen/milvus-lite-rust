@@ -278,7 +278,7 @@ fn stored_b(db: &Db, id: i64) -> Vec<f32> {
     let ColumnData::FloatVector { values, .. } = column else {
         panic!("b is not a vector column")
     };
-    values
+    values.to_vec()
 }
 
 #[test]

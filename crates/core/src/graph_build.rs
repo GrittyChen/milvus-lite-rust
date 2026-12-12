@@ -9,11 +9,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::collection::{ChunkData, Collection};
+use crate::collection::{CHUNK_ROWS, ChunkData, Collection};
 use crate::data::ColumnData;
 use crate::db::Db;
 use crate::error::{EngineError, Result};
-use crate::hnsw::{Graph, Params, Part, Vectors};
+use crate::hnsw::{Graph, Params, Vectors};
 use crate::index::Metric;
 use crate::lock_order::RwLock;
 
@@ -142,22 +142,21 @@ pub(crate) fn is_graph_file(name: &str) -> bool {
     name.ends_with(GRAPH_SUFFIX) || name.contains(GRAPH_TMP_MARKER)
 }
 
-/// 在段的各块上建图。空向量的行（nullable，0038）不进图。被取消返回 Ok(None)。`workers` 每批给出可用的
-/// 线程数，不影响建出的图。
+/// 在段的各块上建图，读源的整段向量与范数（0047「同源向量连续存放」）。空向量的行（nullable，0038）不进图。
+/// 被取消返回 Ok(None)。`workers` 每批给出可用的线程数，不影响建出的图。
 pub(crate) fn build(
     task: &GraphTask,
     chunks: &[(usize, Arc<ChunkData>)],
     stop: &AtomicBool,
     workers: &dyn Fn() -> usize,
 ) -> Result<Option<Graph>> {
-    let mut parts = Vec::with_capacity(chunks.len());
     let mut columns = Vec::with_capacity(chunks.len());
-    for (start, chunk) in chunks {
+    for (_, chunk) in chunks {
         let column = chunk
             .columns
             .get(task.field_pos)
             .ok_or_else(|| EngineError::Storage("graph field column missing".into()))?;
-        let ColumnData::FloatVector { dim, values } = column.values() else {
+        let ColumnData::FloatVector { dim, .. } = column.values() else {
             return Err(EngineError::Storage(
                 "graph field is not a float vector".into(),
             ));
@@ -165,20 +164,28 @@ pub(crate) fn build(
         if *dim != task.dim {
             return Err(EngineError::Storage("graph field dim changed".into()));
         }
-        parts.push(Part {
-            start: *start,
-            values,
-            norms: &chunk.norms,
-        });
-        columns.push((*start, column));
+        columns.push(column);
     }
-    let vectors = Vectors::new(&parts, task.dim, task.norm_stride, task.norm_offset)
-        .ok_or_else(|| EngineError::Storage("segment chunks are not contiguous".into()))?;
+    let not_contiguous =
+        || EngineError::Storage("segment blocks do not share one contiguous vector buffer".into());
+    let view = crate::collection::source_view(
+        chunks.iter().map(|(start, chunk)| (*start, &**chunk)),
+        task.field_pos,
+        task.norm_stride,
+    )
+    .ok_or_else(not_contiguous)?;
+    let vectors = Vectors::new(
+        &view.values,
+        &view.norms,
+        task.dim,
+        task.norm_stride,
+        task.norm_offset,
+    )
+    .ok_or_else(not_contiguous)?;
+    // source_view 已核对第 i 块从段内第 i × CHUNK_ROWS 行起。
     let present = |row: u32| {
         let row = row as usize;
-        let i = columns.partition_point(|(start, _)| *start <= row) - 1;
-        let (start, column) = columns[i];
-        !column.is_null(row - start)
+        !columns[row / CHUNK_ROWS].is_null(row % CHUNK_ROWS)
     };
     let cancelled = || stop.load(Ordering::Acquire) || task.cancelled();
     #[cfg(test)]

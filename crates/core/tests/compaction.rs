@@ -156,7 +156,7 @@ fn fixture(path: &std::path::Path, files: &[Vec<(i64, u64)>], deletes: &[(i64, u
             ColumnData::Int64(rows.iter().map(|r| r.0).collect()),
             ColumnData::FloatVector {
                 dim: 2,
-                values: [file_index as f32 + 1.0, 0.0].repeat(rows.len()),
+                values: [file_index as f32 + 1.0, 0.0].repeat(rows.len()).into(),
             },
         ];
         parquet_file::write_new(
@@ -794,7 +794,7 @@ fn recovery_keeps_committed_delete_separate_from_newer_wal_delete() {
             ColumnData::Int64(vec![1]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1.0, 0.0],
+                values: vec![1.0, 0.0].into(),
             },
         ],
         None,

@@ -408,7 +408,7 @@ fn mixed_data_and_delta_survive_crash_on_both_sides_of_manifest_replace() {
             got.rows.fields[0].1,
             milvus_lite_core::ColumnData::FloatVector {
                 dim: 2,
-                values: vec![2.0, 0.0, 0.0, 2.0],
+                values: vec![2.0, 0.0, 0.0, 2.0].into(),
             }
         );
         drop(collection);
@@ -759,7 +759,7 @@ fn failed_wal_append_then_process_exit_never_applies_failed_insert_upsert_or_del
                         actual.fields[0].1,
                         milvus_lite_core::ColumnData::FloatVector {
                             dim: 2,
-                            values: [1.0, 0.0].repeat(expected.len())
+                            values: [1.0, 0.0].repeat(expected.len()).into()
                         },
                         "{case}"
                     );

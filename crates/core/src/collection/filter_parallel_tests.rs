@@ -25,7 +25,7 @@ fn chunk(
         data: Arc::new(ChunkData {
             columns,
             meta: None,
-            norms: vec![0.0; n],
+            norms: vec![0.0; n].into(),
             seqs: vec![1; n],
             orders,
             sparse: SparseCache::default(),

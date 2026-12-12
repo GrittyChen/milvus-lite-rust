@@ -16,7 +16,8 @@ mod partition_key;
 
 use crate::compute::Compute;
 use crate::data::{
-    ColumnData, InputValues, InsertBatch, META_FIELD, Pk, PkMap, Rows, check_column_len, field_dim,
+    ColumnData, FloatBuf, InputValues, InsertBatch, META_FIELD, Pk, PkMap, Rows, check_column_len,
+    field_dim,
 };
 use crate::error::{EngineError, Result, py_float_repr, py_json_repr, py_repr, py_repr_list};
 use crate::filter::PkLiteral;
@@ -1424,6 +1425,7 @@ impl ReadSnapshot {
                     &chunks,
                     field,
                     field_pos,
+                    norm_slot.stride,
                     metric,
                     &req.params,
                     take,
@@ -2040,7 +2042,8 @@ pub(crate) struct Chunk {
 pub(crate) struct ChunkData {
     pub(crate) columns: Vec<ColumnData>,
     pub(crate) meta: Option<Vec<Map<String, Value>>>,
-    pub(crate) norms: Vec<f32>,
+    /// 已提交块的范数是源的连续范数缓冲区上的一段，与向量列同样（0047「同源向量连续存放」）。
+    pub(crate) norms: FloatBuf,
     pub(crate) seqs: Vec<u64>,
     orders: Vec<u64>,
     sparse: SparseCache,
@@ -2052,21 +2055,40 @@ pub(crate) struct ChunkData {
 #[derive(Debug)]
 pub(crate) struct Piece {
     pub(crate) data: DecodedData,
-    pub(crate) norms: Vec<f32>,
+    pub(crate) norms: FloatBuf,
 }
 
 impl Piece {
-    pub(crate) fn new(data: DecodedData) -> Self {
-        let norms = flat::row_norms(&data.columns);
-        Self { data, norms }
-    }
-
     pub(crate) fn rows(&self) -> usize {
         self.data.seqs.len()
+    }
+
+    /// 每个向量列恰有 `行数 × 维度` 个值、范数恰有 `行数 × 向量列数` 个。解码时向量列先是长度为 0 的占位，
+    /// 漏掉冻结的路径会在这里报错，而不是发布出空的向量列。
+    fn check_vectors(&self) -> Result<()> {
+        let n = self.rows();
+        let mut vectors = 0;
+        for column in &self.data.columns {
+            if let ColumnData::FloatVector { dim, values } = column.values() {
+                vectors += 1;
+                if Some(values.len()) != n.checked_mul(*dim) {
+                    return Err(EngineError::Storage(
+                        "published vector values are incomplete".into(),
+                    ));
+                }
+            }
+        }
+        if Some(self.norms.len()) != n.checked_mul(vectors) {
+            return Err(EngineError::Storage(
+                "published vector norms are incomplete".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
 /// 对批按 [`CHUNK_ROWS`] 取零复制切片，逐片解码；解码本来就复制一次，峰值与整批解码相同。
+/// 各片的向量写进同一个源缓冲区，范数在整源上一次算出（0047「同源向量连续存放」）。
 /// 空批也产生一片，交给发布校验拒绝，而不是静默当作没有数据。
 pub(crate) fn decode_pieces(
     schema: &CollectionSchema,
@@ -2080,25 +2102,31 @@ fn decode_slices(
     batch: &arrow_array::RecordBatch,
     rows: usize,
 ) -> std::result::Result<Vec<Piece>, crate::storage::arrow_data::ArrowDataError> {
+    use crate::storage::arrow_data::{SourceVectors, decode_data_batch_into};
     let total = batch.num_rows();
-    let mut pieces = Vec::with_capacity(total.div_ceil(rows).max(1));
+    let mut sink = SourceVectors::reserve(schema, total)?;
+    let mut parts = Vec::with_capacity(total.div_ceil(rows).max(1));
     let mut offset = 0;
     loop {
         let len = rows.min(total - offset);
         let slice = batch.slice(offset, len);
-        pieces.push(Piece::new(crate::storage::arrow_data::decode_data_batch(
-            schema, &slice,
-        )?));
+        parts.push(decode_data_batch_into(schema, &slice, &mut sink)?);
         offset += len;
         if offset == total {
-            return Ok(pieces);
+            break;
         }
     }
+    let norms = sink.freeze(None, parts.iter_mut())?;
+    Ok(parts
+        .into_iter()
+        .zip(norms)
+        .map(|(data, norms)| Piece { data, norms })
+        .collect())
 }
 
 /// 发布前核对一个源的块片满足 0047 的不变量 1、2，返回总行数：除最后一片外都恰为 [`CHUNK_ROWS`] 行，
-/// 每片非空，范数与行数相符。源内行号由此按 [`piece_of`] 换算成块片与片内行号。
-fn piece_rows(pieces: &[Piece], vectors: usize) -> Result<usize> {
+/// 每片非空，向量与范数同行数相符。源内行号由此按 [`piece_of`] 换算成块片与片内行号。
+fn piece_rows(pieces: &[Piece]) -> Result<usize> {
     let mut rows = 0_usize;
     for (index, piece) in pieces.iter().enumerate() {
         let n = piece.rows();
@@ -2107,11 +2135,7 @@ fn piece_rows(pieces: &[Piece], vectors: usize) -> Result<usize> {
                 "published blocks do not follow the block size".into(),
             ));
         }
-        if piece.norms.len() != n * vectors {
-            return Err(EngineError::Storage(
-                "published vector norms are incomplete".into(),
-            ));
-        }
+        piece.check_vectors()?;
         rows += n;
     }
     Ok(rows)
@@ -3322,8 +3346,13 @@ impl Collection {
         );
         // 已提交批只供读块使用；在登记前移交独占列，避免恢复时同时保留两份全量数据。
         for segment in std::mem::take(&mut recovered.segments) {
+            if segment.norms.len() != segment.batches.len() {
+                return Err(EngineError::Storage(
+                    "recovered segment vector norms are incomplete".to_owned(),
+                ));
+            }
             let mut row = 0;
-            for batch in segment.batches {
+            for (batch, norms) in segment.batches.into_iter().zip(segment.norms) {
                 let rows = batch.seqs.len();
                 let live = (0..rows)
                     .map(|offset| {
@@ -3336,7 +3365,14 @@ impl Collection {
                             })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                collection.append_recovered(batch, 0, segment.source, row, live, None)?;
+                collection.append_recovered(
+                    Piece { data: batch, norms },
+                    0,
+                    segment.source,
+                    row,
+                    live,
+                    None,
+                )?;
                 row += rows;
             }
         }
@@ -3370,9 +3406,14 @@ impl Collection {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
+            // segment 的批带来源缓冲区上的范数视图；活跃 WAL 的批不经源缓冲区，范数照旧按批计算。
+            let norms = flat::row_norms(&batch.columns).into();
             collection.append_recovered(
-                // 活跃 WAL 的原批还用于冻结与 flush，不移走 memtable 的列。
-                batch.as_ref().clone(),
+                Piece {
+                    // 活跃 WAL 的原批还用于冻结与 flush，不移走 memtable 的列；向量克隆只增加共享计数。
+                    data: batch.as_ref().clone(),
+                    norms,
+                },
                 recovered.next_wal_number,
                 active.source,
                 row_start,
@@ -3407,15 +3448,19 @@ impl Collection {
 
     fn append_recovered(
         &mut self,
-        decoded: DecodedData,
+        piece: Piece,
         generation: u64,
         source: SourceId,
         row_start: usize,
         live: Vec<bool>,
         orders: Option<Vec<u64>>,
     ) -> Result<()> {
+        piece.check_vectors()?;
+        let Piece {
+            data: decoded,
+            norms,
+        } = piece;
         let n = decoded.seqs.len();
-        let norms = flat::row_norms(&decoded.columns);
         let orders = if let Some(orders) = orders {
             orders
         } else {
@@ -3546,7 +3591,7 @@ impl Collection {
         // 新块与分区 flush、compaction 一样从 `next_chunk` 连续分配，同源块的 ID 顺序即 `row_start` 顺序。
         let first = self.next_chunk;
         let prepared = (|| -> Result<_> {
-            let rows = piece_rows(&pieces, self.schema.vector_count())?;
+            let rows = piece_rows(&pieces)?;
             first
                 .checked_add(pieces.len())
                 .ok_or_else(|| EngineError::Storage("read chunk ID space exhausted".into()))?;
@@ -3700,11 +3745,10 @@ impl Collection {
             .data
             .sort_by_key(|data| ordered.iter().position(|id| *id == data.id));
         let prepared = (|| -> Result<_> {
-            let vectors = self.schema.vector_count();
             let sizes = publication
                 .data
                 .iter()
-                .map(|data| piece_rows(&data.pieces, vectors))
+                .map(|data| piece_rows(&data.pieces))
                 .collect::<Result<Vec<_>>>()?;
             if sizes.contains(&0) {
                 return Err(EngineError::Storage(
@@ -4020,11 +4064,10 @@ impl Collection {
         &self,
         prepared: &crate::storage::compaction::Prepared,
     ) -> Result<()> {
-        let vectors = self.schema.vector_count();
         let mut seen = prepared
             .outputs
             .iter()
-            .map(|o| piece_rows(&o.pieces, vectors).map(|rows| vec![false; rows]))
+            .map(|o| piece_rows(&o.pieces).map(|rows| vec![false; rows]))
             .collect::<Result<Vec<_>>>()?;
         for (i, input) in prepared.inputs.iter().enumerate() {
             let current: Vec<_> = self
@@ -5104,7 +5147,7 @@ impl Collection {
         } else {
             &columns
         };
-        let norms = flat::row_norms(column_values);
+        let norms = flat::row_norms(column_values).into();
         let meta = self.schema.enable_dynamic_field.then_some(dynamic.maps);
         let (source, row_start) = self.persistent.as_ref().map_or_else(
             || {
@@ -5161,7 +5204,7 @@ impl Collection {
         &mut self,
         columns: Vec<ColumnData>,
         meta: Option<Vec<Map<String, Value>>>,
-        norms: Vec<f32>,
+        norms: FloatBuf,
         seqs: Vec<u64>,
         source: SourceId,
         row_start: usize,
@@ -5949,11 +5992,65 @@ const GRAPH_FLAT_FACTOR: usize = 800;
 /// 图检索的距离计算预算是有效行数的这么多倍；超出时改走 FLAT，最坏多花的代价不超过一次 FLAT 扫描。
 const GRAPH_BUDGET_PER_ROW: u64 = 1;
 
+/// 一个已提交源的整段向量与范数（0047「同源向量连续存放」）。
+pub(crate) struct SourceView {
+    pub(crate) values: FloatBuf,
+    pub(crate) norms: FloatBuf,
+    pub(crate) dim: usize,
+}
+
+/// 核对一个已提交源按 `row_start` 升序给出的各块，取出整段向量与范数：
+/// - 第 i 块的 `row_start` 恰为 `i × CHUNK_ROWS`、每块至多 `CHUNK_ROWS` 行（不变量 1、2），按除法由段内行号
+///   定位块与块内行号依赖它；
+/// - 各块的向量视图属于同一缓冲区，起点恰为 `row_start × 维度`；范数视图同样，起点为 `row_start × 向量列数`；
+/// - 缓冲区恰好覆盖整个源。
+///
+/// 不满足时返回 None。这只能由构造错误引起：检索这一段改走 FLAT，建图报存储错误。
+pub(crate) fn source_view<'a>(
+    chunks: impl IntoIterator<Item = (usize, &'a ChunkData)>,
+    field_pos: usize,
+    norm_stride: usize,
+) -> Option<SourceView> {
+    let mut whole: Option<SourceView> = None;
+    let mut rows = 0_usize;
+    for (i, (row_start, data)) in chunks.into_iter().enumerate() {
+        if row_start != rows || Some(row_start) != i.checked_mul(CHUNK_ROWS) {
+            return None;
+        }
+        let ColumnData::FloatVector { dim, values } = data.columns.get(field_pos)?.values() else {
+            return None;
+        };
+        let view = whole.get_or_insert_with(|| SourceView {
+            values: values.whole(),
+            norms: data.norms.whole(),
+            dim: *dim,
+        });
+        let n = data.seqs.len();
+        if n > CHUNK_ROWS
+            || *dim != view.dim
+            || !values.same_buffer(&view.values)
+            || !data.norms.same_buffer(&view.norms)
+            || Some(values.offset()) != row_start.checked_mul(*dim)
+            || Some(values.len()) != n.checked_mul(*dim)
+            || Some(data.norms.offset()) != row_start.checked_mul(norm_stride)
+            || Some(data.norms.len()) != n.checked_mul(norm_stride)
+        {
+            return None;
+        }
+        rows = rows.checked_add(n)?;
+    }
+    let view = whole?;
+    (Some(view.values.len()) == rows.checked_mul(view.dim)
+        && Some(view.norms.len()) == rows.checked_mul(norm_stride))
+    .then_some(view)
+}
+
 /// 一个用图检索的已提交段（0041 第 4 步）。
 struct GraphSegment {
     graph: Arc<crate::hnsw::Graph>,
-    /// 段内各块在快照块表中的下标，按段内起始行升序。
+    /// 段内各块在快照块表中的下标，按段内起始行升序；第 i 块从段内第 `i × CHUNK_ROWS` 行起（[`source_view`]）。
     parts: Vec<usize>,
+    vectors: SourceView,
     /// 段内存活（且通过过滤）的行数；等于物理行数时检索不设过滤。
     valid: usize,
     all_live: bool,
@@ -5967,14 +6064,16 @@ struct GraphPlan {
     excluded: Vec<bool>,
 }
 
-/// 选出用图检索的段：字段有 HNSW 定义且检索参数可解析，段已建好与本次度量一致的图，块首尾相接，
-/// 并且有效行多于实际 ef 的 [`GRAPH_FLAT_FACTOR`] 倍。实际 ef 为 `min(max(ef, take), 有效行)`（0041
+/// 选出用图检索的段：字段有 HNSW 定义且检索参数可解析，段已建好与本次度量一致的图，块与向量布局通过
+/// [`source_view`] 的核对，并且有效行多于实际 ef 的 [`GRAPH_FLAT_FACTOR`] 倍。实际 ef 为 `min(max(ef, take), 有效行)`（0041
 /// 「已确认的取舍」第 7 项）；有效行不超过窗口时必走 FLAT，与 3.x 相同。其余数据照旧走 FLAT。
+#[allow(clippy::too_many_arguments)]
 fn graph_plan(
     indexes: &[IndexSpec],
     chunks: &[Chunk],
     field: &FieldSchema,
     field_pos: usize,
+    norm_stride: usize,
     metric: Metric,
     params: &Map<String, Value>,
     take: usize,
@@ -6019,12 +6118,22 @@ fn graph_plan(
         if valid <= used.saturating_mul(GRAPH_FLAT_FACTOR) {
             continue;
         }
+        let Some(vectors) = source_view(
+            parts
+                .iter()
+                .map(|&i| (chunks[i].row_start, &*chunks[i].data)),
+            field_pos,
+            norm_stride,
+        ) else {
+            continue;
+        };
         for &i in &parts {
             plan.excluded[i] = true;
         }
         plan.segments.push(GraphSegment {
             graph,
             parts,
+            vectors,
             valid,
             all_live: valid == next,
             ef: used,
@@ -6054,47 +6163,39 @@ fn search_graphs(
         top: Option<TopK>,
     }
     let metric = plan.segments[0].graph.metric();
-    let dim = vector_values(&chunks[plan.segments[0].parts[0]].columns[field_pos]).0;
     let run = |leaf: &mut GraphLeaf| {
         let segment = &plan.segments[leaf.segment];
         let query = &queries[leaf.query];
         let mut top = TopK::new(metric, take);
-        let parts: Vec<crate::hnsw::Part> = segment
-            .parts
-            .iter()
-            .map(|&i| {
-                let (_, values, _) = vector_values(&chunks[i].columns[field_pos]);
-                crate::hnsw::Part {
-                    start: chunks[i].row_start,
-                    values,
-                    norms: &chunks[i].norms,
-                }
-            })
-            .collect();
-        let starts: Vec<usize> = segment.parts.iter().map(|&i| chunks[i].row_start).collect();
+        // graph_plan 已核对第 i 块从段内第 i × CHUNK_ROWS 行起。
         let locate = |row: u32| {
             let row = row as usize;
-            let p = starts.partition_point(|&s| s <= row) - 1;
-            (segment.parts[p], row - starts[p])
+            (segment.parts[row / CHUNK_ROWS], row % CHUNK_ROWS)
         };
         let live = |row: u32| {
             let (chunk, local) = locate(row);
             chunks[chunk].live.get(local)
         };
-        let searched =
-            crate::hnsw::Vectors::new(&parts, dim, norms.stride, norms.ordinal).map(|vectors| {
-                crate::hnsw::with_scratch(|scratch| {
-                    segment.graph.search(
-                        query,
-                        vectors,
-                        take.min(segment.ef),
-                        segment.ef,
-                        if segment.all_live { None } else { Some(&live) },
-                        Some(GRAPH_BUDGET_PER_ROW.saturating_mul(segment.valid as u64)),
-                        scratch,
-                    )
-                })
-            });
+        let searched = crate::hnsw::Vectors::new(
+            &segment.vectors.values,
+            &segment.vectors.norms,
+            segment.vectors.dim,
+            norms.stride,
+            norms.ordinal,
+        )
+        .map(|vectors| {
+            crate::hnsw::with_scratch(|scratch| {
+                segment.graph.search(
+                    query,
+                    vectors,
+                    take.min(segment.ef),
+                    segment.ef,
+                    if segment.all_live { None } else { Some(&live) },
+                    Some(GRAPH_BUDGET_PER_ROW.saturating_mul(segment.valid as u64)),
+                    scratch,
+                )
+            })
+        });
         // 有效行多于 GRAPH_FLAT_FACTOR 倍 ef（graph_plan），图返回不足 take.min(ef) 条只能是图没走到：与 FLAT 一样补足。
         match searched {
             Some(crate::hnsw::Search::Hits(hits)) if hits.len() >= take.min(segment.ef) => {
@@ -6378,6 +6479,7 @@ fn scan(
     for seg in block {
         let chunk = &chunks[seg.chunk];
         let (dim, values, valid) = vector_values(&chunk.columns[field_pos]);
+        let chunk_norms: &[f32] = &chunk.norms;
         let live_rows = || {
             seg.rows
                 .clone()
@@ -6386,7 +6488,7 @@ fn scan(
                     (
                         row,
                         &values[row * dim..(row + 1) * dim],
-                        chunk.norms[row * norms.stride + norms.ordinal],
+                        chunk_norms[row * norms.stride + norms.ordinal],
                     )
                 })
         };
@@ -6426,6 +6528,7 @@ fn scan_tiled(
     for seg in block {
         let chunk = &chunks[seg.chunk];
         let (dim, values, valid) = vector_values(&chunk.columns[field_pos]);
+        let chunk_norms: &[f32] = &chunk.norms;
         let at = |row| {
             RankedRow::dense(
                 chunk.source_rank,
@@ -6465,7 +6568,7 @@ fn scan_tiled(
             rows.push(row);
             candidates.push(flat::Candidate {
                 vector: &values[row * dim..(row + 1) * dim],
-                norm: chunk.norms[row * norms.stride + norms.ordinal],
+                norm: chunk_norms[row * norms.stride + norms.ordinal],
             });
             if rows.len() == TILE_ROWS {
                 flush(&mut rows, &mut candidates);
@@ -6892,7 +6995,7 @@ pub(crate) fn input_from_column_all(column: &ColumnData) -> Result<InputValues> 
         ColumnData::Json(v) => InputValues::Json(v.clone()),
         ColumnData::FloatVector { dim, values } => InputValues::FloatVector {
             dim: *dim,
-            values: values.clone(),
+            values: values.to_vec(),
         },
         ColumnData::SparseFloatVector(rows) => InputValues::SparseFloatVector(
             rows.rows()
@@ -7235,7 +7338,11 @@ fn convert_optional(
         for (row, _) in valid.iter().enumerate().filter(|(_, v)| !**v) {
             data[row * dim..(row + 1) * dim].fill(0.0);
         }
-        return Ok(ColumnData::FloatVector { dim, values: data }.with_validity(&valid));
+        return Ok(ColumnData::FloatVector {
+            dim,
+            values: data.into(),
+        }
+        .with_validity(&valid));
     }
     if let Some(values) = values
         && !matches!(
@@ -7355,7 +7462,7 @@ fn convert_nonnull(field: &FieldSchema, values: &InputValues) -> Result<ColumnDa
         (DataType::FloatVector, InputValues::FloatVector { dim, values }) => {
             ColumnData::FloatVector {
                 dim: *dim,
-                values: values.clone(),
+                values: values.clone().into(),
             }
         }
         // 已经过 `check_sparse`；存规范化后按维度排序的字节，与 3.x `sparse_to_bytes` 相同。函数输出
@@ -8349,7 +8456,7 @@ mod tests {
                 .1,
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1., 0.]
+                values: vec![1., 0.].into()
             }
         );
         assert_eq!(
@@ -8632,7 +8739,7 @@ mod tests {
             );
             assert_eq!(
                 chunk.norms,
-                vec![flat::norm(&[1.0, 0.0]), flat::norm(&[2.0, 0.0])]
+                FloatBuf::from(vec![flat::norm(&[1.0, 0.0]), flat::norm(&[2.0, 0.0])])
             );
         }
         assert_eq!(
@@ -8645,11 +8752,11 @@ mod tests {
             addresses(&retained.columns, &retained.seqs, &retained.meta),
             active_addresses
         );
+        // 活跃 WAL 的块克隆 memtable 的批：向量只增加共享计数，其余列各持一份（0047「同源向量连续存放」）。
         let wal_chunk = c.chunks.values().find(|c| c.generation != 0).unwrap();
-        assert_ne!(
-            addresses(&wal_chunk.columns, &wal_chunk.seqs, &wal_chunk.meta)[0],
-            active_addresses[0]
-        );
+        let wal_addresses = addresses(&wal_chunk.columns, &wal_chunk.seqs, &wal_chunk.meta);
+        assert_eq!(wal_addresses[0], active_addresses[0]);
+        assert_ne!(wal_addresses[1], active_addresses[1]);
         assert_eq!(c.count(), 6);
         assert_eq!(
             c.get(&[Pk::Int64(1), Pk::Int64(5)], &["tag".into()])
@@ -8689,7 +8796,7 @@ mod tests {
                             ColumnData::Int64(vec![1]),
                             ColumnData::FloatVector {
                                 dim: 2,
-                                values: vec![1.0, 0.0],
+                                values: vec![1.0, 0.0].into(),
                             },
                         ],
                         meta: None,
@@ -8967,7 +9074,11 @@ mod tests {
                 actual.rows.fields[0].1,
                 ColumnData::FloatVector {
                     dim: 2,
-                    values: ids.iter().flat_map(|id| [model[id], 0.0]).collect(),
+                    values: ids
+                        .iter()
+                        .flat_map(|id| [model[id], 0.0])
+                        .collect::<Vec<f32>>()
+                        .into(),
                 }
             );
             drop(c);
@@ -9093,7 +9204,7 @@ mod tests {
                 3 => {
                     mapping.pop();
                 }
-                4 => pieces[0].norms.clear(),
+                4 => pieces[0].norms = FloatBuf::default(),
                 _ => pieces[0].data.seqs[0] += 1,
             }
             let manifest = c.persistent().unwrap().manifest.clone();

@@ -25,7 +25,7 @@ fn data(ids: &[i64], seqs: &[u64]) -> DecodedData {
             ColumnData::Int64(ids.to_vec()),
             ColumnData::FloatVector {
                 dim: 2,
-                values: [1.0, 2.0].repeat(ids.len()),
+                values: [1.0, 2.0].repeat(ids.len()).into(),
             },
         ],
         meta: None,

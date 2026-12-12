@@ -310,7 +310,7 @@ fn corrupt_array_offsets_and_child_type_are_rejected_before_arrow_build() {
                     ColumnData::Int64(vec![1, 2]),
                     ColumnData::FloatVector {
                         dim: 2,
-                        values: vec![1., 0., 1., 0.]
+                        values: vec![1., 0., 1., 0.].into()
                     },
                     a
                 ],

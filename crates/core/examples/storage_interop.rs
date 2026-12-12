@@ -37,7 +37,7 @@ fn data() -> DecodedData {
             ColumnData::Int64(vec![1, 2]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1.0, 2.0, 3.0, 4.0],
+                values: vec![1.0, 2.0, 3.0, 4.0].into(),
             },
         ],
         meta: None,
@@ -128,7 +128,7 @@ fn write_wal_matrix(root: &Path) -> Result<(), Box<dyn Error>> {
                         ColumnData::Int64(vec![(2 * n + 1) as i64, (2 * n + 2) as i64]),
                         ColumnData::FloatVector {
                             dim: 2,
-                            values: vec![1.0, 2.0, 3.0, 4.0],
+                            values: vec![1.0, 2.0, 3.0, 4.0].into(),
                         },
                     ],
                     None,
@@ -180,7 +180,7 @@ fn read_wal_matrix(root: &Path) -> Result<(), Box<dyn Error>> {
                     else {
                         return Err(io::Error::other("unexpected data columns").into());
                     };
-                    serde_json::json!({ "seq": data.seqs, "ids": ids, "vectors": values })
+                    serde_json::json!({ "seq": data.seqs, "ids": ids, "vectors": values.as_slice() })
                 }
                 "delta" => {
                     let delta = arrow_data::decode_wal_delta_batch(&schema, &batch)?;

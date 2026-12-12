@@ -117,7 +117,7 @@ fn bad_key_wal_is_refused_before_cleanup_without_blocking_a_healthy_collection()
             ColumnData::Int64(vec![0]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1., 1.],
+                values: vec![1., 1.].into(),
             },
         ],
         None,

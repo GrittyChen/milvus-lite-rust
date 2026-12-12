@@ -1376,7 +1376,7 @@ mod tests {
                 ColumnData::Int64(vec![9_007_199_254_740_993, 1, 1]),
                 ColumnData::FloatVector {
                     dim: 2,
-                    values: vec![0.0; 6],
+                    values: vec![0.0; 6].into(),
                 },
             ];
             if collision {

@@ -257,7 +257,7 @@ fn delete_and_partial_upsert_survive_flush_and_reopen() {
         got.rows.fields[0].1,
         milvus_lite_core::ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 0.0],
+            values: vec![1.0, 0.0].into(),
         }
     );
     drop(c);
@@ -381,7 +381,7 @@ fn duplicate_upsert_merges_each_row_from_request_base() {
                         out.rows.fields[0].1,
                         milvus_lite_core::ColumnData::FloatVector {
                             dim: 2,
-                            values: vec![1., 0.]
+                            values: vec![1., 0.].into()
                         }
                     );
                 };
@@ -1584,7 +1584,7 @@ fn wal_read_io_failure_preserves_files_and_lazy_open_can_retry() {
             milvus_lite_core::ColumnData::Int64(vec![3]),
             milvus_lite_core::ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1.0, 0.0],
+                values: vec![1.0, 0.0].into(),
             },
         ],
         None,

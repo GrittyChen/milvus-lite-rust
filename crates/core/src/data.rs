@@ -7,8 +7,10 @@ use crate::schema::{DataType, FieldSchema};
 use crate::storage::visibility::SourceBits;
 
 pub(crate) mod array;
+mod float_buf;
 pub mod sparse;
 pub use array::ArrayData;
+pub use float_buf::FloatBuf;
 pub use sparse::SparseData;
 
 /// 列空值独立于行的删除有效位；全部有效的列不持有此对象。
@@ -206,9 +208,10 @@ pub enum ColumnData {
     VarChar(Vec<String>),
     /// 校验过的 JSON 文本；持久化读取视图与 Arrow 批使用同一文本（0007）。
     Json(Vec<Vec<u8>>),
+    /// 已提交源的各块共享源的连续缓冲区（见 [`FloatBuf`]）。
     FloatVector {
         dim: usize,
-        values: Vec<f32>,
+        values: FloatBuf,
     },
     /// 每行原样的打包字节（见 [`sparse`]）。
     SparseFloatVector(SparseData),
@@ -254,7 +257,7 @@ impl ColumnData {
                 let dim = field_dim(field);
                 Self::FloatVector {
                     dim,
-                    values: vec![0.0; dim.saturating_mul(n)],
+                    values: vec![0.0; dim.saturating_mul(n)].into(),
                 }
             }
             DataType::SparseFloatVector => Self::SparseFloatVector(SparseData::empty_rows(n)),
@@ -308,7 +311,7 @@ impl ColumnData {
             DataType::Array => Self::Array(ArrayData::empty_rows(field, 0)),
             DataType::FloatVector => Self::FloatVector {
                 dim: field_dim(field),
-                values: Vec::new(),
+                values: FloatBuf::default(),
             },
             DataType::SparseFloatVector => Self::SparseFloatVector(SparseData::default()),
         }
@@ -360,7 +363,7 @@ impl ColumnData {
                 Self::SparseFloatVector(_) => Self::SparseFloatVector(SparseData::default()),
                 Self::FloatVector { dim, .. } => Self::FloatVector {
                     dim: *dim,
-                    values: Vec::new(),
+                    values: FloatBuf::default(),
                 },
                 Self::Nullable { .. } => unreachable!("nullable column nests another nullable"),
             };
@@ -588,7 +591,7 @@ mod tests {
         field.nullable = true;
         let source = ColumnData::FloatVector {
             dim: 2,
-            values: vec![3.0, 4.0, 0.0, 0.0, 6.0, 8.0],
+            values: vec![3.0, 4.0, 0.0, 0.0, 6.0, 8.0].into(),
         }
         .with_validity(&[true, false, true]);
         let mut gathered = ColumnData::empty(&field);
@@ -602,7 +605,7 @@ mod tests {
 
         let mut appended = ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 0.0],
+            values: vec![1.0, 0.0].into(),
         };
         appended.append_column(&source);
         assert_eq!(appended.len(), 4);
@@ -613,10 +616,10 @@ mod tests {
         let ColumnData::FloatVector { values, .. } = appended.values() else {
             panic!("vector column lost its type");
         };
-        assert_eq!(values, &[1.0, 0.0, 3.0, 4.0, 0.0, 0.0, 6.0, 8.0]);
+        assert_eq!(&**values, &[1.0, 0.0, 3.0, 4.0, 0.0, 0.0, 6.0, 8.0]);
         let mut no_nulls = ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 0.0],
+            values: vec![1.0, 0.0].into(),
         };
         no_nulls.append_column(&only_valid);
         assert!(no_nulls.validity().is_none());

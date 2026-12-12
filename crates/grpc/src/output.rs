@@ -632,13 +632,16 @@ mod tests {
             (fd.valid_data, vectors.dim, values.data)
         };
         let nullable = |values: Vec<f32>, valid: &[bool]| ColumnData::Nullable {
-            values: Box::new(ColumnData::FloatVector { dim: 2, values }),
+            values: Box::new(ColumnData::FloatVector {
+                dim: 2,
+                values: values.into(),
+            }),
             validity: Validity::from_bools(valid),
         };
         let first = nullable(vec![1.0, 2.0, 0.0, 0.0], &[true, false]);
         let second = ColumnData::FloatVector {
             dim: 2,
-            values: vec![3.0, 4.0],
+            values: vec![3.0, 4.0].into(),
         };
         assert_eq!(
             dense(&[&first, &second]),

@@ -10,7 +10,7 @@ use arrow_array::{
 use arrow_schema::{DataType as ArrowType, Field, Schema, TimeUnit};
 use serde_json::{Map, Value};
 
-use crate::data::{ArrayData, ColumnData, Pk, Validity};
+use crate::data::{ArrayData, ColumnData, FloatBuf, Pk, Validity};
 use crate::pyjson;
 use crate::schema::{CollectionSchema, DataType, FieldSchema};
 
@@ -46,6 +46,15 @@ pub enum ArrowDataError {
     InvalidMeta(String),
     #[error("Arrow batch error: {0}")]
     Arrow(#[from] arrow_schema::ArrowError),
+    #[error("source vector buffer: {0}")]
+    VectorBuffer(String),
+    /// 与 [`Self::VectorBuffer`] 分开：内存不足可随环境恢复，打开失败不能按目录损坏缓存。
+    #[error("cannot reserve a source vector buffer of {values} values: {source}")]
+    VectorAllocation {
+        values: usize,
+        #[source]
+        source: std::collections::TryReserveError,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +62,112 @@ pub struct DecodedData {
     pub seqs: Vec<u64>,
     pub columns: Vec<ColumnData>,
     pub meta: Option<Vec<Map<String, Value>>>,
+}
+
+/// 一个已提交源的向量缓冲区（0047「同源向量连续存放」）：每个 FLOAT_VECTOR 字段一段，按字段在 schema
+/// 中的次序。解码或拼装时，各片的向量列只放占位（长度为 0 的视图），值追加到这里；全部写完后由
+/// [`SourceVectors::freeze`] 冻结并给各片换上视图。占位列不越过调用 `freeze` 的函数。
+pub(crate) struct SourceVectors {
+    dims: Vec<usize>,
+    values: Vec<Vec<f32>>,
+}
+
+impl SourceVectors {
+    /// 按源的总行数一次预留，之后的追加不再扩容；溢出或分配失败作为错误返回，不 panic。
+    pub(crate) fn reserve(schema: &CollectionSchema, rows: usize) -> Result<Self, ArrowDataError> {
+        let dims: Vec<usize> = schema
+            .fields
+            .iter()
+            .filter(|field| field.data_type == DataType::FloatVector)
+            .map(crate::data::field_dim)
+            .collect();
+        let mut values = Vec::with_capacity(dims.len());
+        for &dim in &dims {
+            let len = rows.checked_mul(dim).ok_or_else(|| {
+                ArrowDataError::VectorBuffer(format!("{rows} rows of dimension {dim} overflow"))
+            })?;
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(len)
+                .map_err(|source| ArrowDataError::VectorAllocation {
+                    values: len,
+                    source,
+                })?;
+            values.push(buffer);
+        }
+        Ok(Self { dims, values })
+    }
+
+    /// 第 `ordinal` 个向量字段的缓冲区；`ordinal` 按 schema 中向量字段的次序数出，不会越界。
+    pub(crate) fn field(&mut self, ordinal: usize) -> &mut Vec<f32> {
+        &mut self.values[ordinal]
+    }
+
+    /// 冻结缓冲区，按 `parts` 的次序（源内行序）给各片的向量占位换上视图，返回各片的范数视图。
+    /// `norms` 为空时在整源上计算（`行号 × 向量列数 + 向量列序号`），compaction 传入从输入复制来的范数。
+    pub(crate) fn freeze<'a>(
+        self,
+        norms: Option<Vec<f32>>,
+        parts: impl IntoIterator<Item = &'a mut DecodedData>,
+    ) -> Result<Vec<FloatBuf>, ArrowDataError> {
+        let broken = |what: &str| ArrowDataError::VectorBuffer(what.to_owned());
+        let vectors = self.dims.len();
+        let total = match self.dims.first() {
+            Some(&dim) if dim > 0 => self.values[0].len() / dim,
+            Some(_) => return Err(broken("vector dimension is zero")),
+            None => 0,
+        };
+        for (dim, values) in self.dims.iter().zip(&self.values) {
+            if total.checked_mul(*dim) != Some(values.len()) {
+                return Err(broken("vector fields cover different row counts"));
+            }
+        }
+        let norms = match norms {
+            Some(norms) => norms,
+            None => {
+                let fields: Vec<(usize, &[f32])> = self
+                    .dims
+                    .iter()
+                    .zip(&self.values)
+                    .map(|(dim, values)| (*dim, values.as_slice()))
+                    .collect();
+                crate::flat::interleaved_norms(&fields, total)
+            }
+        };
+        if Some(norms.len()) != total.checked_mul(vectors) {
+            return Err(broken("vector norms do not cover the source"));
+        }
+        let wholes: Vec<FloatBuf> = self.values.into_iter().map(FloatBuf::from).collect();
+        let norms = FloatBuf::from(norms);
+        let mut out = Vec::new();
+        let mut row = 0_usize;
+        for part in parts {
+            let n = part.seqs.len();
+            let end = row
+                .checked_add(n)
+                .filter(|end| vectors == 0 || *end <= total)
+                .ok_or_else(|| broken("decoded pieces exceed the source vectors"))?;
+            let mut ordinal = 0;
+            for column in &mut part.columns {
+                if let ColumnData::FloatVector { dim, values } = column.values_mut() {
+                    if ordinal == vectors || *dim != self.dims[ordinal] || !values.is_empty() {
+                        return Err(broken("vector placeholder does not match the source"));
+                    }
+                    *values = wholes[ordinal].slice(row * *dim..end * *dim);
+                    ordinal += 1;
+                }
+            }
+            if ordinal != vectors {
+                return Err(broken("vector placeholder does not match the source"));
+            }
+            out.push(norms.slice(row * vectors..end * vectors));
+            row = end;
+        }
+        if vectors != 0 && row != total {
+            return Err(broken("decoded pieces do not cover the source vectors"));
+        }
+        Ok(out)
+    }
 }
 
 /// 与 pyarrow 的 `RecordBatch.get_total_buffer_size` 同口径：列的数据、偏移与有效位缓冲区字节。
@@ -629,7 +744,7 @@ fn build_batch(
                 Arc::new(FixedSizeListArray::try_new(
                     Arc::new(Field::new("item", ArrowType::Float32, true)),
                     dim,
-                    Arc::new(Float32Array::from(values.clone())),
+                    Arc::new(Float32Array::from(values.to_vec())),
                     None,
                 )?)
             }
@@ -722,7 +837,7 @@ fn nullable_array(
                 .filter(|dim| *dim > 0)
                 .ok_or_else(|| ArrowDataError::VectorDim { name: name.into() })?;
             let valid: Vec<bool> = (0..validity.len()).map(|row| validity.get(row)).collect();
-            let mut values = values.clone();
+            let mut values = values.to_vec();
             for (row, _) in valid.iter().enumerate().filter(|(_, v)| !**v) {
                 values[row * dim..(row + 1) * dim].fill(0.0);
             }
@@ -781,7 +896,12 @@ fn encode_array(
     })
 }
 
-fn decode_column(field: &FieldSchema, array: &ArrayRef) -> Result<ColumnData, ArrowDataError> {
+/// `sink` 给出时，向量值追加到源缓冲区，列中只放占位（见 [`SourceVectors`]）。
+fn decode_column(
+    field: &FieldSchema,
+    array: &ArrayRef,
+    sink: Option<&mut Vec<f32>>,
+) -> Result<ColumnData, ArrowDataError> {
     let n = array.len();
     if array.null_count() != 0 && !field.nullable {
         return Err(ArrowDataError::TypeMismatch {
@@ -810,7 +930,7 @@ fn decode_column(field: &FieldSchema, array: &ArrayRef) -> Result<ColumnData, Ar
                 nullable: true,
                 ..FieldSchema::new("item", element_type)
             };
-            let values = decode_column(&child, &list.values().slice(start, length))?;
+            let values = decode_column(&child, &list.values().slice(start, length), None)?;
             let ArrowType::List(item) = array.data_type() else {
                 return Err(bad());
             };
@@ -951,12 +1071,26 @@ fn decode_column(field: &FieldSchema, array: &ArrayRef) -> Result<ColumnData, Ar
             {
                 return Err(bad());
             }
-            let mut values = floats.values().to_vec();
-            if array.null_count() != 0 {
-                for row in (0..n).filter(|row| list.is_null(*row)) {
-                    values[row * dim..(row + 1) * dim].fill(0.0);
+            let fill = |values: &mut [f32]| {
+                if array.null_count() != 0 {
+                    for row in (0..n).filter(|row| list.is_null(*row)) {
+                        values[row * dim..(row + 1) * dim].fill(0.0);
+                    }
                 }
-            }
+            };
+            let values = match sink {
+                Some(sink) => {
+                    let start = sink.len();
+                    sink.extend_from_slice(floats.values());
+                    fill(&mut sink[start..]);
+                    FloatBuf::default()
+                }
+                None => {
+                    let mut values = floats.values().to_vec();
+                    fill(&mut values);
+                    values.into()
+                }
+            };
             ColumnData::FloatVector { dim, values }
         }
         // 只读出原始字节，不解码：3.x 打开与计数都不解码，坏行在使用时才报错（0030）。
@@ -985,14 +1119,23 @@ pub fn decode_data_batch(
     schema: &CollectionSchema,
     batch: &RecordBatch,
 ) -> Result<DecodedData, ArrowDataError> {
-    decode_batch(schema, batch, false, false)
+    decode_batch(schema, batch, false, false, None)
+}
+
+/// 已提交源的一片：向量追加到 `sink`，列中只放占位，由 [`SourceVectors::freeze`] 换成视图。
+pub(crate) fn decode_data_batch_into(
+    schema: &CollectionSchema,
+    batch: &RecordBatch,
+    sink: &mut SourceVectors,
+) -> Result<DecodedData, ArrowDataError> {
+    decode_batch(schema, batch, false, false, Some(sink))
 }
 
 pub fn decode_wal_data_batch(
     schema: &CollectionSchema,
     batch: &RecordBatch,
 ) -> Result<DecodedData, ArrowDataError> {
-    decode_batch(schema, batch, true, false)
+    decode_batch(schema, batch, true, false, None)
 }
 
 pub fn decode_partitioned_wal_data(
@@ -1000,7 +1143,7 @@ pub fn decode_partitioned_wal_data(
     batch: &RecordBatch,
 ) -> Result<(DecodedData, PartitionLabels), ArrowDataError> {
     Ok((
-        decode_batch(schema, batch, true, true)?,
+        decode_batch(schema, batch, true, true, None)?,
         partition_labels(batch, 1)?,
     ))
 }
@@ -1010,6 +1153,7 @@ fn decode_batch(
     batch: &RecordBatch,
     has_partition: bool,
     any_partition: bool,
+    mut sink: Option<&mut SourceVectors>,
 ) -> Result<DecodedData, ArrowDataError> {
     let n = batch.num_rows();
     let expected = 1
@@ -1056,10 +1200,18 @@ fn decode_batch(
         1
     };
     let mut columns = Vec::with_capacity(schema.fields.len());
+    let mut vector = 0;
     for (offset, field) in schema.fields.iter().enumerate() {
         require_name(batch, start + offset, &field.name)?;
         let array = batch.column(start + offset);
-        let mut column = decode_column(field, array)?;
+        let field_sink = match &mut sink {
+            Some(sink) if field.data_type == DataType::FloatVector => {
+                vector += 1;
+                Some(sink.field(vector - 1))
+            }
+            _ => None,
+        };
+        let mut column = decode_column(field, array, field_sink)?;
         if !has_partition && let ColumnData::Array(array) = column.values_mut() {
             // PyArrow 15/25 的 Parquet 读取采用 compliant nested type 的子字段名。
             array.element_name = "element".into();
@@ -1306,7 +1458,7 @@ mod tests {
         let schema = nullable_vector_schema(true);
         let column = ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 2.0, 0.0, 0.0, 3.0, 4.0],
+            values: vec![1.0, 2.0, 0.0, 0.0, 3.0, 4.0].into(),
         }
         .with_validity(&[true, false, true]);
         let batch = data_batch(
@@ -1346,7 +1498,7 @@ mod tests {
         // 全部有效的 nullable 列不带空值位图：pyarrow 15 / 25 的 3.x 照常能读。
         let plain = ColumnData::FloatVector {
             dim: 2,
-            values: vec![1.0, 2.0],
+            values: vec![1.0, 2.0].into(),
         }
         .with_validity(&[true]);
         let batch = data_batch(&schema, &[1], &[ColumnData::Int64(vec![1]), plain], None).unwrap();
@@ -1418,7 +1570,7 @@ mod tests {
                 ColumnData::Int64(vec![10, 20]),
                 ColumnData::FloatVector {
                     dim: 2,
-                    values: vec![1.0, 2.0, 3.0, 4.0],
+                    values: vec![1.0, 2.0, 3.0, 4.0].into(),
                 },
             ],
             None,
@@ -1456,7 +1608,7 @@ mod tests {
                 ColumnData::Int64(vec![1]),
                 ColumnData::FloatVector {
                     dim: 2,
-                    values: vec![1.0, 2.0],
+                    values: vec![1.0, 2.0].into(),
                 },
                 ColumnData::Json(vec![
                     r#"{"z":1E2,"a":"中文","wide":184467440737095516160}"#
@@ -1528,7 +1680,7 @@ mod tests {
                 ColumnData::Int64(vec![1, 2, 3]),
                 ColumnData::FloatVector {
                     dim: 2,
-                    values: vec![0.0; 6],
+                    values: vec![0.0; 6].into(),
                 },
                 ColumnData::Json(json.iter().map(|t| t.as_bytes().to_vec()).collect()),
             ],
@@ -1591,7 +1743,7 @@ mod tests {
             ColumnData::Int64(vec![99]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1.0, 2.0],
+                values: vec![1.0, 2.0].into(),
             },
         ];
         let data = data_batch(&schema, &[1], &columns, None).unwrap();

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::data::{ColumnData, Pk};
+use crate::data::{ColumnData, FloatBuf, Pk};
 use crate::schema::CollectionSchema;
 use crate::storage::arrow_data::{self, DecodedData, DecodedDelta};
 use crate::storage::fs_commit;
@@ -89,7 +89,10 @@ pub struct RecoveredSegment {
     pub partition: String,
     pub source: SourceId,
     pub relative_path: String,
+    /// 各批的向量列是源的连续缓冲区上的视图（0047「同源向量连续存放」）。
     pub batches: Vec<DecodedData>,
+    /// 与 `batches` 一一对应的范数视图，同样落在源的范数缓冲区上。
+    pub norms: Vec<FloatBuf>,
 }
 
 #[derive(Debug)]
@@ -532,16 +535,20 @@ pub fn load_committed(collection_dir: &Path) -> Result<RecoveredCollection, Reco
             if !batches.iter().any(|batch| batch.num_rows() > 0) {
                 return Err(RecoveryError::EmptyReferencedFile { path, kind: "data" });
             }
-            let decoded = batches
-                .iter()
-                .map(|batch| arrow_data::decode_data_batch(&schema, batch))
-                .collect::<Result<Vec<_>, _>>()?;
-            let source = SourceId(segments.len() as u64 + 1);
-            let row_count = decoded.iter().try_fold(0_usize, |rows, batch| {
-                rows.checked_add(batch.seqs.len()).ok_or_else(|| {
+            let row_count = batches.iter().try_fold(0_usize, |rows, batch| {
+                rows.checked_add(batch.num_rows()).ok_or_else(|| {
                     RecoveryError::Unsupported(format!("row count overflows in {path:?}"))
                 })
             })?;
+            // 向量直接解码进源的连续缓冲区，冻结后各批换上视图；占位列不越过这里。
+            let mut sink = arrow_data::SourceVectors::reserve(&schema, row_count)?;
+            let mut decoded = batches
+                .iter()
+                .map(|batch| arrow_data::decode_data_batch_into(&schema, batch, &mut sink))
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(batches);
+            let norms = sink.freeze(None, decoded.iter_mut())?;
+            let source = SourceId(segments.len() as u64 + 1);
             visibility.add_partition_source(source, row_count, partition)?;
             let mut global_row = 0;
             for batch in &decoded {
@@ -563,6 +570,7 @@ pub fn load_committed(collection_dir: &Path) -> Result<RecoveredCollection, Reco
                 partition: name.clone(),
                 relative_path: relative_path.clone(),
                 batches: decoded,
+                norms,
             });
         }
         for relative_path in &files.delta_files {
@@ -1096,7 +1104,7 @@ mod tests {
             ColumnData::Int64(vec![id]),
             ColumnData::FloatVector {
                 dim: 2,
-                values: vec![1.0, 2.0],
+                values: vec![1.0, 2.0].into(),
             },
         ];
         let batch = arrow_data::wal_data_batch(schema, &[seq], "_default", &columns, None).unwrap();
@@ -1217,7 +1225,7 @@ mod tests {
                     ColumnData::Int64(Vec::new()),
                     ColumnData::FloatVector {
                         dim: 2,
-                        values: Vec::new(),
+                        values: Vec::new().into(),
                     },
                 ],
                 None,
