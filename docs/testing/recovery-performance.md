@@ -9,7 +9,7 @@
 本轮在全部磁盘恢复判定成功之后，取出 `RecoveredCollection.segments`，按原 manifest/批次顺序消费每个批次，将 Vec 及其内层缓冲区直接移入原有的 `Arc<ChunkData>`。norms 仍由相同向量计算，保留全部物理行、失效位、源 ID、源内行号、位次及原主键建表顺序。
 
 - 锁序、按名字恢复串行、collection 登记时间不变；没有新增共享状态，也没有改变快照的 Arc/有效位 CoW 边界。这里只转移登记前的局部独占所有权，不重新设计单写者或同步 flush。
-- 活跃 WAL 的 `Arc<DecodedData>` 仍归 memtable，供冻结和 flush 使用；读块仍复制其列，不移走、不新增共享列类型。本轮不声称消除 WAL 副本或写入合并的复制。
+- 活跃 WAL 的 `Arc<DecodedData>` 仍归 memtable，供冻结和 flush 使用；读块仍复制其列，不移走、不新增共享列类型（后来 [0047](../decisions/0047-chunk-granularity.md) 第 1b 步让稠密向量列共享缓冲区）。本轮不声称消除 WAL 副本或写入合并的复制。
 - schema / manifest / Parquet / WAL 校验及错误分类不变，仍全部成功后才清理孤儿、登记句柄。构造中途出错只析构尚未登记的局部对象，不改磁盘。
 - 旧快照、flush 发布、drop、关闭协议及 aliases 锁不变。共享磁盘格式和公开 RPC 不变，没有新增依赖或生产 unsafe。
 
