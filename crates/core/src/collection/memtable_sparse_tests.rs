@@ -127,9 +127,29 @@ fn assert_rank_matches_fallback(
     expr: &str,
     take: usize,
 ) {
+    assert_rank_matches_fallback_with_grain(
+        snap,
+        req,
+        compute,
+        field_pos,
+        expr,
+        take,
+        FilterGrain::SERVICE,
+    );
+}
+
+fn assert_rank_matches_fallback_with_grain(
+    snap: &ReadSnapshot,
+    req: &SearchRequest,
+    compute: &Compute,
+    field_pos: usize,
+    expr: &str,
+    take: usize,
+    grain: FilterGrain,
+) {
     let tz = crate::timezone::TimezoneSource::none();
-    let cached = snap.rank_sparse_impl(req, compute, field_pos, expr, &tz, take, false);
-    let fallback = snap.rank_sparse_impl(req, compute, field_pos, expr, &tz, take, true);
+    let cached = snap.rank_sparse_impl(req, compute, field_pos, expr, &tz, take, grain, false);
+    let fallback = snap.rank_sparse_impl(req, compute, field_pos, expr, &tz, take, grain, true);
     match (cached, fallback) {
         (Ok(a), Ok(b)) => {
             assert_eq!(a.len(), b.len(), "query count mismatch for expr={expr:?}");
@@ -1446,4 +1466,355 @@ fn tail_merge_limit_for_sparse_and_flush_byte_identical() {
         functions: Vec::new(),
     };
     assert_eq!(tail_merge_limit(&dense_only), BLOCK_ELEMS / 2);
+}
+
+/// 0048 第 2 步：逐行过滤分段并行、并发准入与 serial_filter 计数、多段同时出错报出位次最小行。
+#[test]
+fn parallel_row_filter_segments_admission_and_error_order() {
+    let comp = compute(4);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_db(dir.path());
+    db.create_collection("", "sp", sparse_schema(false)).unwrap();
+    db.create_index("", "sp", "sp", sparse_index_req("IP"))
+        .unwrap();
+    let handle = db.collection("", "sp").unwrap();
+    db.load_collection(&handle).unwrap();
+
+    // 构造多块 MemTable（chunk 0 > CHUNK_ROWS，chunk 1 > CHUNK_ROWS，chunk 2 覆写早期主键以持有最小位次）。
+    let n1 = CHUNK_ROWS + 4;
+    let ids1: Vec<i64> = (1..=n1 as i64).collect();
+    let tags1: Vec<i64> = ids1.iter().map(|i| i % 5).collect();
+    let vecs1: Vec<_> = ids1
+        .iter()
+        .map(|i| Some(vec![((i % 7) as u32, (i % 4 + 1) as f32)]))
+        .collect();
+    let dyns1: Vec<_> = ids1
+        .iter()
+        .map(|i| dyn_map(i % 10, if i % 2 == 0 { "a" } else { "b" }))
+        .collect();
+    db.insert("", "sp", make_sparse_batch(ids1, tags1, vecs1, false, dyns1))
+        .unwrap();
+
+    let n2 = CHUNK_ROWS + 3;
+    let ids2: Vec<i64> = (100_000..100_000 + n2 as i64).collect();
+    let tags2: Vec<i64> = ids2.iter().map(|i| i % 5).collect();
+    let vecs2: Vec<_> = ids2
+        .iter()
+        .map(|i| Some(vec![((i % 7) as u32, (i % 3 + 1) as f32)]))
+        .collect();
+    let dyns2: Vec<_> = ids2
+        .iter()
+        .map(|i| dyn_map(i % 10, if i % 2 == 0 { "a" } else { "b" }))
+        .collect();
+    db.insert("", "sp", make_sparse_batch(ids2, tags2, vecs2, false, dyns2))
+        .unwrap();
+
+    // 删除一部分行，并插入第 3 块覆盖 id=1（最小 order）与新增若干行。
+    db.delete("", "sp", &[Pk::Int64(3), Pk::Int64(100_002)])
+        .unwrap();
+    db.insert(
+        "",
+        "sp",
+        make_sparse_batch(
+            vec![1, 200_001, 200_002, 200_003],
+            vec![4, 2, 3, 4],
+            vec![
+                Some(vec![(0, 9.0), (1, 1.0)]),
+                Some(vec![(1, 2.0)]),
+                Some(vec![(2, 3.0)]),
+                Some(vec![(0, 4.0)]),
+            ],
+            false,
+            vec![
+                dyn_map(4, "a"),
+                dyn_map(2, "b"),
+                dyn_map(3, "a"),
+                dyn_map(4, "a"),
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!(handle.read().chunks.len(), 3);
+
+    let snap = handle.read().read_snapshot();
+    let req = sparse_req(vec![vec![(0, 1.0), (1, 0.5), (2, 2.0)]], 15, false);
+    let tz = crate::timezone::TimezoneSource::none();
+
+    // 1) 不同段长（块内小段、中等跨块段、大于单块的跨块段）并行过滤与原路线逐位一致，
+    //    且名额持有到结束、并行采用不计入串行计数。
+    let total_live: usize = snap.chunks.iter().map(|c| c.live.count_live()).sum();
+    let mut seen_seg_rows = Vec::new();
+    for (python_segments_per_thread, min_python_rows) in [
+        (8, 1),
+        (2, 1),
+        (1, (CHUNK_ROWS + 1).min(total_live / 2).max(1)),
+    ] {
+        let grain = FilterGrain {
+            leaves_per_thread: 2,
+            min_leaf_rows: 1,
+            min_rows: 1,
+            min_leaves: 2,
+            batch_rows: 1 << 20,
+            max_requests: 1,
+            python_segments_per_thread,
+            min_python_rows,
+        };
+        let seg_rows = grain.python_rows(total_live, comp.threads()).max(1);
+        assert!(total_live.div_ceil(seg_rows) >= grain.min_leaves);
+        seen_seg_rows.push(seg_rows);
+        ADMISSION_HELD_AT_END.with(|h| h.set(false));
+        SERIAL_COUNTED.with(|n| n.set(None));
+        snap.rank_sparse_impl(
+            &req,
+            &comp,
+            2,
+            "tag >= 2 and ds == 'a'",
+            &tz,
+            15,
+            grain,
+            false,
+        )
+        .unwrap();
+        assert!(
+            ADMISSION_HELD_AT_END.with(|h| h.get()),
+            "parallel admission must be held until completion (seg_rows={seg_rows})"
+        );
+        assert_eq!(
+            SERIAL_COUNTED.with(|n| n.get()),
+            None,
+            "adopted parallel filter must not increment serial_filters"
+        );
+        assert_rank_matches_fallback_with_grain(
+            &snap,
+            &req,
+            &comp,
+            2,
+            "tag >= 2 and ds == 'a'",
+            15,
+            grain,
+        );
+    }
+    seen_seg_rows.sort_unstable();
+    seen_seg_rows.dedup();
+    assert_eq!(seen_seg_rows.len(), 3, "three distinct segment sizes");
+
+    // 2) 不足门槛（min_rows 很大）或取不到并行名额时，走串行并计入 Compute::serial_filter。
+    let high_threshold = FilterGrain {
+        min_rows: usize::MAX,
+        ..FilterGrain::SERVICE
+    };
+    SERIAL_COUNTED.with(|n| n.set(None));
+    snap.rank_sparse_impl(&req, &comp, 2, "tag >= 2", &tz, 15, high_threshold, false)
+        .unwrap();
+    assert_eq!(SERIAL_COUNTED.with(|n| n.get()), Some(1));
+    assert_eq!(comp.serial_filter_count(), 0);
+    assert_rank_matches_fallback_with_grain(&snap, &req, &comp, 2, "tag >= 2", 15, high_threshold);
+
+    let parallel_grain = FilterGrain {
+        leaves_per_thread: 2,
+        min_leaf_rows: 1,
+        min_rows: 1,
+        min_leaves: 2,
+        batch_rows: 1 << 20,
+        max_requests: 1,
+        python_segments_per_thread: 8,
+        min_python_rows: 2,
+    };
+    {
+        let _occupied = comp.admit_filter(1).expect("acquire admission slot");
+        SERIAL_COUNTED.with(|n| n.set(None));
+        ADMISSION_HELD_AT_END.with(|h| h.set(false));
+        snap.rank_sparse_impl(
+            &req,
+            &comp,
+            2,
+            "tag >= 2 and ds == 'a'",
+            &tz,
+            15,
+            parallel_grain,
+            false,
+        )
+        .unwrap();
+        assert_eq!(SERIAL_COUNTED.with(|n| n.get()), Some(1));
+        assert!(!ADMISSION_HELD_AT_END.with(|h| h.get()));
+        assert_rank_matches_fallback_with_grain(
+            &snap,
+            &req,
+            &comp,
+            2,
+            "tag >= 2 and ds == 'a'",
+            15,
+            parallel_grain,
+        );
+    }
+    assert_eq!(comp.serial_filter_count(), 0);
+    assert!(comp.admit_filter(1).is_some());
+
+    // 3) 多段同时出错时报出 row_order 最小的那一行，且回退原路线时计入 serial_filter 并归还名额。
+    let mut err_snap = handle.read().read_snapshot();
+    for (target_id, val) in [
+        (2_i64, Value::Array(vec![Value::from(1)])),
+        (100_000_i64, Value::Array(vec![Value::from(1)])),
+        (1_i64, {
+            let mut m = Map::new();
+            m.insert("a".into(), Value::from(1));
+            Value::Object(m)
+        }),
+    ] {
+        let (ci, ri) = err_snap
+            .chunks
+            .iter()
+            .enumerate()
+            .find_map(|(ci, c)| {
+                c.live
+                    .live_rows()
+                    .find(|&r| pk_at(&c.columns[0], r) == Pk::Int64(target_id))
+                    .map(|r| (ci, r))
+            })
+            .unwrap();
+        if let Some(meta) = Arc::make_mut(&mut err_snap.chunks[ci].data).meta.as_mut() {
+            meta[ri].insert("dk".into(), val);
+        }
+    }
+    SERIAL_COUNTED.with(|n| n.set(None));
+    let err = err_snap
+        .rank_sparse_impl(
+            &req,
+            &comp,
+            2,
+            "dk in [1, 2]",
+            &tz,
+            15,
+            parallel_grain,
+            false,
+        )
+        .err()
+        .expect("multi-segment filter error must propagate");
+    assert!(
+        err.to_string().contains("unhashable type: 'dict'"),
+        "expected smallest row_order error ('dict') from last chunk, got: {err}"
+    );
+    assert_eq!(
+        SERIAL_COUNTED.with(|n| n.get()),
+        Some(1),
+        "fallback serial re-evaluation must count as serial_filter"
+    );
+    assert_eq!(comp.serial_filter_count(), 0);
+    assert!(comp.admit_filter(1).is_some());
+    assert_rank_matches_fallback_with_grain(
+        &err_snap,
+        &req,
+        &comp,
+        2,
+        "dk in [1, 2]",
+        15,
+        parallel_grain,
+    );
+
+    // 4) BM25 多块场景在默认构建下同样走分段并行过滤：部分命中、全空与多段出错回退。
+    db.create_collection("", "bm_par", bm25_schema()).unwrap();
+    db.create_index("", "bm_par", "sp", sparse_index_req("BM25"))
+        .unwrap();
+    let bm_handle = db.collection("", "bm_par").unwrap();
+    db.load_collection(&bm_handle).unwrap();
+    let bm_n1 = CHUNK_ROWS + 3;
+    db.insert(
+        "",
+        "bm_par",
+        make_bm25_batch(
+            (1..=bm_n1 as i64).collect(),
+            (1..=bm_n1 as i64).map(|i| i % 4).collect(),
+            (1..=bm_n1 as i64)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        "rust sparse cache".into()
+                    } else {
+                        "milvus bm25 search".into()
+                    }
+                })
+                .collect(),
+            (1..=bm_n1 as i64).map(|i| dyn_map(i % 5, "a")).collect(),
+        ),
+    )
+    .unwrap();
+    db.insert(
+        "",
+        "bm_par",
+        make_bm25_batch(
+            vec![1, 500_000, 500_001],
+            vec![2, 2, 3],
+            vec![
+                "rust milvus cache".into(),
+                "bm25 sparse".into(),
+                "search rust".into(),
+            ],
+            vec![dyn_map(2, "a"), dyn_map(3, "a"), dyn_map(4, "b")],
+        ),
+    )
+    .unwrap();
+    let bm_snap = bm_handle.read().read_snapshot();
+    let b_req = bm25_req(vec!["rust cache".into(), "bm25 search".into()], 10, false);
+    for expr in ["tag == 2 and ds == 'a'", "tag == 999"] {
+        ADMISSION_HELD_AT_END.with(|h| h.set(false));
+        assert_rank_matches_fallback_with_grain(&bm_snap, &b_req, &comp, 3, expr, 10, parallel_grain);
+        assert!(ADMISSION_HELD_AT_END.with(|h| h.get()));
+    }
+    let mut bm_err_snap = bm_handle.read().read_snapshot();
+    for (target_id, val) in [
+        (2_i64, Value::Array(vec![Value::from(1)])),
+        (1_i64, {
+            let mut m = Map::new();
+            m.insert("k".into(), Value::from(1));
+            Value::Object(m)
+        }),
+    ] {
+        let (ci, ri) = bm_err_snap
+            .chunks
+            .iter()
+            .enumerate()
+            .find_map(|(ci, c)| {
+                c.live
+                    .live_rows()
+                    .find(|&r| pk_at(&c.columns[0], r) == Pk::Int64(target_id))
+                    .map(|r| (ci, r))
+            })
+            .unwrap();
+        if let Some(meta) = Arc::make_mut(&mut bm_err_snap.chunks[ci].data).meta.as_mut() {
+            meta[ri].insert("dk".into(), val);
+        }
+    }
+    let bm_err = bm_err_snap
+        .rank_sparse_impl(&b_req, &comp, 3, "dk in [1, 2]", &tz, 10, parallel_grain, false)
+        .err()
+        .expect("BM25 multi-segment filter error must propagate");
+    assert!(bm_err.to_string().contains("unhashable type: 'dict'"));
+    assert_rank_matches_fallback_with_grain(
+        &bm_err_snap,
+        &b_req,
+        &comp,
+        3,
+        "dk in [1, 2]",
+        10,
+        parallel_grain,
+    );
+
+    // 5) 并发多个带过滤检索请求在 max_requests = 1 下全部与原路线逐位一致且无名额/计数泄漏。
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                assert_rank_matches_fallback_with_grain(
+                    &snap,
+                    &req,
+                    &comp,
+                    2,
+                    "tag >= 2 and ds == 'a'",
+                    15,
+                    parallel_grain,
+                );
+            });
+        }
+    });
+    assert_eq!(comp.serial_filter_count(), 0);
+    assert!(comp.admit_filter(1).is_some());
+    db.close();
 }

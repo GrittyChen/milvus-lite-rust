@@ -963,7 +963,16 @@ impl ReadSnapshot {
         timezone: &crate::timezone::TimezoneSource<'_>,
         take: usize,
     ) -> Result<Vec<TopK>> {
-        self.rank_sparse_impl(req, compute, field_pos, expr, timezone, take, false)
+        self.rank_sparse_impl(
+            req,
+            compute,
+            field_pos,
+            expr,
+            timezone,
+            take,
+            FilterGrain::SERVICE,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -975,6 +984,7 @@ impl ReadSnapshot {
         expr: &str,
         timezone: &crate::timezone::TimezoneSource<'_>,
         take: usize,
+        filter_grain: FilterGrain,
         force_memtable_fallback: bool,
     ) -> Result<Vec<TopK>> {
         use crate::data::sparse;
@@ -1186,7 +1196,7 @@ impl ReadSnapshot {
         if !mem_fallback
             && !mem_active.is_empty()
             && let Some(filter) = &record_filter
-            && !filter_memtable_blocks(&mut chunks, &mem_active, filter)
+            && !filter_memtable_blocks(&mut chunks, &mem_active, filter, compute, filter_grain)
         {
             mem_fallback = true;
         }
@@ -1200,6 +1210,7 @@ impl ReadSnapshot {
                 field_pos,
                 bm25.is_some(),
                 record_filter.as_ref(),
+                compute,
                 req.negative_top_k,
             )?;
             Some((rank, locations, built))
@@ -6752,14 +6763,75 @@ fn scan_tiled(
     }
 }
 
-/// MemTable 块缓存路线的逐行过滤（0048）：按块序对各块存活行调用 Python 路线求值并清掉未命中行；
-/// 任何一块出错返回 false，由调用方整体回到原路线按行位次串行求值报出第一个错误。
+/// MemTable 块缓存路线的逐行过滤（0048 第 2 步）：仍走 Python 路线（`RecordFilter`），按块序切段在
+/// 计算池上按节奏提交求值（[`Compute::for_each_paced`]），结果清掉各块有效位；任何一段出错返回 false，
+/// 由调用方整体回到原路线按行位次串行求值报出第一个错误（因此这里不排序）。
+/// 段长、并行门槛、按节奏提交与并发准入沿用 [`FilterGrain`]；不足门槛或取不到名额时在调用线程上串行
+/// 求值并计入 [`Compute::serial_filter`]。
 fn filter_memtable_blocks(
     chunks: &mut [Chunk],
     mem_active: &[usize],
     filter: &crate::filter::RecordFilter,
+    compute: &Compute,
+    grain: FilterGrain,
 ) -> bool {
+    let total: usize = mem_active.iter().map(|&i| chunks[i].live.count_live()).sum();
+    if total == 0 {
+        return true;
+    }
+    let seg_rows = grain.python_rows(total, compute.threads()).max(1);
+    let n_parts = total.div_ceil(seg_rows);
+    let try_parallel = total >= grain.min_rows && n_parts >= grain.min_leaves.max(1);
+    if try_parallel && let Some(_admission) = compute.admit_filter(grain.max_requests) {
+        let mut rows: Vec<(usize, usize)> = Vec::with_capacity(total);
+        for &i in mem_active {
+            rows.extend(chunks[i].live.live_rows().map(|row| (i, row)));
+        }
+        struct Part {
+            range: std::ops::Range<usize>,
+            mask: Option<SourceBits>,
+        }
+        let mut parts: Vec<Part> = (0..rows.len())
+            .step_by(seg_rows)
+            .map(|start| Part {
+                range: start..rows.len().min(start + seg_rows),
+                mask: None,
+            })
+            .collect();
+        {
+            let chunks_ref: &[Chunk] = chunks;
+            let rows_ref: &[(usize, usize)] = &rows;
+            compute.for_each_paced(&mut parts, |part| {
+                part.mask = filter
+                    .evaluate(&dynamic_rows(chunks_ref, &rows_ref[part.range.clone()]))
+                    .ok();
+            });
+        }
+        if parts.iter().any(|part| part.mask.is_none()) {
+            return false;
+        }
+        for part in parts {
+            let Some(mask) = part.mask else {
+                return false;
+            };
+            clear_rows(
+                chunks,
+                rows[part.range]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| !mask.get(j))
+                    .map(|(_, &loc)| loc),
+            );
+        }
+        #[cfg(test)]
+        ADMISSION_HELD_AT_END
+            .with(|held| held.set(compute.admit_filter(grain.max_requests).is_none()));
+        return true;
+    }
+    let _serial = compute.serial_filter();
     for &i in mem_active {
+        #[cfg(test)]
+        SERIAL_COUNTED.with(|n| n.set(Some(compute.serial_filter_count())));
         let rows: Vec<(usize, usize)> = chunks[i].live.live_rows().map(|row| (i, row)).collect();
         let keep = match filter.evaluate(&dynamic_rows(chunks, &rows)) {
             Ok(bits) => bits,
@@ -6778,12 +6850,14 @@ fn filter_memtable_blocks(
 
 /// MemTable 稀疏检索的原路线（0030、0031、0048）：按行位次列出全部存活行 → 解码 → 过滤 → 规范化 →
 /// 检查负 top_k → 整体构建临时倒排。读取未改动的快照块 `chunks`，不受新路线部分过滤影响。
+#[allow(clippy::too_many_arguments)]
 fn build_memtable_fallback(
     chunks: &[Chunk],
     mem_active: &[usize],
     field_pos: usize,
     is_bm25: bool,
     record_filter: Option<&crate::filter::RecordFilter>,
+    compute: &Compute,
     is_negative_top_k: bool,
 ) -> Result<(Vec<(usize, usize)>, crate::sparse_index::Postings)> {
     use crate::data::sparse;
@@ -6807,7 +6881,12 @@ fn build_memtable_fallback(
         })
         .collect::<Result<Vec<_>>>()?;
     let keep = match record_filter {
-        Some(filter) => Some(filter.evaluate(&dynamic_rows(chunks, &locations))?),
+        Some(filter) => {
+            let _serial = compute.serial_filter();
+            #[cfg(test)]
+            SERIAL_COUNTED.with(|n| n.set(Some(compute.serial_filter_count())));
+            Some(filter.evaluate(&dynamic_rows(chunks, &locations))?)
+        }
         None => None,
     };
     // BM25 的倒排不规范化、不校验（3.x `SparseInvertedIndex.build`）。
