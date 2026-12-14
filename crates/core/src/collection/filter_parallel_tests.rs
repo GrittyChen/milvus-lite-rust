@@ -32,6 +32,7 @@ fn chunk(
             graphs: GraphCache::default(),
         }),
         live: SourceBits::from_live(live),
+        global_live: None,
         generation,
         source: SourceId(source),
         row_start,

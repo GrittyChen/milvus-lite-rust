@@ -86,6 +86,16 @@ impl SourceBits {
             .sum()
     }
 
+    /// `self` 的置位是否全是 `other` 置位的子集（同物理行数；尾部填充位始终为零）。
+    pub(crate) fn is_subset_of(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self
+                .bits
+                .iter()
+                .zip(other.bits.iter())
+                .all(|(&a, &b)| (a & !b) == 0)
+    }
+
     pub(crate) fn live_rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.bits.iter().enumerate().flat_map(|(index, &word)| {
             let mut remaining = word;
@@ -1249,5 +1259,32 @@ mod tests {
             }
             assert_eq!(vis.live_count(), expected_count, "step {step}");
         }
+    }
+
+    #[test]
+    fn source_bits_subset_handles_empty_length_mismatch_and_word_boundaries() {
+        let empty_a = SourceBits::new(0);
+        let empty_b = SourceBits::from_live(&[]);
+        assert!(empty_a.is_subset_of(&empty_b));
+        assert!(!empty_a.is_subset_of(&SourceBits::new(1)));
+        assert!(!SourceBits::new(1).is_subset_of(&empty_a));
+
+        // 跨 64 位字边界（130 位 = 2 完整字 + 2 位 + 62 个填充位）。
+        let len = 130;
+        let sup_bools: Vec<bool> = (0..len).map(|i| i % 3 != 0 || i == 129).collect();
+        let sub_bools: Vec<bool> = (0..len).map(|i| (i % 3 != 0 && i % 2 == 0) || i == 129).collect();
+        let mut extra_bools = sub_bools.clone();
+        extra_bools[63] = true; // 落在第 0 字最高位，sup_bools[63] == false
+        let sup = SourceBits::from_live(&sup_bools);
+        let sub = SourceBits::from_live(&sub_bools);
+        let extra = SourceBits::from_live(&extra_bools);
+        assert!(sup.is_subset_of(&sup));
+        assert!(sub.is_subset_of(&sup));
+        assert!(!sup.is_subset_of(&sub));
+        assert!(!extra.is_subset_of(&sup));
+        // from_words 传入带非零尾部填充位的字时也会清零，不影响 subset 判定。
+        let noisy = SourceBits::from_words(len, vec![u64::MAX, u64::MAX, u64::MAX]);
+        assert!(sup.is_subset_of(&noisy));
+        assert!(noisy.is_subset_of(&SourceBits::from_live(&vec![true; len])));
     }
 }

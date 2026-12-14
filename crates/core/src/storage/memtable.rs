@@ -298,7 +298,7 @@ impl MemTable {
     }
 
     fn merge_tail(&mut self, schema: &CollectionSchema) -> Result<(), MemTableError> {
-        let limit = (crate::collection::BLOCK_ELEMS / crate::data::max_vector_dim(schema)).max(1);
+        let limit = crate::collection::tail_merge_limit(schema);
         while self.batches.len() >= 2 {
             let right = self.batches.len() - 1;
             let left = right - 1;

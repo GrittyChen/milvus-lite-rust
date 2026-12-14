@@ -515,6 +515,53 @@ def partition_scoped_pending_delete(c, rec):
         c.flush("c")
 
 
+@scenario
+def memtable_interleaved_writes_and_deletes(c, rec):
+    """0048：不 flush，交替执行写入 → 检索 → 再写入 / 覆盖 / 删除 → 检索（含分区与过滤）。"""
+    s = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=True)
+    s.add_field("id", DataType.INT64, is_primary=True)
+    s.add_field("tag", DataType.INT64)
+    s.add_field("v", DataType.SPARSE_FLOAT_VECTOR)
+    c.create_collection("c", schema=s)
+    c.create_partition("c", "p1")
+    c.load_collection("c")
+    queries = [{1: 1.0, 2: 0.5}, {2: 2.0, 5: 1.0}, {}, {99: 1.0}]
+
+    def probe(stage):
+        rec(f"{stage}/all", lambda: hits(c.search("c", queries, anns_field="v", limit=10)))
+        rec(f"{stage}/filter", lambda: hits(c.search("c", queries, anns_field="v", limit=10, filter="tag >= 3 and dk == 'a'")))
+        rec(f"{stage}/empty_filter", lambda: hits(c.search("c", queries, anns_field="v", limit=10, filter="tag == 999")))
+        rec(f"{stage}/p1", lambda: hits(c.search("c", queries, anns_field="v", limit=10, partition_names=["p1"])))
+        rec(f"{stage}/default", lambda: hits(c.search("c", queries, anns_field="v", limit=10, partition_names=["_default"])))
+
+    c.insert("c", [
+        {"id": i, "tag": i % 6, "v": {1: float(i % 4 + 1), 2: 0.25 * (i % 3 + 1)},
+         "dk": "a" if i % 2 == 0 else "b"}
+        for i in range(1, 13)
+    ])
+    probe("s1_insert")
+
+    # 覆盖部分主键并写入另一分区。
+    c.insert("c", [
+        {"id": i, "tag": (i + 2) % 6, "v": {2: float(i % 5 + 1), 5: 1.5}, "dk": "a"}
+        for i in [2, 4, 13, 14, 15, 16, 17, 18, 19, 20]
+    ], partition_name="p1")
+    probe("s2_insert_p1")
+
+    # 删除跨分区的若干主键，使已缓存倒排出现失效行。
+    c.delete("c", ids=[1, 2, 5, 13, 14, 15])
+    probe("s3_delete")
+
+    # 小批再写入触发尾合并并再次覆盖。
+    c.insert("c", [
+        {"id": 3, "tag": 5, "v": {1: 9.0, 5: 2.0}, "dk": "a"},
+        {"id": 21, "tag": 4, "v": {2: 3.0}, "dk": "a"},
+    ])
+    probe("s4_tail_merge")
+    c.delete("c", ids=[3, 4, 6, 7, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20, 21])
+    probe("s5_all_deleted")
+
+
 # 结果中含稠密距离（或由稠密距离合成的分数）的步骤：浮点按 0004「决策」的距离误差比较，其余部分仍逐字比较。
 # 稀疏 IP 的分数两边按同样的次序做 double 累加，要求逐位相同，不在此列。
 def dense(step):

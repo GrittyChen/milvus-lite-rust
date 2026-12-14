@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 mod chunk_layout_tests;
 #[cfg(test)]
 mod filter_parallel_tests;
+#[cfg(test)]
+mod memtable_sparse_tests;
 mod partition_key;
 
 use crate::compute::Compute;
@@ -950,6 +952,8 @@ impl ReadSnapshot {
     /// 全部算完后按这个先后取第一个错误；结果与按 `RankedRow` 全序串行排序一致。
     /// BM25 输出字段（0031）：查询文本用输入字段的分词器切词；倒排不规范化、不校验；统计按数据源汇总，
     /// segment 计入全部物理行，MemTable 只计入存活且通过过滤的行；对外距离是 `-score`。
+    /// MemTable 块同样按块缓存倒排（0048），出现任何异常、子集检查不通过、BM25 不满足整数条件或
+    /// `negative_top_k` 时，MemTable 部分整体改走原路线。
     fn rank_sparse(
         &self,
         req: &SearchRequest,
@@ -958,6 +962,20 @@ impl ReadSnapshot {
         expr: &str,
         timezone: &crate::timezone::TimezoneSource<'_>,
         take: usize,
+    ) -> Result<Vec<TopK>> {
+        self.rank_sparse_impl(req, compute, field_pos, expr, timezone, take, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rank_sparse_impl(
+        &self,
+        req: &SearchRequest,
+        compute: &Compute,
+        field_pos: usize,
+        expr: &str,
+        timezone: &crate::timezone::TimezoneSource<'_>,
+        take: usize,
+        force_memtable_fallback: bool,
     ) -> Result<Vec<TopK>> {
         use crate::data::sparse;
         use crate::sparse_index::{self, Postings};
@@ -1028,12 +1046,20 @@ impl ReadSnapshot {
         let (segments, memtable): (Vec<_>, Vec<_>) = ranges
             .into_iter()
             .partition(|range| chunks[range.start].generation == 0);
+        let mem_active: Vec<usize> = memtable
+            .iter()
+            .flat_map(|range| range.clone())
+            .filter(|&i| self.chunks[i].live.any_live())
+            .collect();
 
-        // 已提交块：缓存命中的直接用，其余在计算池上构建（建倒排不看有效位，规范化全部物理行）。
+        // 已提交块与 MemTable 块合并进同一次 `Compute::for_each` 构建：
+        // 已提交块收录全部物理行；MemTable 块只收录建立时的全局存活行，快照有效位不是其子集时改走原路线。
         let mut postings: Vec<Option<Arc<Postings>>> = vec![None; chunks.len()];
         struct Build<'a> {
             chunk: usize,
             data: &'a ChunkData,
+            /// 已提交块为 None（收录全部物理行）；MemTable 块为建立时的全局存活行位图。
+            included: Option<SourceBits>,
             result: Option<Result<Postings>>,
         }
         let mut builds = Vec::new();
@@ -1047,34 +1073,81 @@ impl ReadSnapshot {
                     None => builds.push(Build {
                         chunk: i,
                         data: &self.chunks[i].data,
+                        included: None,
                         result: None,
                     }),
                 }
             }
         }
-        compute.for_each(&mut builds, |build| {
-            let column = &build.data.columns[field_pos];
-            let ColumnData::SparseFloatVector(rows) = column.values() else {
-                build.result = Some(Err(EngineError::Storage(
-                    "sparse field column lost its type".into(),
-                )));
-                return;
-            };
-            let valid = |row| !column.is_null(row);
-            build.result = Some(if bm25.is_some() {
-                sparse_index::build_bm25_segment(rows, valid)
-            } else {
-                sparse_index::build_segment(rows, valid)
+        // 新路线不报告 MemTable 任何错误；负 top_k（由原路线按解码→过滤→规范化顺序报错）或测试强制回退时
+        // 直接走原路线，不触碰 MemTable 缓存。
+        let mut mem_fallback = force_memtable_fallback || req.negative_top_k;
+        if !mem_fallback {
+            for &i in &mem_active {
+                match self.chunks[i].data.sparse.get(field_pos) {
+                    Some(cached) => {
+                        if cached
+                            .included()
+                            .is_some_and(|inc| self.chunks[i].live.is_subset_of(inc))
+                        {
+                            postings[i] = Some(cached);
+                        } else {
+                            mem_fallback = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        let global = self.chunks[i].global_live();
+                        if !self.chunks[i].live.is_subset_of(global) {
+                            mem_fallback = true;
+                            break;
+                        }
+                        builds.push(Build {
+                            chunk: i,
+                            data: &self.chunks[i].data,
+                            included: Some(global.clone()),
+                            result: None,
+                        });
+                    }
+                }
+            }
+            if mem_fallback {
+                builds.retain(|b| b.included.is_none());
+            }
+        }
+        if !builds.is_empty() {
+            compute.for_each(&mut builds, |build| {
+                let column = &build.data.columns[field_pos];
+                let ColumnData::SparseFloatVector(rows) = column.values() else {
+                    build.result = Some(Err(EngineError::Storage(
+                        "sparse field column lost its type".into(),
+                    )));
+                    return;
+                };
+                let valid = |row| !column.is_null(row);
+                build.result = Some(match build.included.take() {
+                    None if bm25.is_some() => sparse_index::build_bm25_segment(rows, valid),
+                    None => sparse_index::build_segment(rows, valid),
+                    Some(included) if bm25.is_some() => {
+                        sparse_index::build_bm25_memtable(rows, valid, included)
+                    }
+                    Some(included) => sparse_index::build_memtable(rows, valid, included),
+                });
             });
-        });
+        }
         let mut build_errors: HashMap<usize, EngineError> = HashMap::new();
         let (epoch, seen) = &self.sparse_epoch;
         for build in builds {
+            let is_memtable = self.chunks[build.chunk].generation != 0;
             match build.result {
                 Some(Ok(built)) => {
                     let built = Arc::new(built);
                     build.data.sparse.publish(field_pos, &built, epoch, *seen);
                     postings[build.chunk] = Some(built);
+                }
+                Some(Err(_)) if is_memtable => {
+                    // MemTable 块构建失败不写入缓存，整体改走原路线。
+                    mem_fallback = true;
                 }
                 Some(Err(error)) => {
                     build_errors.insert(build.chunk, error);
@@ -1099,58 +1172,36 @@ impl ReadSnapshot {
             }
         }
 
-        // MemTable（活跃代与冻结代）：每次检索临时构建，只含存活行，3.x 中是一个数据源。
-        type MemorySource = (usize, Vec<(usize, usize)>, Postings);
-        let memory: Option<MemorySource> = if let Some(first) = memtable.first() {
-            let rank = chunks[first.start].source_rank;
-            let mut locations: Vec<(usize, usize)> = memtable
-                .iter()
-                .flat_map(|range| range.clone())
-                .flat_map(|i| chunks[i].live.live_rows().map(move |row| (i, row)))
-                .collect();
-            locations.sort_unstable_by_key(|&(i, row)| row_order(&chunks[i], row));
-            let decoded = locations
-                .iter()
-                .map(|&(i, row)| {
-                    let column = &chunks[i].columns[field_pos];
-                    match column.values() {
-                        _ if column.is_null(row) => Ok(Vec::new()),
-                        ColumnData::SparseFloatVector(rows) => sparse::decode(rows.row(row)),
-                        _ => Err(EngineError::Storage(
-                            "sparse field column lost its type".into(),
-                        )),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let keep = match &record_filter {
-                Some(filter) => Some(filter.evaluate(&dynamic_rows(&chunks, &locations))?),
-                None => None,
-            };
-            // BM25 的倒排不规范化、不校验（3.x `SparseInvertedIndex.build`）。
-            let normalized = if bm25.is_some() {
-                decoded
-            } else {
-                decoded
+        // MemTable（活跃代与冻结代，3.x 中是一个数据源）：优先走按块缓存路线，不满足条件时整体改走原路线。
+        if !mem_fallback && !mem_active.is_empty() && bm25.is_some() {
+            let exact = sparse_index::bm25_exact_abs_within_limit(
+                mem_active
                     .iter()
-                    .map(|pairs| {
-                        sparse::normalize(pairs, true).map_err(EngineError::InvalidArgument)
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            };
-            // 3.x 的 MemTable 只要有行就打分（不看过滤结果）。
-            if req.negative_top_k && !locations.is_empty() {
-                return Err(negative_top_k());
+                    .map(|&i| postings[i].as_deref().and_then(Postings::bm25_exact_abs_total)),
+            );
+            if !exact {
+                mem_fallback = true;
             }
-            let kept = normalized
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| keep.as_ref().is_none_or(|bits| bits.get(*index)))
-                .map(|(index, pairs)| (index as u32, pairs.as_slice()));
-            let built = if bm25.is_some() {
-                sparse_index::build_bm25(kept, normalized.len())
-            } else {
-                Postings::build(kept)
-            };
+        }
+        if !mem_fallback
+            && !mem_active.is_empty()
+            && let Some(filter) = &record_filter
+            && !filter_memtable_blocks(&mut chunks, &mem_active, filter)
+        {
+            mem_fallback = true;
+        }
+        type MemoryFallbackSource = (usize, Vec<(usize, usize)>, Postings);
+        let memory_fallback: Option<MemoryFallbackSource> = if mem_fallback && !mem_active.is_empty()
+        {
+            let rank = self.chunks[memtable[0].start].source_rank;
+            let (locations, built) = build_memtable_fallback(
+                &self.chunks,
+                &mem_active,
+                field_pos,
+                bm25.is_some(),
+                record_filter.as_ref(),
+                req.negative_top_k,
+            )?;
             Some((rank, locations, built))
         } else {
             None
@@ -1173,8 +1224,18 @@ impl ReadSnapshot {
         };
         #[derive(Clone, Copy)]
         enum Unit<'a> {
-            Segment(usize, &'a Postings),
-            Memory(usize, &'a [(usize, usize)], &'a Postings),
+            /// 已提交块或 MemTable 缓存块：按块内物理行号打分，数据源名次由 `rank` 给出。
+            Block {
+                chunk: usize,
+                rank: usize,
+                built: &'a Postings,
+            },
+            /// MemTable 原路线：整体临时倒排，由 `locations` 映射回块与行号。
+            MemoryFallback {
+                rank: usize,
+                locations: &'a [(usize, usize)],
+                built: &'a Postings,
+            },
         }
         // 一个计算任务是一个数据源上的一段查询：只有一个 segment 时，多条查询也能分到各个线程。
         // 每条查询仍在同一数据源上按同样的次序打分，结果与不分段时逐位相同。
@@ -1202,15 +1263,82 @@ impl ReadSnapshot {
                 if let Some(built) = &postings[i]
                     && chunks[i].live.any_live()
                 {
-                    units.push((Unit::Segment(i, built), source));
+                    units.push((
+                        Unit::Block {
+                            chunk: i,
+                            rank: chunks[i].source_rank,
+                            built,
+                        },
+                        source,
+                    ));
                 }
             }
         }
-        if let Some((rank, locations, built)) = &memory
-            && !locations.is_empty()
-            && let Some(source) = source_stats(&[built])
-        {
-            units.push((Unit::Memory(*rank, locations, built), source));
+        if let Some((rank, locations, built)) = &memory_fallback {
+            if !locations.is_empty()
+                && let Some(source) = source_stats(&[built])
+            {
+                units.push((
+                    Unit::MemoryFallback {
+                        rank: *rank,
+                        locations,
+                        built,
+                    },
+                    source,
+                ));
+            }
+        } else if !mem_active.is_empty() {
+            let mem_rank = chunks[memtable[0].start].source_rank;
+            let live_mem: Vec<(usize, &Postings)> = mem_active
+                .iter()
+                .filter_map(|&i| {
+                    chunks[i]
+                        .live
+                        .any_live()
+                        .then(|| postings[i].as_deref().map(|built| (i, built)))
+                        .flatten()
+                })
+                .collect();
+            if !live_mem.is_empty() {
+                let source = if let Some((_, (k1, b))) = bm25 {
+                    let n: usize = live_mem
+                        .iter()
+                        .map(|&(i, _)| chunks[i].live.count_live())
+                        .sum();
+                    let total: f64 = live_mem
+                        .iter()
+                        .map(|&(i, built)| built.bm25_masked_total(&chunks[i].live))
+                        .sum();
+                    match sparse_index::Bm25Source::from_totals(n, total, k1, b) {
+                        Some(source) => {
+                            let idf = memtable_bm25_idf(
+                                &source,
+                                &live_mem,
+                                &chunks,
+                                &queries,
+                                compute,
+                            );
+                            stats.push((source, idf));
+                            Some(Some(stats.len() - 1))
+                        }
+                        None => None,
+                    }
+                } else {
+                    Some(None)
+                };
+                if let Some(source) = source {
+                    for (i, built) in live_mem {
+                        units.push((
+                            Unit::Block {
+                                chunk: i,
+                                rank: mem_rank,
+                                built,
+                            },
+                            source,
+                        ));
+                    }
+                }
+            }
         }
         let per_leaf = queries.len().div_ceil(compute.threads().max(1));
         let mut leaves: Vec<ScoreLeaf> = Vec::new();
@@ -1233,8 +1361,8 @@ impl ReadSnapshot {
                 .map(|_| TopK::new(metric, take))
                 .collect();
             let rows = match &leaf.unit {
-                Unit::Segment(i, _) => chunks_ref[*i].live.len,
-                Unit::Memory(_, locations, _) => locations.len(),
+                Unit::Block { chunk, .. } => chunks_ref[*chunk].live.len,
+                Unit::MemoryFallback { locations, .. } => locations.len(),
             };
             let mut scratch = sparse_index::Scratch::with_rows(rows);
             for (q, top) in leaf.queries.clone().zip(leaf.tops.iter_mut()) {
@@ -1243,8 +1371,10 @@ impl ReadSnapshot {
                     (source, idf[q].as_slice())
                 });
                 match &leaf.unit {
-                    Unit::Segment(i, built) => {
-                        let chunk = &chunks_ref[*i];
+                    Unit::Block { chunk, rank, built } => {
+                        let i = *chunk;
+                        let rank = *rank;
+                        let chunk = &chunks_ref[i];
                         score_sparse_unit(
                             built,
                             &queries[q],
@@ -1254,10 +1384,10 @@ impl ReadSnapshot {
                                 let row = row as usize;
                                 let order = row_order(chunk, row);
                                 (
-                                    chunk.source_rank,
+                                    rank,
                                     RowRef {
                                         order,
-                                        chunk: *i,
+                                        chunk: i,
                                         row,
                                     },
                                 )
@@ -1266,7 +1396,11 @@ impl ReadSnapshot {
                             top,
                         );
                     }
-                    Unit::Memory(rank, locations, built) => score_sparse_unit(
+                    Unit::MemoryFallback {
+                        rank,
+                        locations,
+                        built,
+                    } => score_sparse_unit(
                         built,
                         &queries[q],
                         source,
@@ -2032,10 +2166,20 @@ impl ReadSnapshot {
 pub(crate) struct Chunk {
     pub(crate) data: Arc<ChunkData>,
     live: SourceBits,
+    /// 指定分区的读快照中保留取快照时刻该块的全局有效位（只增加共享计数）；
+    /// `Collection.chunks` 与非分区快照中为 None，此时 `live` 即全局有效位（0048）。
+    global_live: Option<SourceBits>,
     generation: u64,
     source: SourceId,
     pub(crate) row_start: usize,
     source_rank: usize,
+}
+
+impl Chunk {
+    /// 取快照时刻该块的全局有效位（在未修改的读快照块上调用）。
+    fn global_live(&self) -> &SourceBits {
+        self.global_live.as_ref().unwrap_or(&self.live)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2165,6 +2309,7 @@ fn committed_chunk(
             graphs: GraphCache::default(),
         }),
         live,
+        global_live: None,
         generation: 0,
         source,
         row_start,
@@ -2172,7 +2317,7 @@ fn committed_chunk(
     }
 }
 
-/// 已提交块上每个稀疏字段的倒排（0030，3.x 的 `Segment.sparse_indexes`）。随块共享、随块释放；
+/// 块上每个稀疏字段的倒排（0030、0048）。随块共享、随块释放；
 /// 克隆块数据时不复制。只在计算池之外读写，计算任务只构建、不碰槽位（0005）。
 struct SparseCache(crate::lock_order::Mutex<Vec<(usize, Arc<crate::sparse_index::Postings>)>, 6>);
 
@@ -3483,6 +3628,7 @@ impl Collection {
                 graphs: GraphCache::default(),
             }),
             live: SourceBits::from_live(&live),
+            global_live: None,
             generation,
             source,
             row_start,
@@ -3517,7 +3663,7 @@ impl Collection {
     }
 
     fn merge_tail(&mut self) {
-        let limit = (BLOCK_ELEMS / crate::data::max_vector_dim(&self.schema)).max(1);
+        let limit = tail_merge_limit(&self.schema);
         loop {
             let mut tail = self.chunks.iter().rev();
             let Some((&right_id, right)) = tail.next() else {
@@ -3552,6 +3698,7 @@ impl Collection {
             let merged = Chunk {
                 data: Arc::new(data),
                 live: SourceBits::from_live(&live),
+                global_live: None,
                 generation: left.generation,
                 source: left.source,
                 row_start: left.row_start,
@@ -5226,6 +5373,7 @@ impl Collection {
                 graphs: GraphCache::default(),
             }),
             live: SourceBits::from_live(&vec![true; n]),
+            global_live: None,
             generation,
             source,
             row_start,
@@ -5455,9 +5603,11 @@ impl Collection {
                 continue;
             };
             let mut chunk = chunk.clone();
-            chunk.live = bits.slice(chunk.row_start, chunk.live.len).ok_or_else(|| {
+            let selected = bits.slice(chunk.row_start, chunk.live.len).ok_or_else(|| {
                 EngineError::Storage("selected visibility rows are incomplete".into())
             })?;
+            let global = std::mem::replace(&mut chunk.live, selected);
+            chunk.global_live = Some(global);
             chunk.source_rank = rank;
             snapshot.chunks.push(chunk);
         }
@@ -6272,6 +6422,17 @@ fn graph_queries_per_wave(threads: usize, segments: usize, take: usize) -> usize
 /// 每个行块的计算量约为这么多个浮点数（0005，初值，由基准调整）。
 pub(crate) const BLOCK_ELEMS: usize = 1 << 20;
 
+/// MemTable 尾合并的块行数上限（0048）：不含稀疏字段时保持 `(BLOCK_ELEMS / 维度).max(1)`；
+/// 含稀疏字段时再以 [`CHUNK_ROWS`] 封顶，`Collection::merge_tail` 与 `MemTable::merge_tail` 共用。
+pub(crate) fn tail_merge_limit(schema: &CollectionSchema) -> usize {
+    let limit = (BLOCK_ELEMS / crate::data::max_vector_dim(schema)).max(1);
+    if schema.fields.iter().any(|f| f.data_type.is_sparse_vector()) {
+        limit.min(CHUNK_ROWS)
+    } else {
+        limit
+    }
+}
+
 /// 已提交块的行数（0047）：恢复、flush 与 compaction 都按它切块，块的大小因而与数据怎样进入内存无关。
 /// 同一源的块按 `row_start` 首尾相接，除最后一块外都恰为这个行数。
 #[cfg(not(feature = "filter-parallel-test"))]
@@ -6589,6 +6750,137 @@ fn scan_tiled(
         }
         flush(&mut rows, &mut candidates);
     }
+}
+
+/// MemTable 块缓存路线的逐行过滤（0048）：按块序对各块存活行调用 Python 路线求值并清掉未命中行；
+/// 任何一块出错返回 false，由调用方整体回到原路线按行位次串行求值报出第一个错误。
+fn filter_memtable_blocks(
+    chunks: &mut [Chunk],
+    mem_active: &[usize],
+    filter: &crate::filter::RecordFilter,
+) -> bool {
+    for &i in mem_active {
+        let rows: Vec<(usize, usize)> = chunks[i].live.live_rows().map(|row| (i, row)).collect();
+        let keep = match filter.evaluate(&dynamic_rows(chunks, &rows)) {
+            Ok(bits) => bits,
+            Err(_) => return false,
+        };
+        clear_rows(
+            chunks,
+            rows.into_iter()
+                .enumerate()
+                .filter(|&(j, _)| !keep.get(j))
+                .map(|(_, loc)| loc),
+        );
+    }
+    true
+}
+
+/// MemTable 稀疏检索的原路线（0030、0031、0048）：按行位次列出全部存活行 → 解码 → 过滤 → 规范化 →
+/// 检查负 top_k → 整体构建临时倒排。读取未改动的快照块 `chunks`，不受新路线部分过滤影响。
+fn build_memtable_fallback(
+    chunks: &[Chunk],
+    mem_active: &[usize],
+    field_pos: usize,
+    is_bm25: bool,
+    record_filter: Option<&crate::filter::RecordFilter>,
+    is_negative_top_k: bool,
+) -> Result<(Vec<(usize, usize)>, crate::sparse_index::Postings)> {
+    use crate::data::sparse;
+    use crate::sparse_index::{self, Postings};
+    let mut locations: Vec<(usize, usize)> = mem_active
+        .iter()
+        .flat_map(|&i| chunks[i].live.live_rows().map(move |row| (i, row)))
+        .collect();
+    locations.sort_unstable_by_key(|&(i, row)| row_order(&chunks[i], row));
+    let decoded = locations
+        .iter()
+        .map(|&(i, row)| {
+            let column = &chunks[i].columns[field_pos];
+            match column.values() {
+                _ if column.is_null(row) => Ok(Vec::new()),
+                ColumnData::SparseFloatVector(rows) => sparse::decode(rows.row(row)),
+                _ => Err(EngineError::Storage(
+                    "sparse field column lost its type".into(),
+                )),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let keep = match record_filter {
+        Some(filter) => Some(filter.evaluate(&dynamic_rows(chunks, &locations))?),
+        None => None,
+    };
+    // BM25 的倒排不规范化、不校验（3.x `SparseInvertedIndex.build`）。
+    let normalized = if is_bm25 {
+        decoded
+    } else {
+        decoded
+            .iter()
+            .map(|pairs| sparse::normalize(pairs, true).map_err(EngineError::InvalidArgument))
+            .collect::<Result<Vec<_>>>()?
+    };
+    // 3.x 的 MemTable 只要有行就打分（不看过滤结果）。
+    if is_negative_top_k && !locations.is_empty() {
+        return Err(negative_top_k());
+    }
+    let kept = normalized
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| keep.as_ref().is_none_or(|bits| bits.get(*index)))
+        .map(|(index, pairs)| (index as u32, pairs.as_slice()));
+    let built = if is_bm25 {
+        sparse_index::build_bm25(kept, normalized.len())
+    } else {
+        Postings::build(kept)
+    };
+    Ok((locations, built))
+}
+
+/// MemTable 块缓存路线的 BM25 IDF（0048）：对全部查询中的不同词在计算池上并行统计 df，各查询共用。
+fn memtable_bm25_idf(
+    source: &crate::sparse_index::Bm25Source,
+    live_mem: &[(usize, &crate::sparse_index::Postings)],
+    chunks: &[Chunk],
+    queries: &[Vec<(u32, f32)>],
+    compute: &Compute,
+) -> Vec<Vec<Option<f32>>> {
+    let mut index: HashMap<u32, usize> = HashMap::new();
+    let mut terms: Vec<(u32, usize)> = Vec::new();
+    for query in queries {
+        for &(dim, _) in query {
+            index.entry(dim).or_insert_with(|| {
+                let pos = terms.len();
+                terms.push((dim, 0));
+                pos
+            });
+        }
+    }
+    if !terms.is_empty() {
+        // 预先判断每块是否掩码全满（等于收录行），避免每个查询词重复整图比较。
+        let masks: Vec<(&crate::sparse_index::Postings, Option<&SourceBits>)> = live_mem
+            .iter()
+            .map(|&(i, built)| {
+                let mask = &chunks[i].live;
+                let filter = (built.included() != Some(mask)).then_some(mask);
+                (built, filter)
+            })
+            .collect();
+        compute.for_each(&mut terms, |(dim, df)| {
+            *df = masks
+                .iter()
+                .map(|&(built, mask)| built.term_df(*dim, mask))
+                .sum();
+        });
+    }
+    queries
+        .iter()
+        .map(|query| {
+            query
+                .iter()
+                .map(|&(dim, _)| source.idf_from_df(terms[index[&dim]].1))
+                .collect()
+        })
+        .collect()
 }
 
 /// 一个稀疏打分单元（一个块或 MemTable）上的一条查询：`source` 为 BM25 的数据源统计与这条查询各词的 IDF，

@@ -506,6 +506,43 @@ def jieba(c, rec):
     rec("search/query", lambda: c.query("js", "id >= 100", output_fields=["text", "sp"]))
 
 
+@scenario
+def memtable_interleaved_writes_and_deletes(c, rec):
+    """0048：BM25 不 flush，交替执行写入 → 检索 → 再写入 / 覆盖 / 删除 → 检索（含分区与过滤）。"""
+    c.create_collection("bm", schema=bm25_schema())
+    c.create_partition("bm", "p1")
+    c.load_collection("bm")
+    queries = ["fox dog", "cat fox", "", "rare", "dog quick"]
+
+    def probe(stage):
+        rec(f"{stage}/all", lambda: hits(c.search("bm", data=queries, anns_field="sp", limit=10)))
+        rec(f"{stage}/filter", lambda: hits(c.search("bm", data=queries, anns_field="sp", limit=10, filter="g == 1")))
+        rec(f"{stage}/empty_filter", lambda: hits(c.search("bm", data=queries, anns_field="sp", limit=10, filter="g == 99")))
+        rec(f"{stage}/p1", lambda: hits(c.search("bm", data=queries, anns_field="sp", limit=10, partition_names=["p1"])))
+        rec(f"{stage}/default", lambda: hits(c.search("bm", data=queries, anns_field="sp", limit=10, partition_names=["_default"])))
+
+    docs1 = ["fox dog", "cat", "", None, "dog dog", "rare fox",
+             "cat dog", "fox", "quick cat", "lazy dog", "fox cat dog", "rare"]
+    c.insert("bm", [{"id": i, "g": i % 2, "text": t} for i, t in enumerate(docs1, 1)])
+    probe("s1_insert")
+
+    # 覆盖部分主键并写入 p1。
+    docs2 = [(2, "fox fox rare"), (4, "quick brown fox"), (13, None), (14, "cat cat"),
+             (15, "fox dog cat"), (16, "rare dog"), (17, "quick"), (18, "fox"), (19, "dog"), (20, "cat")]
+    c.insert("bm", [{"id": i, "g": i % 2, "text": t} for i, t in docs2], partition_name="p1")
+    probe("s2_insert_p1")
+
+    # 删除含 "rare" 的全部行与部分普通行，验证 N、total、df 随掩码同步变化。
+    c.delete("bm", ids=[1, 2, 6, 12, 16])
+    probe("s3_delete")
+
+    # 小批再写入触发尾合并并再次覆盖。
+    c.insert("bm", [{"id": 3, "g": 1, "text": "rare fox dog"}, {"id": 21, "g": 1, "text": "quick cat"}])
+    probe("s4_tail_merge")
+    c.delete("bm", ids=list(range(1, 22)))
+    probe("s5_all_deleted")
+
+
 REOPEN_DOCS = ["fox dog", "fox", "dog dog cat", "the quick brown fox", "lazy dog", "cat cat fox"]
 
 

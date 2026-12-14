@@ -7,6 +7,23 @@
 
 use crate::data::sparse;
 use crate::error::{EngineError, Result};
+use crate::storage::visibility::SourceBits;
+
+/// IEEE 754 float32 能精确表示的最大整数绝对值（2²⁴）。
+const MAX_EXACT_F32_INT: f64 = (1_u64 << 24) as f64;
+/// IEEE 754 float64 连续累加保持精确的最大整数绝对值之和（2⁵³）。
+pub(crate) const MAX_EXACT_F64_INT: u64 = 1_u64 << 53;
+
+/// 检查各 BM25 块是否全部满足逐位等价的整数条件，且收录行长度绝对值之和不超过 2⁵³。
+pub(crate) fn bm25_exact_abs_within_limit(blocks: impl IntoIterator<Item = Option<u64>>) -> bool {
+    blocks
+        .into_iter()
+        .try_fold(0_u64, |acc, abs| {
+            let sum = acc.checked_add(abs?)?;
+            (sum <= MAX_EXACT_F64_INT).then_some(sum)
+        })
+        .is_some()
+}
 
 /// 一个不可变数据块（或一次检索的 MemTable 行集）的倒排：维度升序，每个维度的行号升序。
 #[derive(Debug, Default)]
@@ -18,17 +35,23 @@ pub(crate) struct Postings {
     weights: Vec<f32>,
     /// BM25 倒排的块统计；IP 倒排为 None。
     bm25: Option<Bm25Block>,
+    /// MemTable 块缓存建立时收录的全局存活行位图；已提交块或原路线临时倒排为 None。
+    included: Option<SourceBits>,
 }
 
 /// BM25 的块统计。倒排只含 tf、doc_len、行数与 df，不含 k1 / b：它们在打分时读当前的索引定义。
 #[derive(Debug, Default)]
 struct Bm25Block {
-    /// 计入 N 的行数：已提交块是全部物理行，MemTable 是存活且通过过滤的行。
+    /// 计入 N 的行数：已提交块是全部物理行，MemTable 缓存块是建立倒排时收录的行，原路线临时块是存活且通过过滤的行。
     count: usize,
     /// 3.x `doc_len = sum(sv.values())` 的累加（float64，未舍入），按行号顺序。
     total: f64,
     /// 每行的 doc_len，3.x 存在 float32 数组里；不计入 N 的行为 0。
     doc_len: Vec<f32>,
+    /// 收录的每一行未舍入长度是否都是有限整数且绝对值不超过 2²⁴（保证缓存中 float32 的 `doc_len` 与之逐位相等）。
+    exact_int_len: bool,
+    /// `exact_int_len` 为真时，收录行长度绝对值之和（饱和累加，用于核对跨块总和不超过 2⁵³）。
+    abs_total: u64,
 }
 
 impl Postings {
@@ -70,6 +93,40 @@ impl Postings {
             Err(_) => (&[], &[]),
         }
     }
+
+    pub(crate) fn included(&self) -> Option<&SourceBits> {
+        self.included.as_ref()
+    }
+
+    /// 本块为 BM25 且每行未舍入长度满足整数条件时返回收录行长度绝对值之和，否则返回 None。
+    pub(crate) fn bm25_exact_abs_total(&self) -> Option<u64> {
+        let block = self.bm25.as_ref()?;
+        block.exact_int_len.then_some(block.abs_total)
+    }
+
+    /// 掩码内各行的 BM25 总长度：掩码等于收录行时取缓存总长度，否则累加掩码内各行 `doc_len`。
+    /// 须在确认块满足整数条件且跨块绝对值之和不超过 2⁵³ 后调用，此时与按行位次累加未舍入值逐位等价。
+    pub(crate) fn bm25_masked_total(&self, mask: &SourceBits) -> f64 {
+        let Some(block) = &self.bm25 else {
+            return 0.0;
+        };
+        if self.included.as_ref() == Some(mask) {
+            block.total
+        } else {
+            mask.live_rows()
+                .fold(0.0_f64, |acc, row| acc + f64::from(block.doc_len[row]))
+        }
+    }
+
+    /// 单个维度在掩码内的文档频次 df：掩码为 None（掩码等于收录行）时直接取倒排列表长度，
+    /// 否则统计列表中落在掩码内的行。
+    pub(crate) fn term_df(&self, dim: u32, mask: Option<&SourceBits>) -> usize {
+        let rows = self.list(dim).0;
+        match mask {
+            None => rows.len(),
+            Some(mask) => rows.iter().filter(|&&row| mask.get(row as usize)).count(),
+        }
+    }
 }
 
 /// 3.x 为每个 segment 建倒排：解码并规范化全部物理行（含已删除、旧版本与空值行），任何一行违反值规则都报错
@@ -95,6 +152,33 @@ pub(crate) fn build_segment(
     ))
 }
 
+/// MemTable 块的稀疏 IP 倒排（0048）：只解码并规范化 `included` 中置位的行，并随倒排记下 `included`。
+/// 任何收录行违反值规则或字节长度时返回错误（调用方不写入缓存，整体改走原路线）。
+pub(crate) fn build_memtable(
+    data: &sparse::SparseData,
+    valid: impl Fn(usize) -> bool,
+    included: SourceBits,
+) -> Result<Postings> {
+    let mut normalized = Vec::new();
+    for row in included.live_rows() {
+        if !valid(row) {
+            continue;
+        }
+        let pairs = sparse::decode(data.row(row))?;
+        let pairs = sparse::normalize(&pairs, true).map_err(EngineError::InvalidArgument)?;
+        if !pairs.is_empty() {
+            normalized.push((row as u32, pairs));
+        }
+    }
+    let mut postings = Postings::build(
+        normalized
+            .iter()
+            .map(|(row, pairs)| (*row, pairs.as_slice())),
+    );
+    postings.included = Some(included);
+    Ok(postings)
+}
+
 /// 3.x `SparseInvertedIndex.build`：`rows` 按行号升序给出计入 N 的行（dict 语义解码后的原值，不规范化、
 /// 不校验，空行也计入），`slots` 是行号的上界。doc_len 是 CPython 3.12 `sum()` 的结果，存为 float32；
 /// 总长度累加未舍入的值。
@@ -104,12 +188,21 @@ pub(crate) fn build_bm25<'a>(
 ) -> Postings {
     let mut block = Bm25Block {
         doc_len: vec![0.0; slots],
+        exact_int_len: true,
         ..Bm25Block::default()
     };
     let mut kept = Vec::new();
     for (row, pairs) in rows {
         block.count += 1;
         let len = crate::rerank::pyval::python_sum(pairs.iter().map(|&(_, w)| f64::from(w)));
+        if block.exact_int_len {
+            let abs = len.abs();
+            if len.is_finite() && len.fract() == 0.0 && abs <= MAX_EXACT_F32_INT {
+                block.abs_total = block.abs_total.saturating_add(abs as u64);
+            } else {
+                block.exact_int_len = false;
+            }
+        }
         block.doc_len[row as usize] = len as f32;
         block.total += len;
         kept.push((row, pairs));
@@ -117,6 +210,30 @@ pub(crate) fn build_bm25<'a>(
     let mut postings = Postings::build(kept);
     postings.bm25 = Some(block);
     postings
+}
+
+/// MemTable 块的 BM25 倒排（0048）：只解码并收录 `included` 中置位的行（含空值行与空行），并随倒排记下
+/// `included`。`doc_len` 按物理行号索引，未收录行为 0。
+pub(crate) fn build_bm25_memtable(
+    data: &sparse::SparseData,
+    valid: impl Fn(usize) -> bool,
+    included: SourceBits,
+) -> Result<Postings> {
+    let mut decoded = Vec::new();
+    for row in included.live_rows() {
+        let pairs = if valid(row) {
+            sparse::decode(data.row(row))?
+        } else {
+            Vec::new()
+        };
+        decoded.push((row as u32, pairs));
+    }
+    let mut postings = build_bm25(
+        decoded.iter().map(|(row, pairs)| (*row, pairs.as_slice())),
+        data.len(),
+    );
+    postings.included = Some(included);
+    Ok(postings)
 }
 
 /// 3.x 为 BM25 字段的每个 segment 建倒排：全部物理行（含已删除、旧版本与空值行）都计入 N，空值行是空 dict。
@@ -155,15 +272,8 @@ pub(crate) struct Bm25Source {
 }
 
 impl Bm25Source {
-    /// `blocks` 是同一数据源的各块；没有计入 N 的行时返回 None（3.x `doc_count == 0` 时不打分）。
-    /// 块的总长度按块序以 float64 相加：整数 tf（写入时生成的都是）的和是精确的，与 3.x 逐行相加相同。
-    pub(crate) fn new(blocks: &[&Postings], k1: f64, b: f64) -> Option<Self> {
-        let (count, total) = blocks
-            .iter()
-            .filter_map(|p| p.bm25.as_ref())
-            .fold((0usize, 0.0f64), |(n, t), block| {
-                (n + block.count, t + block.total)
-            });
+    /// 由已知的 N 与总长度构造（0048 MemTable 按掩码统计）；N 为 0 时返回 None。
+    pub(crate) fn from_totals(count: usize, total: f64, k1: f64, b: f64) -> Option<Self> {
         if count == 0 {
             return None;
         }
@@ -179,6 +289,26 @@ impl Bm25Source {
         })
     }
 
+    /// `blocks` 是同一数据源的各块；没有计入 N 的行时返回 None（3.x `doc_count == 0` 时不打分）。
+    /// 块的总长度按块序以 float64 相加：整数 tf（写入时生成的都是）的和是精确的，与 3.x 逐行相加相同。
+    pub(crate) fn new(blocks: &[&Postings], k1: f64, b: f64) -> Option<Self> {
+        let (count, total) = blocks
+            .iter()
+            .filter_map(|p| p.bm25.as_ref())
+            .fold((0usize, 0.0f64), |(n, t), block| {
+                (n + block.count, t + block.total)
+            });
+        Self::from_totals(count, total, k1, b)
+    }
+
+    /// 单个词由 df 算出的 IDF（转成 float32 后参与运算）；df 为 0 时没有命中，为 None。
+    /// 3.x：`math.log((N - df + 0.5) / (df + 0.5) + 1.0)`。
+    pub(crate) fn idf_from_df(&self, df: usize) -> Option<f32> {
+        (df > 0).then(|| {
+            (((self.count - df) as f64 + 0.5) / (df as f64 + 0.5) + 1.0).ln() as f32
+        })
+    }
+
     /// 一条查询每个查询词的 IDF（转成 float32 后参与运算）；df 为 0 的词没有命中，为 None。
     /// 3.x：`math.log((N - df + 0.5) / (df + 0.5) + 1.0)`，N 与 df 是整数，df 是各块倒排列表长度之和。
     pub(crate) fn idf(&self, blocks: &[&Postings], query: &[(u32, f32)]) -> Vec<Option<f32>> {
@@ -186,9 +316,7 @@ impl Bm25Source {
             .iter()
             .map(|&(dim, _)| {
                 let df: usize = blocks.iter().map(|p| p.list(dim).0.len()).sum();
-                (df > 0).then(|| {
-                    (((self.count - df) as f64 + 0.5) / (df as f64 + 0.5) + 1.0).ln() as f32
-                })
+                self.idf_from_df(df)
             })
             .collect()
     }
@@ -503,5 +631,103 @@ mod tests {
         let postings = build_segment(&odd, |_| true).unwrap();
         assert_eq!(scores(&postings, &[(5, 1.0)], 1)[0].1.exact, 3.0);
         assert!(scores(&postings, &[(1, 1.0)], 1).is_empty());
+    }
+
+    #[test]
+    fn bm25_memtable_exact_int_condition_and_masked_stats() {
+        let data = sparse::SparseData::from_rows([
+            pack(&[(1, 2.0), (2, 3.0)]),
+            pack(&[(1, 4.0)]),
+            Vec::new(),
+            pack(&[(2, 1.0), (7, 5.0)]),
+        ]);
+        let included = SourceBits::from_live(&[true, false, true, true]);
+        let postings = build_bm25_memtable(&data, |row| row != 2, included.clone()).unwrap();
+        assert_eq!(postings.included(), Some(&included));
+        // 收录行长度分别为 5、0（空值行）、6，绝对值之和 11。
+        assert_eq!(postings.bm25_exact_abs_total(), Some(11));
+        assert_eq!(postings.bm25_masked_total(&included), 11.0);
+        assert_eq!(postings.term_df(1, None), 1);
+        assert_eq!(postings.term_df(2, None), 2);
+        // 部分失效掩码：只留行 2（空值行）和行 3。
+        let partial = SourceBits::from_live(&[false, false, true, true]);
+        assert_eq!(postings.bm25_masked_total(&partial), 6.0);
+        assert_eq!(postings.term_df(1, Some(&partial)), 0);
+        assert_eq!(postings.term_df(2, Some(&partial)), 1);
+        assert_eq!(postings.term_df(7, Some(&partial)), 1);
+        // 过滤后为空。
+        let empty = SourceBits::from_live(&[false, false, false, false]);
+        assert_eq!(postings.bm25_masked_total(&empty), 0.0);
+        assert_eq!(postings.term_df(2, Some(&empty)), 0);
+        assert!(Bm25Source::from_totals(0, 0.0, 1.5, 0.75).is_none());
+
+        // 边界：恰好 ±2^24 满足整数条件，±(2^24 + 1)、非整数与 NaN 不满足；负词频计入绝对值之和。
+        let exact_bound = build_bm25(
+            [
+                (0, [(1, 16_777_216.0_f32)].as_slice()),
+                (1, [(1, -16_777_216.0_f32)].as_slice()),
+            ],
+            2,
+        );
+        assert_eq!(exact_bound.bm25_exact_abs_total(), Some(2 * (1_u64 << 24)));
+        let over_bound = build_bm25(
+            [(0, [(1, 16_777_216.0_f32), (2, 1.0_f32)].as_slice())],
+            1,
+        );
+        assert_eq!(over_bound.bm25_exact_abs_total(), None);
+        let neg_over = build_bm25(
+            [(0, [(1, -16_777_216.0_f32), (2, -1.0_f32)].as_slice())],
+            1,
+        );
+        assert_eq!(neg_over.bm25_exact_abs_total(), None);
+        let fractional = build_bm25([(0, [(1, 0.5_f32)].as_slice())], 1);
+        assert_eq!(fractional.bm25_exact_abs_total(), None);
+        let nan_row = build_bm25([(0, [(1, f32::NAN)].as_slice())], 1);
+        assert_eq!(nan_row.bm25_exact_abs_total(), None);
+        // 含负词频且为小整数时计入绝对值之和，而非相互抵消后的净和。
+        let neg_cancel = build_bm25(
+            [
+                (0, [(1, 100.0_f32)].as_slice()),
+                (1, [(1, -100.0_f32)].as_slice()),
+            ],
+            2,
+        );
+        assert_eq!(neg_cancel.bm25_exact_abs_total(), Some(200));
+
+        // 跨块绝对值之和边界：恰好 2^53 通过，2^53 + 1、u64 溢出、含 None 均拒绝。
+        assert!(bm25_exact_abs_within_limit([
+            Some(MAX_EXACT_F64_INT - 10),
+            Some(10),
+        ]));
+        assert!(!bm25_exact_abs_within_limit([
+            Some(MAX_EXACT_F64_INT),
+            Some(1),
+        ]));
+        assert!(!bm25_exact_abs_within_limit([Some(u64::MAX), Some(1)]));
+        assert!(!bm25_exact_abs_within_limit([Some(10), None, Some(20)]));
+    }
+
+    #[test]
+    fn memtable_build_skips_inactive_bad_rows_and_rejects_active_bad_rows() {
+        let data = sparse::SparseData::from_rows([
+            pack(&[(1, 2.0)]),
+            pack(&[(1, -1.0)]), // 坏行（负权重）
+            vec![0; 5],         // 坏行（字节长度不是 8 的倍数）
+            pack(&[(3, 4.0)]),
+        ]);
+        // 坏行不在 included 内时正常构建。
+        let ok_bits = SourceBits::from_live(&[true, false, false, true]);
+        let postings = build_memtable(&data, |_| true, ok_bits.clone()).unwrap();
+        assert_eq!(postings.included(), Some(&ok_bits));
+        assert_eq!(scores(&postings, &[(1, 1.0), (3, 1.0)], 4).len(), 2);
+        // 坏行在 included 内时返回错误。
+        let bad_weight = SourceBits::from_live(&[true, true, false, false]);
+        assert!(build_memtable(&data, |_| true, bad_weight).is_err());
+        let bad_bytes = SourceBits::from_live(&[true, false, true, false]);
+        assert!(build_memtable(&data, |_| true, bad_bytes).is_err());
+        assert!(build_bm25_memtable(&data, |_| true, SourceBits::from_live(&[true, false, true, false])).is_err());
+        // 空值坏行不解码。
+        let null_bad = SourceBits::from_live(&[true, true, true, false]);
+        assert!(build_memtable(&data, |row| row == 0, null_bad).is_ok());
     }
 }
