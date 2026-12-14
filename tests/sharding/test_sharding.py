@@ -309,11 +309,73 @@ def test_driver_signal_terminates_every_shard_and_records_failure(tmp_path, sig)
     plan_path = plan(tmp_path, suite)
     out = tmp_path / "run"
     driver = subprocess.Popen([sys.executable, str(SHARD), "run", "--plan", str(plan_path), "--out", str(out)],
-                              env={**os.environ, "FAKE_MODE": "slow"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    _wait_for_shards(out, 3)
-    time.sleep(1)
-    driver.send_signal(sig)
-    assert driver.wait(timeout=30) != 0
+                              env={**os.environ, "FAKE_MODE": "slow"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, start_new_session=True)
+
+    def kill_leftovers():
+        """收集超时现场并强杀 driver 与所有引用本次 out 目录的分片进程组，避免残留孤儿进程。"""
+        details = []
+        orphan_pgids = {driver.pid}
+        out_markers = {str(out), str(out.resolve())}
+        ps = subprocess.run(["ps", "-ww", "-eo", "pid,ppid,pgid,stat,command"], capture_output=True, text=True)
+        if ps.returncode == 0:
+            lines = [l for l in ps.stdout.splitlines() if str(driver.pid) in l or any(m in l for m in out_markers)]
+            if lines:
+                details.append("ps:\n" + "\n".join(lines[:30]))
+            for line in lines:
+                parts = line.split(None, 4)
+                if len(parts) == 5 and any(m in parts[4] for m in out_markers):
+                    try:
+                        orphan_pgids.add(int(parts[2]))
+                    except ValueError:
+                        pass
+        proc_file = out / "processes.json"
+        if proc_file.exists():
+            details.append(f"processes.json:\n{proc_file.read_text(errors='replace')}")
+            try:
+                for row in json.loads(proc_file.read_text()).get("processes", []):
+                    if "pid" in row:
+                        orphan_pgids.add(row["pid"])
+            except (OSError, json.JSONDecodeError):
+                pass
+        for log in sorted(out.glob("shard-*.log")):
+            details.append(f"{log.name}:\n{log.read_text(errors='replace')[-2000:]}")
+        for pgid in orphan_pgids:
+            if pgid <= 0 or pgid == os.getpgid(0):
+                continue
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        return details
+
+    try:
+        _wait_for_shards(out, 3)
+        time.sleep(1)
+        driver.send_signal(sig)
+        try:
+            rc = driver.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            details = kill_leftovers()
+            try:
+                stdout, stderr = driver.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", "<communicate timed out>"
+            details.append(f"driver stdout:\n{stdout[-2000:]}")
+            details.append(f"driver stderr:\n{stderr[-2000:]}")
+            pytest.fail(f"driver did not exit within 30s after {sig.name}\n" + "\n---\n".join(details))
+        assert rc != 0
+        driver.communicate(timeout=10)
+    finally:
+        if driver.poll() is None:
+            kill_leftovers()
+            try:
+                driver.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        for pipe in (driver.stdout, driver.stderr):
+            if pipe is not None:
+                pipe.close()
     launched = json.loads((out / "processes.json").read_text())["processes"]
     interrupted, = [row for row in launched if row["index"] == "interrupted"]
     assert sig.name in interrupted["reason"]

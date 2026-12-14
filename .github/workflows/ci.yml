@@ -213,7 +213,7 @@ jobs:
         if: matrix.sdk == '3.0.4'
         run: |
           . .github/ci/crash_capture.sh
-          for suite in packaging:221 platform:15 benchmarks:70 release:429 ci:327 upgrade:73 compatibility_audit/selfcheck.py:22; do
+          for suite in packaging:221 platform:15 benchmarks:70 release:429 ci:328 upgrade:73 compatibility_audit/selfcheck.py:22; do
             name=${suite%%:*}; name=${name%%/*}
             .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite "tests/${suite%:*}" \
               --out "$RUNNER_TEMP/$name-plan" --shards 1 --order round-robin --expect "${suite##*:}" --expect-group 0
@@ -226,16 +226,17 @@ jobs:
           .venv/bin/python .github/ci/unittest_summary.py "$RUNNER_TEMP/diagnostics.log" 8
       - name: 锁文件未变
         run: git diff --exit-code -- Cargo.lock && df -h .
+      - name: 收集运行记录
+        # 用 collect_records.sh 剔除含冒号等 upload-artifact 拒绝的测试临时路径，避免整份失败记录上传失败。
+        if: failure()
+        run: bash .github/ci/collect_records.sh '*-plan' '*-run' '*.log'
       - name: 保存运行记录
         # 只在失败时上传：成功运行的收集数、执行数与汇总已在日志中，运行记录含测试临时数据，只用于排查失败。
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: python-${{ matrix.sdk }}-${{ matrix.os }}
-          path: |
-            ${{ runner.temp }}/*-plan
-            ${{ runner.temp }}/*-run
-            ${{ runner.temp }}/*.log
+          path: ${{ runner.temp }}/failure-records
           if-no-files-found: ignore
           retention-days: 14
       - name: 崩溃现场

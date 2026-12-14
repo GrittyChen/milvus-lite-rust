@@ -121,6 +121,7 @@ def test_tools(repo, files):
     {".github/workflows/compare.yml": "b\n"},
     {".github/ci/fetch.py": "b\n"},
     {".github/ci/changes.py": "b\n"},
+    {".github/ci/collect_records.sh": "b\n"},
     {".github/ci/requirements/dev.txt": "b\n"},
     {"pyproject.toml": "b\n"},
     {"new-top-level.txt": "b\n"},
