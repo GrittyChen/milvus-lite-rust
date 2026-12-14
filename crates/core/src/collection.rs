@@ -2901,21 +2901,85 @@ impl ReadSnapshot {
         order_by_pk: bool,
         filtering: Filtering<'_>,
     ) -> Result<QueryResult> {
-        let chunks = self.filtered_chunks_parsed(parsed, filtering)?;
+        let predicate = crate::filter::Predicate::from_parsed(parsed, &self.schema)?;
         let projection = Projection::new(&self.schema, output_fields, ApiKind::Query);
         // 3.x 在追加第一条后才判断 effective_limit，故 0 / 负 limit 也可能保留一条。
         let end = limit.map(|limit| {
             let end = (i128::from(offset) + i128::from(limit)).max(1);
             usize::try_from(end).unwrap_or(usize::MAX)
         });
-        let mut refs = Vec::new();
-        if let Some(end) = end
+        let is_presorted = end.is_some()
             && !order_by_pk
             && presorted(
-                chunks
+                self.chunks
                     .iter()
                     .map(|c| (c.source_rank, c.generation, c.row_start, c.live.len)),
-            )
+            );
+        // 0050 支柱 3：预设序且整条谓词在所有有活行块上行独立、绝不报错时，先试探前 2 个有活行块，
+        // 凑够 end 条即早停；凑不够时释放试探的 `_serial` 守卫，对其余块走常规（并行）过滤续收。
+        if !parsed.is_empty()
+            && is_presorted
+            && let Some(end) = end
+            && predicate.is_chunk_error_free_on(|col| source_json_safe(&self.chunks, col))
+        {
+            const PROBE_CHUNKS: usize = 2;
+            let mut refs = Vec::with_capacity(end.min(1024));
+            let mut next = 0_usize;
+            {
+                let _serial = match filtering {
+                    Filtering::Parallel(compute, _) => Some(compute.serial_filter()),
+                    Filtering::Serial => None,
+                };
+                let mut probed = 0_usize;
+                'probe: for (index, chunk) in self.chunks.iter().enumerate() {
+                    next = index + 1;
+                    if !chunk.live.any_live() {
+                        continue;
+                    }
+                    let mut single = [chunk.clone()];
+                    filter_source(&mut single, &predicate)?;
+                    for row in single[0].live.live_rows() {
+                        refs.push(RowRef {
+                            chunk: index,
+                            row,
+                            order: (single[0].row_start + row) as u64,
+                        });
+                        if refs.len() == end {
+                            break 'probe;
+                        }
+                    }
+                    probed += 1;
+                    if probed == PROBE_CHUNKS {
+                        break;
+                    }
+                }
+            }
+            if refs.len() == end || next == self.chunks.len() {
+                return Ok(self.query_page(refs, offset, projection));
+            }
+            let tail = filter_chunks(&self.chunks[next..], &predicate, filtering)?;
+            'tail: for (index, chunk) in tail.iter().enumerate() {
+                for row in chunk.live.live_rows() {
+                    refs.push(RowRef {
+                        chunk: next + index,
+                        row,
+                        order: (chunk.row_start + row) as u64,
+                    });
+                    if refs.len() == end {
+                        break 'tail;
+                    }
+                }
+            }
+            return Ok(self.query_page(refs, offset, projection));
+        }
+        let chunks = if parsed.is_empty() {
+            std::borrow::Cow::Borrowed(self.chunks.as_slice())
+        } else {
+            self.filtered_chunks_compiled(Some(&predicate), filtering)?
+        };
+        let mut refs = Vec::new();
+        if let Some(end) = end
+            && is_presorted
         {
             // 收集顺序即排序结果：取够前 end 条就停，不为全部命中行建引用再排序（end ≥ 1）。
             refs.reserve(end.min(1024));
@@ -3058,6 +3122,76 @@ pub(crate) struct ChunkData {
     sparse: SparseCache,
     /// 已提交段上每个 HNSW 向量字段的图（0041）。与稀疏倒排同样随块共享、随块释放，克隆块数据时不复制。
     pub(crate) graphs: GraphCache,
+    /// 各列是否满足 Python JSON 解码无错充分条件的无锁原子缓存（0050）；克隆块数据时重置为未知。
+    pub(crate) json_safe: JsonSafeCache,
+}
+
+impl ChunkData {
+    /// 第 `col` 列的所有非空行是否均满足 Python JSON 解码无错充分条件（0050 §3.2）：
+    /// - `Json`：全部非空行字节数 `< JSON_SAFE_MAX_BYTES`（9997）且合法 UTF-8；
+    /// - `VarChar`（含 `DataType::Geometry`）：全部非空行字节数 `< JSON_SAFE_MAX_BYTES`（9997）；
+    /// - 其他类型保守返回 `false`。
+    ///
+    /// 首次访问扫描并原子缓存，后续 O(1) 无锁读（`Relaxed`）；槽位缺失时退回无缓存扫描避免越界。
+    pub(crate) fn json_decode_safe(&self, col: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let slot = self.json_safe.0.get(col);
+        if let Some(slot) = slot {
+            match slot.load(Ordering::Relaxed) {
+                1 => return true,
+                2 => return false,
+                _ => {}
+            }
+        }
+        let safe = match self.columns.get(col) {
+            Some(column) => {
+                let validity = column.validity();
+                match column.values() {
+                    ColumnData::Json(rows) => rows.iter().enumerate().all(|(row, bytes)| {
+                        validity.is_some_and(|v| !v.get(row))
+                            || (bytes.len() < crate::filter::JSON_SAFE_MAX_BYTES
+                                && std::str::from_utf8(bytes).is_ok())
+                    }),
+                    ColumnData::VarChar(rows) => rows.iter().enumerate().all(|(row, text)| {
+                        validity.is_some_and(|v| !v.get(row))
+                            || text.len() < crate::filter::JSON_SAFE_MAX_BYTES
+                    }),
+                    _ => false,
+                }
+            }
+            None => false,
+        };
+        if let Some(slot) = slot {
+            slot.store(if safe { 1 } else { 2 }, Ordering::Relaxed);
+        }
+        safe
+    }
+}
+
+/// 块上各列的无锁 JSON 解码安全缓存（0050）：`0 = 未知`，`1 = 安全`，`2 = 不安全`。
+/// 克隆块数据时重置为全 `0`，防止 `merge_tail` 合并新行后沿用旧块的缓存结论。
+pub(crate) struct JsonSafeCache(Vec<std::sync::atomic::AtomicU8>);
+
+impl JsonSafeCache {
+    pub(crate) fn new(columns: usize) -> Self {
+        Self(
+            (0..columns)
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
+        )
+    }
+}
+
+impl Clone for JsonSafeCache {
+    fn clone(&self) -> Self {
+        Self::new(self.0.len())
+    }
+}
+
+impl std::fmt::Debug for JsonSafeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JsonSafeCache")
+    }
 }
 
 /// 一个已提交块的解码数据与范数，发布时成为一块（0047）。
@@ -3163,6 +3297,7 @@ fn committed_chunk(
     source: SourceId,
     row_start: usize,
 ) -> Chunk {
+    let ncols = piece.data.columns.len();
     Chunk {
         data: Arc::new(ChunkData {
             columns: piece.data.columns,
@@ -3172,6 +3307,7 @@ fn committed_chunk(
             orders,
             sparse: SparseCache::default(),
             graphs: GraphCache::default(),
+            json_safe: JsonSafeCache::new(ncols),
         }),
         live,
         global_live: None,
@@ -3688,7 +3824,12 @@ fn filter_parallel(
     }
     match staged {
         Some((keys, plan)) => {
-            if !filter_staged(chunks, &plan, &keys, predicate, compute) {
+            let ok = if predicate.has_pre_screen() {
+                filter_staged_prescreen(chunks, &plan, predicate, compute, grain)
+            } else {
+                filter_staged(chunks, &plan, &keys, predicate, compute)
+            };
+            if !ok {
                 return Batch::Failed;
             }
         }
@@ -3711,6 +3852,14 @@ thread_local! {
     static ADMISSION_HELD_AT_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 服务入口转为串行求值时计算池记下的串行过滤数；不计入时结果不变，只能由此观察。
     static SERIAL_COUNTED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// 0050 支柱 3：组合预筛（`ModeA` / `ModeB`）在串行或并行入口实际采纳的源次数，供测试确认未退化为恒不触发。
+    static PRE_SCREEN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn source_json_safe(chunks: &[Chunk], col: usize) -> bool {
+    chunks
+        .iter()
+        .all(|c| !c.live.any_live() || c.json_decode_safe(col))
 }
 
 /// 整源路线分相并行的分工：有存活行的源（块区间、存活行数），按 `batch_rows` 分成的批（`sources` 的
@@ -4007,6 +4156,228 @@ fn resolve_scans<'a>(
         .collect()
 }
 
+/// 0050 支柱 3：含组合预筛或无动态键 `Hybrid` 跳相计划的并行分相求值。
+/// 对每个源独立判定 `ModeA`/`ModeB`/`SkipColumnarFull`；第 1 相在无修改的前提下并行算完预筛掩码，
+/// 整源全为 `Some` 才写回并按残余合取项求值，任一块返回 `None` 则保留原块不改动、该源降级为完整 Python 表达式
+/// （不返回 `false`，严守 0046 既有不变量）。仅残余/完整 Python 求值本身报错时才返回 `false`。
+fn filter_staged_prescreen(
+    chunks: &mut [Chunk],
+    plan: &StagedPlan,
+    predicate: &crate::filter::Predicate,
+    compute: &Compute,
+    grain: FilterGrain,
+) -> bool {
+    use crate::filter::PreScreenMode;
+    let threads = compute.threads();
+    for batch in plan.batches.iter().cloned() {
+        let sources = &plan.sources[batch];
+        let modes: Vec<Option<PreScreenMode>> = sources
+            .iter()
+            .map(|(range, _)| {
+                predicate.choose_pre_screen(|col| source_json_safe(&chunks[range.clone()], col))
+            })
+            .collect();
+        // 无动态键 Hybrid 的某源未通过 `hybrid_skip_json_cols` 判定时，按常规分相走列式以保持报错先后。
+        if !predicate.python_backend() && modes.iter().any(Option::is_none) {
+            let Some((locations, leaves)) =
+                staged_masks(chunks, sources, &[], predicate, compute, plan)
+            else {
+                return false;
+            };
+            for (source, rows, mask) in leaves {
+                let base = sources[source].0.start;
+                clear_rows(
+                    &mut chunks[base..],
+                    locations[source][rows]
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| !mask.get(j))
+                        .map(|(_, &location)| location),
+                );
+            }
+            continue;
+        }
+        let mut effective: Vec<PreScreenMode> = modes
+            .into_iter()
+            .map(|m| m.unwrap_or(PreScreenMode::SkipColumnarFull))
+            .collect();
+
+        // 第 1 相：列式预筛（不原地改动 `chunks`）。
+        let mut pre_tasks: Vec<(usize, PreScreenMode)> = Vec::new();
+        let mut source_task_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(sources.len());
+        let mut pre_total = 0_usize;
+        for (s, (range, _)) in sources.iter().enumerate() {
+            let start = pre_tasks.len();
+            if matches!(effective[s], PreScreenMode::ModeA | PreScreenMode::ModeB) {
+                for i in range.clone() {
+                    if chunks[i].live.any_live() {
+                        pre_tasks.push((i, effective[s]));
+                        pre_total += chunks[i].live.len;
+                    }
+                }
+            }
+            source_task_ranges.push(start..pre_tasks.len());
+        }
+        if !pre_tasks.is_empty() {
+            struct PreLeaf {
+                range: std::ops::Range<usize>,
+                masks: Vec<Option<SourceBits>>,
+            }
+            let pre_leaf_rows = grain.leaf_rows(pre_total, threads);
+            let mut leaves: Vec<PreLeaf> = Vec::new();
+            let (mut start, mut rows) = (0, 0);
+            for (end, &(i, _)) in pre_tasks.iter().enumerate() {
+                rows += chunks[i].live.len;
+                if rows >= pre_leaf_rows {
+                    leaves.push(PreLeaf {
+                        range: start..end + 1,
+                        masks: Vec::new(),
+                    });
+                    (start, rows) = (end + 1, 0);
+                }
+            }
+            if start < pre_tasks.len() {
+                leaves.push(PreLeaf {
+                    range: start..pre_tasks.len(),
+                    masks: Vec::new(),
+                });
+            }
+            let mut pre_results: Vec<Option<SourceBits>> =
+                if pre_total >= grain.min_rows && leaves.len() >= grain.min_leaves.max(1) {
+                    {
+                        let chunks_ref: &[Chunk] = chunks;
+                        let tasks_ref = &pre_tasks;
+                        compute.for_each_paced(&mut leaves, |leaf| {
+                            leaf.masks = tasks_ref[leaf.range.clone()]
+                                .iter()
+                                .map(|&(i, mode)| {
+                                    predicate.evaluate_pre_screen_chunk(
+                                        mode,
+                                        &chunks_ref[i].columns,
+                                        &chunks_ref[i].live,
+                                    )
+                                })
+                                .collect();
+                        });
+                    }
+                    let mut flat = Vec::with_capacity(pre_tasks.len());
+                    for leaf in leaves {
+                        flat.extend(leaf.masks);
+                    }
+                    flat
+                } else {
+                    pre_tasks
+                        .iter()
+                        .map(|&(i, mode)| {
+                            predicate.evaluate_pre_screen_chunk(
+                                mode,
+                                &chunks[i].columns,
+                                &chunks[i].live,
+                            )
+                        })
+                        .collect()
+                };
+            for (s, task_range) in source_task_ranges.into_iter().enumerate() {
+                if task_range.is_empty() {
+                    continue;
+                }
+                if pre_results[task_range.clone()].iter().all(Option::is_some) {
+                    #[cfg(test)]
+                    PRE_SCREEN_HITS.with(|n| n.set(n.get() + 1));
+                    for (&(i, _), mask) in pre_tasks[task_range.clone()]
+                        .iter()
+                        .zip(&mut pre_results[task_range])
+                    {
+                        if let Some(mask) = mask.take() {
+                            chunks[i].live = mask;
+                        }
+                    }
+                } else {
+                    effective[s] = PreScreenMode::SkipColumnarFull;
+                }
+            }
+        }
+
+        // 第 2 相：对各源残余存活行执行残余/完整 Python 求值（总存活低于门槛时在调用线程上串行）。
+        let locations: Vec<LiveRows> = sources
+            .iter()
+            .map(|(range, _)| ordered_live_rows(&chunks[range.clone()]))
+            .collect();
+        let surviving_total: usize = locations.iter().map(Vec::len).sum();
+        if surviving_total == 0 {
+            continue;
+        }
+        let python_rows = grain.python_rows(surviving_total, threads).max(1);
+        let n_parts: usize = locations
+            .iter()
+            .map(|rows| rows.len().div_ceil(python_rows))
+            .sum();
+        if surviving_total >= grain.min_rows && n_parts >= grain.min_leaves.max(1) {
+            let mut python: Vec<PythonSegment> = Vec::with_capacity(n_parts);
+            for (source, rows) in locations.iter().enumerate() {
+                for start in (0..rows.len()).step_by(python_rows) {
+                    python.push(PythonSegment {
+                        source,
+                        rows: start..rows.len().min(start + python_rows),
+                        mask: None,
+                    });
+                }
+            }
+            {
+                let chunks_ref: &[Chunk] = chunks;
+                let locations_ref = &locations;
+                let effective_ref = &effective;
+                compute.for_each_paced(&mut python, |part| {
+                    let range = sources[part.source].0.clone();
+                    let locs = &locations_ref[part.source][part.rows.clone()];
+                    part.mask = predicate.evaluate_python_conjuncts_segment(
+                        effective_ref[part.source],
+                        &dynamic_rows(&chunks_ref[range], locs),
+                    );
+                });
+            }
+            if python.iter().any(|part| part.mask.is_none()) {
+                return false;
+            }
+            for part in python {
+                let Some(mask) = part.mask else {
+                    return false;
+                };
+                let base = sources[part.source].0.start;
+                clear_rows(
+                    &mut chunks[base..],
+                    locations[part.source][part.rows]
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| !mask.get(j))
+                        .map(|(_, &loc)| loc),
+                );
+            }
+        } else {
+            for (s, rows) in locations.iter().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                let range = sources[s].0.clone();
+                let Some(mask) = predicate.evaluate_python_conjuncts_segment(
+                    effective[s],
+                    &dynamic_rows(&chunks[range.clone()], rows),
+                ) else {
+                    return false;
+                };
+                clear_rows(
+                    &mut chunks[range],
+                    rows.iter()
+                        .enumerate()
+                        .filter(|&(j, _)| !mask.get(j))
+                        .map(|(_, &loc)| loc),
+                );
+            }
+        }
+    }
+    true
+}
+
 /// 对一个数据源的块求值过滤，清掉不匹配行的有效位。需要源内全部行的表达式按 3.x 对整个
 /// segment / memtable 推断类型，其余逐块列式求值。
 fn filter_source(chunks: &mut [Chunk], predicate: &crate::filter::Predicate) -> Result<()> {
@@ -4022,27 +4393,84 @@ fn filter_source(chunks: &mut [Chunk], predicate: &crate::filter::Predicate) -> 
     let (live, rows) = chunks.iter().fold((0, 0), |(live, rows), chunk| {
         (live + chunk.live.count_live(), rows + chunk.live.len)
     });
-    let chunked: Option<Vec<SourceBits>> = (live * 2 >= rows)
-        .then(|| {
-            chunks
-                .iter()
-                .map(|chunk| {
-                    if chunk.live.any_live() {
-                        predicate.evaluate_chunk(&chunk.columns, &chunk.live)
-                    } else {
-                        Some(chunk.live.clone())
-                    }
-                })
-                .collect()
-        })
-        .flatten();
-    if let Some(masks) = chunked {
-        for (chunk, mask) in chunks.iter_mut().zip(masks) {
-            chunk.live = mask;
-        }
+    if live == 0 {
         return Ok(());
     }
+    if predicate.chunk_local() && live * 2 >= rows {
+        let chunked: Option<Vec<SourceBits>> = chunks
+            .iter()
+            .map(|chunk| {
+                if chunk.live.any_live() {
+                    predicate.evaluate_chunk(&chunk.columns, &chunk.live)
+                } else {
+                    Some(chunk.live.clone())
+                }
+            })
+            .collect();
+        if let Some(masks) = chunked {
+            for (chunk, mask) in chunks.iter_mut().zip(masks) {
+                chunk.live = mask;
+            }
+            return Ok(());
+        }
+    }
+    if let Some(mode) = predicate.choose_pre_screen(|col| source_json_safe(chunks, col)) {
+        match mode {
+            crate::filter::PreScreenMode::ModeA | crate::filter::PreScreenMode::ModeB => {
+                let pre_masks: Option<Vec<SourceBits>> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        if chunk.live.any_live() {
+                            predicate.evaluate_pre_screen_chunk(mode, &chunk.columns, &chunk.live)
+                        } else {
+                            Some(chunk.live.clone())
+                        }
+                    })
+                    .collect();
+                if let Some(masks) = pre_masks {
+                    #[cfg(test)]
+                    PRE_SCREEN_HITS.with(|n| n.set(n.get() + 1));
+                    for (chunk, mask) in chunks.iter_mut().zip(masks) {
+                        chunk.live = mask;
+                    }
+                    return filter_whole_source_python(chunks, predicate, mode);
+                }
+                return filter_whole_source_python(
+                    chunks,
+                    predicate,
+                    crate::filter::PreScreenMode::SkipColumnarFull,
+                );
+            }
+            crate::filter::PreScreenMode::SkipColumnarFull => {
+                return filter_whole_source_python(chunks, predicate, mode);
+            }
+        }
+    }
     filter_whole_source(chunks, predicate)
+}
+
+fn filter_whole_source_python(
+    chunks: &mut [Chunk],
+    predicate: &crate::filter::Predicate,
+    mode: crate::filter::PreScreenMode,
+) -> Result<()> {
+    let locations = ordered_live_rows(chunks);
+    if locations.is_empty() {
+        return Ok(());
+    }
+    let matching = {
+        let rows = dynamic_rows(chunks, &locations);
+        predicate.evaluate_python_conjuncts(mode, &rows)?
+    };
+    clear_rows(
+        chunks,
+        locations
+            .into_iter()
+            .enumerate()
+            .filter(|&(index, _)| !matching.get(index))
+            .map(|(_, location)| location),
+    );
+    Ok(())
 }
 
 /// 整源路线：按 3.x 的遍历先后收集源内存活行，对整个源推断与求值。
@@ -4533,6 +4961,7 @@ impl Collection {
         };
         let chunk_index = self.next_chunk;
         self.next_chunk += 1;
+        let ncols = decoded.columns.len();
         let chunk = Chunk {
             data: Arc::new(ChunkData {
                 columns: decoded.columns,
@@ -4542,6 +4971,7 @@ impl Collection {
                 orders,
                 sparse: SparseCache::default(),
                 graphs: GraphCache::default(),
+                json_safe: JsonSafeCache::new(ncols),
             }),
             live: SourceBits::from_live(&live),
             global_live: None,
@@ -6278,6 +6708,7 @@ impl Collection {
         let chunk_idx = self.next_chunk;
         self.next_chunk += 1;
         let generation = self.persistent.as_ref().map_or(1, |p| p.generation);
+        let ncols = columns.len();
         let mut chunk = Chunk {
             data: Arc::new(ChunkData {
                 columns,
@@ -6287,6 +6718,7 @@ impl Collection {
                 orders: Vec::with_capacity(n),
                 sparse: SparseCache::default(),
                 graphs: GraphCache::default(),
+                json_safe: JsonSafeCache::new(ncols),
             }),
             live: SourceBits::all_ones(n),
             global_live: None,
@@ -7668,11 +8100,11 @@ fn scan_tiled(
     }
 }
 
-/// MemTable 块缓存路线的逐行过滤（0048 第 2 步）：仍走 Python 路线（`RecordFilter`），按块序切段在
-/// 计算池上按节奏提交求值（[`Compute::for_each_paced`]），结果清掉各块有效位；任何一段出错返回 false，
-/// 由调用方整体回到原路线按行位次串行求值报出第一个错误（因此这里不排序）。
-/// 段长、并行门槛、按节奏提交与并发准入沿用 [`FilterGrain`]；不足门槛或取不到名额时在调用线程上串行
-/// 求值并计入 [`Compute::serial_filter`]。
+/// MemTable 块缓存路线的过滤（0048 第 2 步、0050 支柱 4）：
+/// 整棵树满足 `PythonEquiv` 白名单时先在独立词法作用域内走列式块过滤（零 `DynamicRow`、零 Python 解释器）；
+/// 任一块返回 `None`（如 `int64 > 2^53` 与浮点比较或可空 `In` 块含 null）时退出作用域释放 `_admission`/`_serial`
+/// 守卫、不改动块有效位，无缝落回下方原有的 Python `RecordFilter` 分段并行/串行路径（仍复用 MemTable 倒排缓存）；
+/// 仅当 Python 路径报错时才返回 false 交给 `build_memtable_fallback` 按行位次报出第一个错误。
 fn filter_memtable_blocks(
     chunks: &mut [Chunk],
     mem_active: &[usize],
@@ -7686,6 +8118,74 @@ fn filter_memtable_blocks(
         .sum();
     if total == 0 {
         return true;
+    }
+    if filter.supports_columnar() {
+        let active: Vec<usize> = mem_active
+            .iter()
+            .copied()
+            .filter(|&i| chunks[i].live.any_live())
+            .collect();
+        let leaf_rows = grain.leaf_rows(total, compute.threads());
+        let mut leaves: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut start, mut rows) = (0, 0);
+        for (end, &i) in active.iter().enumerate() {
+            rows += chunks[i].live.count_live();
+            if rows >= leaf_rows {
+                leaves.push(start..end + 1);
+                (start, rows) = (end + 1, 0);
+            }
+        }
+        if start < active.len() {
+            leaves.push(start..active.len());
+        }
+        let try_parallel = total >= grain.min_rows && leaves.len() >= grain.min_leaves.max(1);
+        if try_parallel && let Some(_admission) = compute.admit_filter(grain.max_requests) {
+            let mut leaf_tasks: Vec<FilterLeaf> = leaves
+                .into_iter()
+                .map(|tasks| FilterLeaf { tasks, masks: None })
+                .collect();
+            {
+                let chunks_ref: &[Chunk] = chunks;
+                let active_ref = &active;
+                compute.for_each_paced(&mut leaf_tasks, |leaf| {
+                    leaf.masks = active_ref[leaf.tasks.clone()]
+                        .iter()
+                        .map(|&i| {
+                            filter.evaluate_chunk(&chunks_ref[i].columns, &chunks_ref[i].live)
+                        })
+                        .collect();
+                });
+            }
+            if leaf_tasks.iter().all(|leaf| leaf.masks.is_some()) {
+                for leaf in leaf_tasks {
+                    if let Some(masks) = leaf.masks {
+                        for (&i, mask) in active[leaf.tasks].iter().zip(masks) {
+                            chunks[i].live = mask;
+                        }
+                    }
+                }
+                #[cfg(test)]
+                ADMISSION_HELD_AT_END
+                    .with(|held| held.set(compute.admit_filter(grain.max_requests).is_none()));
+                return true;
+            }
+            // 退出作用域释放 `_admission` 后再落入 Python 路径。
+        } else {
+            let _serial = compute.serial_filter();
+            let masks: Option<Vec<SourceBits>> = active
+                .iter()
+                .map(|&i| filter.evaluate_chunk(&chunks[i].columns, &chunks[i].live))
+                .collect();
+            if let Some(masks) = masks {
+                #[cfg(test)]
+                SERIAL_COUNTED.with(|n| n.set(Some(compute.serial_filter_count())));
+                for (i, mask) in active.into_iter().zip(masks) {
+                    chunks[i].live = mask;
+                }
+                return true;
+            }
+            // 退出作用域释放 `_serial` 且不污染 `SERIAL_COUNTED` 后再落入 Python 路径。
+        }
     }
     let seg_rows = grain.python_rows(total, compute.threads()).max(1);
     let n_parts = total.div_ceil(seg_rows);

@@ -375,7 +375,7 @@ impl Decoder<'_> {
 }
 
 /// `decode` 在第 9997 层容器处报 RecursionError（CPython 的默认递归上限减去调用栈上已有的帧）。
-const MAX_DEPTH: usize = 9997;
+pub(crate) const MAX_DEPTH: usize = 9997;
 
 fn depth_error(object: bool) -> EngineError {
     EngineError::invalid(format!(

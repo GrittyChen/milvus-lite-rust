@@ -119,10 +119,22 @@ impl PkInKeys {
     }
 }
 
+/// 0050 支柱 3：单个数据源的组合预筛 / 跳过列式一相执行模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreScreenMode {
+    /// 跳过必回退的列式一相，在源内全部存活行上直接走完整 Python 树。
+    SkipColumnarFull,
+    /// 模式 A：全量标量预筛（含前缀与后缀）+ 残余合取项 Python 求值。
+    ModeA,
+    /// 模式 B：仅严格非空前缀预筛 + 残余合取项 Python 求值。
+    ModeB,
+}
+
 #[derive(Debug)]
 pub(crate) struct Predicate {
     pub(super) terms: Vec<Term>,
     pub(super) pk_in: Option<(usize, PkInKeys)>,
+    pub(super) s1_error_free: bool,
     pub(super) field_names: Option<Vec<String>>,
     pub(super) tree: Option<super::tree::Tree>,
 }
@@ -267,6 +279,7 @@ impl Predicate {
             return Ok(Self {
                 terms: Vec::new(),
                 pk_in: None,
+                s1_error_free: true,
                 field_names: None,
                 tree: None,
             });
@@ -276,6 +289,7 @@ impl Predicate {
             return Ok(Self {
                 terms: Vec::new(),
                 pk_in: None,
+                s1_error_free: false,
                 field_names: Some(schema.fields.iter().map(|f| f.name.clone()).collect()),
                 tree: Some(tree),
             });
@@ -557,9 +571,11 @@ impl Predicate {
         } else {
             None
         };
+        let s1_error_free = !dynamic && s1_is_error_free(&terms, pk_in.as_ref(), schema);
         Ok(Self {
             terms,
             pk_in,
+            s1_error_free,
             field_names: dynamic.then(|| schema.fields.iter().map(|f| f.name.clone()).collect()),
             tree: None,
         })
@@ -650,6 +666,137 @@ impl Predicate {
         self.tree
             .as_ref()
             .is_some_and(|tree| tree.backend == super::tree::Backend::Python)
+    }
+
+    /// 0050 支柱 3：表达式是否具有组合预筛或无动态键 `Hybrid` 跳过列式一相计划。
+    pub(crate) fn has_pre_screen(&self) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.pre_screen.is_some())
+    }
+
+    /// 0050 支柱 3：为单个数据源独立判定预筛/跳相模式（支持同一快照下多源异构）。
+    /// `is_json_safe(col)` 须检查该源内全部有活行的块对 `col` 满足 `ChunkData::json_decode_safe`。
+    pub(crate) fn choose_pre_screen(
+        &self,
+        is_json_safe: impl Fn(usize) -> bool,
+    ) -> Option<PreScreenMode> {
+        let plan = self.tree.as_ref()?.pre_screen.as_ref()?;
+        if let Some(hcols) = &plan.hybrid_skip_json_cols
+            && !hcols.iter().all(|&col| is_json_safe(col))
+        {
+            return None;
+        }
+        if let Some(mode_a) = &plan.mode_a
+            && mode_a.rem_json_cols.iter().all(|&col| is_json_safe(col))
+        {
+            return Some(PreScreenMode::ModeA);
+        }
+        if plan.mode_b.is_some() {
+            return Some(PreScreenMode::ModeB);
+        }
+        plan.hybrid_skip_json_cols
+            .as_ref()
+            .map(|_| PreScreenMode::SkipColumnarFull)
+    }
+
+    /// 0050 支柱 3：按块对选定模式（`ModeA` / `ModeB`）的标量预筛合取项做列式求值。
+    /// 任一可空 `In` 列在本块有 null 或遇内核错误返回 `None`，调用方不修改源并回落完整 Python 表达式。
+    pub(crate) fn evaluate_pre_screen_chunk(
+        &self,
+        mode: PreScreenMode,
+        columns: &[ColumnData],
+        live: &SourceBits,
+    ) -> Option<SourceBits> {
+        let tree = self.tree.as_ref()?;
+        let plan = tree.pre_screen.as_ref()?;
+        let split = match mode {
+            PreScreenMode::ModeA => plan.mode_a.as_ref()?,
+            PreScreenMode::ModeB => plan.mode_b.as_ref()?,
+            PreScreenMode::SkipColumnarFull => return None,
+        };
+        super::columns::evaluate_conjuncts(
+            tree,
+            &split.pre_conjuncts,
+            &split.nullable_in_cols,
+            columns,
+            live,
+        )
+    }
+
+    /// 0050 支柱 3：对选定模式执行残余合取项（`ModeA`/`ModeB`）或完整表达式（`SkipColumnarFull`）的 Python 逐行求值。
+    pub(crate) fn evaluate_python_conjuncts(
+        &self,
+        mode: PreScreenMode,
+        rows: &[super::dynamic::DynamicRow<'_>],
+    ) -> Result<SourceBits> {
+        if rows.is_empty() {
+            return Ok(SourceBits::new(0));
+        }
+        let tree = self.tree.as_ref().ok_or_else(unsupported)?;
+        let Some(plan) = &tree.pre_screen else {
+            return super::python::evaluate_tree(tree, rows);
+        };
+        match mode {
+            PreScreenMode::ModeA => match &plan.mode_a {
+                Some(split) => {
+                    super::python::evaluate_tree_conjuncts(tree, &split.rem_conjuncts, rows)
+                }
+                None => super::python::evaluate_tree(tree, rows),
+            },
+            PreScreenMode::ModeB => match &plan.mode_b {
+                Some(split) => {
+                    super::python::evaluate_tree_conjuncts(tree, &split.rem_conjuncts, rows)
+                }
+                None => super::python::evaluate_tree(tree, rows),
+            },
+            PreScreenMode::SkipColumnarFull => super::python::evaluate_tree(tree, rows),
+        }
+    }
+
+    /// 并行分段入口：出错返回 `None`，由外层重置快照回串行按序报出第一个错误。
+    pub(crate) fn evaluate_python_conjuncts_segment(
+        &self,
+        mode: PreScreenMode,
+        rows: &[super::dynamic::DynamicRow<'_>],
+    ) -> Option<SourceBits> {
+        self.evaluate_python_conjuncts(mode, rows).ok()
+    }
+
+    /// 0050 支柱 3：整条谓词在全部有活行块上是否保证行独立且绝不报错（供预设序 `Query` 限流早停判定）。
+    /// `is_json_safe(col)` 须检查快照中**所有**有活行块对 `col` 满足 `ChunkData::json_decode_safe`。
+    pub(crate) fn is_chunk_error_free_on(&self, is_json_safe: impl Fn(usize) -> bool) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let Some(tree) = &self.tree else {
+            return self.s1_error_free;
+        };
+        match tree.backend {
+            super::tree::Backend::Arrow => {
+                tree.chunk_local
+                    && tree
+                        .python_equiv_all
+                        .as_ref()
+                        .is_some_and(|info| info.error_free)
+            }
+            super::tree::Backend::Python => match &tree.whole_tree_error_free {
+                super::tree::ErrorFree::IfJsonSafe(cols) => cols.iter().all(|&c| is_json_safe(c)),
+                super::tree::ErrorFree::Never => false,
+            },
+            super::tree::Backend::Hybrid => {
+                let Some(plan) = &tree.pre_screen else {
+                    return false;
+                };
+                let Some(hcols) = &plan.hybrid_skip_json_cols else {
+                    return false;
+                };
+                let super::tree::ErrorFree::IfJsonSafe(cols) = &tree.whole_tree_error_free else {
+                    return false;
+                };
+                hcols.iter().all(|&c| is_json_safe(c)) && cols.iter().all(|&c| is_json_safe(c))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1082,6 +1229,49 @@ fn compare_column(
         _ => return Err(unsupported()),
     }
     Ok(())
+}
+
+fn s1_is_error_free(
+    terms: &[Term],
+    pk_in: Option<&(usize, PkInKeys)>,
+    schema: &CollectionSchema,
+) -> bool {
+    terms.iter().all(|term| match term {
+        Term::Compare { left, right, .. } => {
+            if validate_literal(left).is_err() || validate_literal(right).is_err() {
+                return false;
+            }
+            let (col, lit) = match (left, right) {
+                (Operand::Column(i), Operand::Literal(lit))
+                | (Operand::Literal(lit), Operand::Column(i)) => (*i, lit),
+                _ => return false,
+            };
+            let Some(field) = schema.fields.get(col) else {
+                return false;
+            };
+            match (field.data_type, lit) {
+                (
+                    DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+                    Literal::Int(_),
+                )
+                | (DataType::Float | DataType::Double, Literal::Float(_))
+                | (DataType::VarChar, Literal::String(_))
+                | (DataType::Bool, Literal::Bool(_)) => true,
+                (DataType::Float, Literal::Int(s)) => s
+                    .parse::<i64>()
+                    .is_ok_and(|v| (-16_777_216..=16_777_216).contains(&v)),
+                (DataType::Double, Literal::Int(s)) => s
+                    .parse::<i64>()
+                    .is_ok_and(|v| (-9_007_199_254_740_992..=9_007_199_254_740_992).contains(&v)),
+                _ => false,
+            }
+        }
+        Term::In {
+            operand: Operand::Column(col),
+            ..
+        } => pk_in.is_some_and(|(pk_col, _)| *pk_col == *col),
+        Term::In { .. } => false,
+    })
 }
 
 fn check_integer_range(value: i64, bound: i64) -> Result<()> {

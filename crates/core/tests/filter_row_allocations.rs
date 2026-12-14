@@ -412,6 +412,7 @@ const STANDALONE: &[&str] = &[
     "f / 2 > 1",
     r#"j["k"] - 1.5 < 2"#,
     r#"j["s"] == "s3" and tag > 5"#,
+    r#"j["k"] > 5 and tag < 500"#,
     "array_contains(arr, 3)",
     "array_contains_any(arr, [1, 2, 3, 4, 5, 6])",
     "array_contains_all(arr, [1, 2])",
@@ -455,6 +456,10 @@ const PARALLEL: &[&str] = &[
     r#"het == 3 and s == "s3""#,
     r#"j["s"] == "s3" and json_contains(j["l"], 3)"#,
     r#"j["k"] == 3 and $meta["desc"] like "e%""#,
+    r#"j["k"] > 5 and tag >= 0"#,
+    r#"text_match(txt, "w3") and tag >= 0"#,
+    r#"array_contains(arr, 1) and tag >= 0"#,
+    r#"j["k"] > 5 and tag < 100"#,
     r#"text_match(txt, "w3 gamma") and n > 5 and s >= "s3""#,
     r#"ST_WITHIN(geo, "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))") and str != "d1""#,
     // 整源路线取引用的列：可空 VARCHAR、作文本用的 JSON 列、元素为字符串与数值的数组。

@@ -1852,3 +1852,206 @@ fn parallel_row_filter_segments_admission_and_error_order() {
     assert!(comp.admit_filter(1).is_some());
     db.close();
 }
+
+/// 0050 支柱 4：未 flush MemTable 的列式 `RecordFilter` 快路径与无缝回落 Python 时的守卫释放验证。
+/// 覆盖：
+/// 1) `PythonEquiv` 标量过滤（并行与串行粒度）与 `build_memtable_fallback` 逐位一致；
+/// 2) `Int64 > 2^53` 与浮点比较、可空 `In` 含 null 块在列式快路径返回 `None` 后，先释放 `_admission`/`_serial`
+///    守卫再无缝落回 Python 下半段（不触发 `build_memtable_fallback`），断言并行下半段拿到唯一准入名额
+///    （`ADMISSION_HELD_AT_END == true`、`SERIAL_COUNTED == None`）、串行下半段 `SERIAL_COUNTED == Some(1)`（非 2）、
+///    结束后 `serial_filter_count() == 0` 且 `admit_filter(1).is_some()`。
+#[test]
+fn memtable_columnar_record_filter_and_fallback_guard_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_db(dir.path());
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let mut ni = FieldSchema::new("ni", DataType::Int64);
+    ni.nullable = true;
+    let mut txt = FieldSchema::new("txt", DataType::VarChar);
+    txt.max_length = Some(65535);
+    txt.enable_analyzer = true;
+    let mut sp = FieldSchema::new("sp", DataType::SparseFloatVector);
+    sp.is_function_output = true;
+    let schema = CollectionSchema {
+        functions: vec![Function {
+            name: "bm".into(),
+            function_type: FUNCTION_BM25,
+            input_field_names: vec!["txt".into()],
+            output_field_names: vec!["sp".into()],
+            params: Map::new(),
+        }],
+        fields: vec![id, FieldSchema::new("tag", DataType::Int64), ni, txt, sp],
+        enable_dynamic_field: false,
+        properties: Vec::new(),
+    };
+    db.create_collection("", "bm_col", schema.clone()).unwrap();
+    db.create_index("", "bm_col", "sp", sparse_index_req("BM25"))
+        .unwrap();
+    let handle = db.collection("", "bm_col").unwrap();
+    db.load_collection(&handle).unwrap();
+
+    // 写入 2 个独立 MemTable 块（第 1 块 CHUNK_ROWS + 2 行，第 2 块 16 行含 `tag = 2^54` 与 `ni = NULL`）。
+    let n1 = CHUNK_ROWS + 2;
+    db.insert(
+        "",
+        "bm_col",
+        InsertBatch {
+            num_rows: n1,
+            columns: vec![
+                ("id".into(), InputValues::Int((1..=n1 as i64).collect())),
+                (
+                    "tag".into(),
+                    InputValues::Int((0..n1 as i64).map(|i| i % 20).collect()),
+                ),
+                (
+                    "ni".into(),
+                    InputValues::Int((0..n1 as i64).map(|i| i % 5).collect()),
+                ),
+                (
+                    "txt".into(),
+                    InputValues::Str(
+                        (0..n1)
+                            .map(|i| {
+                                if i % 3 == 0 {
+                                    "rust columnar filter".into()
+                                } else {
+                                    "milvus sparse search".into()
+                                }
+                            })
+                            .collect(),
+                    ),
+                ),
+            ],
+        },
+    )
+    .unwrap();
+    let n2 = 16_usize;
+    db.insert(
+        "",
+        "bm_col",
+        InsertBatch {
+            num_rows: n2,
+            columns: vec![
+                (
+                    "id".into(),
+                    InputValues::Int((100_000..100_000 + n2 as i64).collect()),
+                ),
+                (
+                    "tag".into(),
+                    InputValues::Int(
+                        (0..n2)
+                            .map(|i| if i == 3 { 1_i64 << 54 } else { (i % 10) as i64 })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "ni".into(),
+                    InputValues::Nullable {
+                        values: Box::new(InputValues::Int((0..n2 as i64).map(|i| i % 5).collect())),
+                        validity: crate::data::Validity::from_bools(
+                            &(0..n2).map(|i| i != 4).collect::<Vec<_>>(),
+                        ),
+                    },
+                ),
+                (
+                    "txt".into(),
+                    InputValues::Str(vec!["rust sparse search".into(); n2]),
+                ),
+            ],
+        },
+    )
+    .unwrap();
+
+    let snap = handle.read().read_snapshot();
+    assert_eq!(snap.chunks.len(), 2);
+    let comp = compute(2);
+    let tz = crate::timezone::TimezoneSource::none();
+    let req = bm25_req(
+        vec!["rust filter".into(), "sparse search".into()],
+        10,
+        false,
+    );
+    let par_grain = FilterGrain {
+        min_rows: 1,
+        min_leaves: 2,
+        min_leaf_rows: 1,
+        min_python_rows: 1,
+        leaves_per_thread: 4,
+        python_segments_per_thread: 4,
+        batch_rows: usize::MAX,
+        max_requests: 1,
+    };
+    let ser_grain = FilterGrain {
+        min_rows: usize::MAX,
+        ..par_grain
+    };
+
+    // 1) 列式快路径直接成功（并行 & 串行）。
+    for expr in ["tag < 5", "tag in [1, 3, 5]", "ni is null or tag == 2"] {
+        ADMISSION_HELD_AT_END.with(|h| h.set(false));
+        SERIAL_COUNTED.with(|n| n.set(None));
+        let _ = snap
+            .rank_sparse_impl(&req, &comp, 4, expr, &tz, 10, par_grain, false)
+            .unwrap();
+        assert!(ADMISSION_HELD_AT_END.with(|h| h.get()), "{expr}");
+        assert_eq!(SERIAL_COUNTED.with(|n| n.get()), None, "{expr}");
+        assert_eq!(comp.serial_filter_count(), 0);
+
+        ADMISSION_HELD_AT_END.with(|h| h.set(false));
+        SERIAL_COUNTED.with(|n| n.set(None));
+        let _ = snap
+            .rank_sparse_impl(&req, &comp, 4, expr, &tz, 10, ser_grain, false)
+            .unwrap();
+        assert_eq!(SERIAL_COUNTED.with(|n| n.get()), Some(1), "{expr}");
+        assert_eq!(comp.serial_filter_count(), 0);
+
+        assert_rank_matches_fallback_with_grain(&snap, &req, &comp, 4, expr, 10, par_grain);
+        assert_rank_matches_fallback_with_grain(&snap, &req, &comp, 4, expr, 10, ser_grain);
+    }
+
+    // 2) 列式快路径在块 1 返回 `None`（`tag = 2^54` vs `1.5`；可空 `ni not in [1]` 含 null）→
+    //    必须先释放列式守卫再落回 Python 下半段，返回 `true`（不触发 `build_memtable_fallback`）。
+    let mem_active = vec![0_usize, 1];
+    for expr in ["tag > 1.5", "ni not in [1]"] {
+        let parsed = crate::filter::ParsedFilter::parse_with(expr, &tz).unwrap();
+        let rf = crate::filter::RecordFilter::compile(&parsed, &schema)
+            .unwrap()
+            .unwrap();
+        assert!(rf.supports_columnar(), "{expr}");
+        assert!(
+            rf.evaluate_chunk(&snap.chunks[1].columns, &snap.chunks[1].live)
+                .is_none(),
+            "chunk 1 must reject columnar for {expr}"
+        );
+
+        // 并行：列式快路径失败前释放 `_admission`，Python 下半段成功拿到唯一 `max_requests = 1` 名额，且无残留 `SERIAL_COUNTED`。
+        let mut par_chunks = snap.chunks.clone();
+        ADMISSION_HELD_AT_END.with(|h| h.set(false));
+        SERIAL_COUNTED.with(|n| n.set(None));
+        assert!(
+            filter_memtable_blocks(&mut par_chunks, &mem_active, &rf, &comp, par_grain),
+            "parallel fallback must adopt Python half without triggering build_memtable_fallback: {expr}"
+        );
+        assert!(ADMISSION_HELD_AT_END.with(|h| h.get()), "{expr}");
+        assert_eq!(SERIAL_COUNTED.with(|n| n.get()), None, "{expr}");
+        assert_eq!(comp.serial_filter_count(), 0);
+        assert!(comp.admit_filter(1).is_some());
+
+        // 串行：列式快路径失败前释放 `_serial`，Python 下半段计入 `SERIAL_COUNTED == Some(1)`（绝不为 2！）。
+        let mut ser_chunks = snap.chunks.clone();
+        ADMISSION_HELD_AT_END.with(|h| h.set(false));
+        SERIAL_COUNTED.with(|n| n.set(None));
+        assert!(
+            filter_memtable_blocks(&mut ser_chunks, &mem_active, &rf, &comp, ser_grain),
+            "serial fallback must adopt Python half: {expr}"
+        );
+        assert_eq!(SERIAL_COUNTED.with(|n| n.get()), Some(1), "{expr}");
+        assert_eq!(comp.serial_filter_count(), 0);
+
+        // 端到端对拍 `build_memtable_fallback`。
+        assert_rank_matches_fallback_with_grain(&snap, &req, &comp, 4, expr, 10, par_grain);
+        assert_rank_matches_fallback_with_grain(&snap, &req, &comp, 4, expr, 10, ser_grain);
+    }
+    db.close();
+}

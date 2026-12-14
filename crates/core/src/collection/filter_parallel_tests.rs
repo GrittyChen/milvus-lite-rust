@@ -21,6 +21,7 @@ fn chunk(
     orders: Vec<u64>,
 ) -> Chunk {
     let n = live.len();
+    let ncols = columns.len();
     Chunk {
         data: Arc::new(ChunkData {
             columns,
@@ -30,6 +31,7 @@ fn chunk(
             orders,
             sparse: SparseCache::default(),
             graphs: GraphCache::default(),
+            json_safe: JsonSafeCache::new(ncols),
         }),
         live: SourceBits::from_live(live),
         global_live: None,
@@ -2288,5 +2290,778 @@ fn sparse_committed_segments_filter_in_parallel_and_preserve_error_order() {
             .is_err()
     );
     assert_eq!(pool.serial_filter_count(), 0);
+    db.close();
+}
+
+/// 0050 支柱 3：构建含标量、可空列、JSON、Geometry、Array、Sparse、全文与动态字段的集合测试 schema。
+fn prescreen_schema() -> CollectionSchema {
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let mut v = FieldSchema::new("v", DataType::FloatVector);
+    v.dim = Some(1);
+    let mut ni = FieldSchema::new("ni", DataType::Int64);
+    ni.nullable = true;
+    let mut txt = FieldSchema::new("txt", DataType::VarChar);
+    txt.max_length = Some(65535);
+    txt.enable_analyzer = true;
+    txt.enable_match = true;
+    let mut s = FieldSchema::new("s", DataType::VarChar);
+    s.max_length = Some(65535);
+    let mut geo = FieldSchema::new("geo", DataType::Geometry);
+    geo.max_length = Some(65535);
+    let mut arr = FieldSchema::new("arr", DataType::Array);
+    arr.element_type = Some(DataType::Int64);
+    arr.max_capacity = Some(16);
+    CollectionSchema {
+        functions: Vec::new(),
+        fields: vec![
+            id,
+            v,
+            FieldSchema::new("tag", DataType::Int64),
+            ni,
+            FieldSchema::new("d", DataType::Double),
+            FieldSchema::new("fl", DataType::Float),
+            FieldSchema::new("b", DataType::Bool),
+            s,
+            txt,
+            FieldSchema::new("j", DataType::Json),
+            geo,
+            arr,
+            FieldSchema::new("sp", DataType::SparseFloatVector),
+        ],
+        enable_dynamic_field: true,
+        properties: Vec::new(),
+    }
+}
+
+/// 不经预筛的原始逐源真值（直接对每个源调用 `filter_whole_source`）。
+fn raw_filter_chunks(snapshot: &[Chunk], predicate: &Predicate) -> Result<Vec<Chunk>> {
+    let mut chunks = snapshot.to_vec();
+    for range in source_ranges(&chunks) {
+        if predicate.requires_source_rows() {
+            filter_whole_source(&mut chunks[range], predicate)?;
+        } else {
+            for c in &mut chunks[range] {
+                c.live = predicate.evaluate(&c.columns, &c.live)?;
+            }
+        }
+    }
+    Ok(chunks)
+}
+
+fn prescreen_chunk(
+    source: u64,
+    row_start: usize,
+    n: usize,
+    generation: u64,
+    mut customize: impl FnMut(&mut Vec<ColumnData>, &mut Vec<Map<String, Value>>),
+) -> Chunk {
+    let mut cols = vec![
+        ColumnData::Int64(
+            (0..n)
+                .map(|i| (source as i64) * 1000 + (row_start + i) as i64)
+                .collect(),
+        ),
+        ColumnData::FloatVector {
+            dim: 1,
+            values: vec![1.0; n].into(),
+        },
+        ColumnData::Int64(
+            (0..n)
+                .map(|i| ((i + source as usize * 3) % 10) as i64)
+                .collect(),
+        ),
+        ColumnData::Int64((0..n).map(|i| (i % 5) as i64).collect())
+            .with_validity(&(0..n).map(|i| i % 3 != 0).collect::<Vec<_>>()),
+        ColumnData::Double(
+            (0..n)
+                .map(|i| match i % 6 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => f64::NAN,
+                    _ => (i % 7) as f64 + 0.5,
+                })
+                .collect(),
+        ),
+        ColumnData::Float((0..n).map(|i| (i % 5) as f32 + 0.5).collect()),
+        ColumnData::Bool((0..n).map(|i| i % 2 == 0).collect()),
+        ColumnData::VarChar(
+            (0..n)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        "ab\n".into()
+                    } else {
+                        format!("s{}", i % 4)
+                    }
+                })
+                .collect(),
+        ),
+        ColumnData::VarChar((0..n).map(|i| format!("w{} alpha", i % 4)).collect()),
+        ColumnData::Json(
+            (0..n)
+                .map(|i| format!(r#"{{"k":{},"l":[{},7]}}"#, (i % 10) * 100, i % 4).into_bytes())
+                .collect(),
+        ),
+        ColumnData::VarChar(
+            (0..n)
+                .map(|i| format!("POINT ({} {})", i % 5, i % 3))
+                .collect(),
+        ),
+        ColumnData::Array(crate::data::ArrayData {
+            element_type: DataType::Int64,
+            element_name: "int64".into(),
+            offsets: (0..=n).map(|i| i * 2).collect(),
+            values: Box::new(ColumnData::Int64(
+                (0..n).flat_map(|i| [(i % 5) as i64, 7]).collect(),
+            )),
+        }),
+        ColumnData::SparseFloatVector(crate::data::SparseData::empty_rows(n)),
+    ];
+    let mut meta: Vec<Map<String, Value>> = (0..n)
+        .map(|i| {
+            serde_json::json!({
+                "o": {"b": (i % 10) * 10},
+                "dyn": if i % 2 == 0 { serde_json::json!(i % 5) } else { serde_json::json!("x") },
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        })
+        .collect();
+    customize(&mut cols, &mut meta);
+    let ncols = cols.len();
+    let orders: Vec<u64> = if generation == 0 {
+        (row_start as u64..(row_start + n) as u64).collect()
+    } else {
+        (0..n as u64).rev().collect()
+    };
+    Chunk {
+        data: Arc::new(ChunkData {
+            columns: cols,
+            meta: Some(meta),
+            norms: vec![1.0; n].into(),
+            seqs: vec![1; n],
+            orders,
+            sparse: SparseCache::default(),
+            graphs: GraphCache::default(),
+            json_safe: JsonSafeCache::new(ncols),
+        }),
+        live: SourceBits::from_live(&(0..n).map(|i| i % 11 != 0).collect::<Vec<_>>()),
+        global_live: None,
+        generation,
+        source: SourceId(source),
+        row_start,
+        source_rank: source as usize,
+    }
+}
+
+/// 0050 支柱 3：千轮随机组合条件对拍，断言预筛串行、预筛并行与未预筛原始 `evaluate_source_rows`
+/// 在结果位图与报错文案上逐位完全相同，且在常规数据上确实命中预筛。
+#[test]
+fn prescreen_random_parity_matches_raw_evaluate_source_rows() {
+    let schema = prescreen_schema();
+    let pool = compute(3);
+    let clean_chunks = vec![
+        prescreen_chunk(0, 0, 17, 0, |_, _| {}),
+        prescreen_chunk(0, 17, 15, 0, |_, _| {}),
+        prescreen_chunk(1, 0, 19, 1, |_, _| {}),
+    ];
+    let scalar_terms = [
+        "tag > 4",
+        "tag == 3",
+        "tag in [1, 3, 5, 7]",
+        "tag not in [0, 2]",
+        "ni > 1",
+        "ni is null",
+        "ni is not null",
+        "ni in [1, 2]",
+        "ni not in [1]",
+        "ni not in []",
+        "not (ni in [1])",
+        "d > 1.0",
+        "d in [0.0]",
+        "d not in [0.0]",
+        "fl >= 1.5",
+        "b == true",
+        "b in [true]",
+        r#"s == "s1""#,
+        r#"s like "ab""#,
+        "(tag > 2 or b == false)",
+        "not (tag == 0)",
+    ];
+    let py_terms = [
+        r#"j["k"] > 300"#,
+        r#"j["k"] == 500"#,
+        r#"json_contains(j["l"], 2)"#,
+        r#"json_contains_any(j["l"], [1, 7])"#,
+        r#"json_contains_all(j["l"], [7])"#,
+        "array_contains(arr, 3)",
+        "array_contains_any(arr, [1, 3])",
+        "array_length(arr) == 2",
+        r#"$meta["o"]["b"] > 30"#,
+        r#"text_match(txt, "w1")"#,
+        r#"ST_INTERSECTS(geo, "POINT (1 1)")"#,
+        "ST_ISVALID(geo)",
+        "tag + 1 > 5",
+        r#"j["k"] + 1 > 300"#,
+    ];
+    let mut rng = Rng(0x0050_0003);
+    PRE_SCREEN_HITS.with(|n| n.set(0));
+    for round in 0..1000 {
+        let k_terms = 2 + (rng.below(3) as usize);
+        let mut parts = Vec::with_capacity(k_terms);
+        for _ in 0..k_terms {
+            if rng.below(2) == 0 {
+                parts.push(scalar_terms[rng.below(scalar_terms.len() as u64) as usize]);
+            } else {
+                parts.push(py_terms[rng.below(py_terms.len() as u64) as usize]);
+            }
+        }
+        let expr = parts.join(" and ");
+        let parsed = ParsedFilter::parse(&expr).unwrap();
+        let pred = Predicate::from_parsed(&parsed, &schema).unwrap();
+        let raw = outcome(&raw_filter_chunks(&clean_chunks, &pred));
+        let serial = outcome(&filter_chunks(&clean_chunks, &pred, Filtering::Serial));
+        assert_eq!(serial, raw, "serial mismatch round {round}: {expr}");
+        for grain in [MIN, one_leaf()] {
+            let par = outcome(&filter_chunks(
+                &clean_chunks,
+                &pred,
+                Filtering::Parallel(&pool, grain),
+            ));
+            assert_eq!(par, raw, "parallel mismatch round {round}: {expr}");
+        }
+    }
+    let hits = PRE_SCREEN_HITS.with(|n| n.get());
+    assert!(hits > 100, "expected frequent pre-screen hits, got {hits}");
+}
+
+/// 0050 支柱 3：全部安全边界（深度 9998 JSON、非法 UTF-8、`None and <error>`、`merge_tail` 缓存失效、
+/// `Contains.targets` / `TextMatch.field` / `Geometry` / `In` 列表、`Hybrid` 动态键与越界字面量、
+/// 多源异构与 0046 `Batch::Adopted` 不变量）。
+#[test]
+fn prescreen_security_boundaries_and_heterogeneous_sources() {
+    let schema = prescreen_schema();
+    let pool = compute(2);
+    let deep = format!("{}{}", "[".repeat(9998), "]".repeat(9998));
+
+    let assert_all_match_raw = |chunks: &[Chunk], expr: &str, expect_err: Option<&str>| {
+        let parsed = ParsedFilter::parse(expr).unwrap();
+        let pred = Predicate::from_parsed(&parsed, &schema).unwrap();
+        let raw = outcome(&raw_filter_chunks(chunks, &pred));
+        if let Some(substr) = expect_err {
+            let err = raw
+                .as_ref()
+                .expect_err(&format!("expected error containing {substr:?} for {expr}"));
+            assert!(err.contains(substr), "{expr}: {err}");
+        } else {
+            assert!(raw.is_ok(), "{expr}: unexpected err {raw:?}");
+        }
+        let serial = outcome(&filter_chunks(chunks, &pred, Filtering::Serial));
+        assert_eq!(serial, raw, "serial mismatch: {expr}");
+        for grain in [MIN, one_leaf()] {
+            let par = outcome(&filter_chunks(
+                chunks,
+                &pred,
+                Filtering::Parallel(&pool, grain),
+            ));
+            assert_eq!(par, raw, "parallel mismatch: {expr}");
+        }
+    };
+
+    // 1) 深度 9998 JSON 位于被 `tag == 3` 滤掉的行（行 1 的 tag = 1 != 3，且 ni = 1；行 3 的 ni = NULL，tag = 3）
+    let deep_chunks = vec![prescreen_chunk(0, 0, 8, 0, |cols, _| {
+        if let ColumnData::Json(v) = cols[9].values_mut() {
+            v[1] = deep.as_bytes().to_vec(); // tag == 1 (被 tag == 3 滤掉)
+            v[3] = deep.as_bytes().to_vec(); // ni == NULL (第 3 行 3 % 3 == 0)
+        }
+    })];
+    // 后缀预筛必须因 `json_decode_safe == false` 禁用，仍报深度错误。
+    assert_all_match_raw(
+        &deep_chunks,
+        r#"j["k"] > 500 and tag == 9"#,
+        Some("maximum recursion depth exceeded"),
+    );
+    // 非空前缀 `tag == 9` 恒为 False 短路全部行（不报错），且必须命中 ModeB 预筛。
+    let hits_before = PRE_SCREEN_HITS.with(|n| n.get());
+    assert_all_match_raw(&deep_chunks, r#"tag == 9 and j["k"] > 500"#, None);
+    assert!(
+        PRE_SCREEN_HITS.with(|n| n.get()) > hits_before,
+        "ModeB non-nullable prefix must fire pre-screen"
+    );
+    // 可空前缀 `ni == 9` 在第 3 行产出 `None`，`None and <error>` 不短路，必须报错！
+    assert_all_match_raw(
+        &deep_chunks,
+        r#"ni == 9 and j["k"] > 500"#,
+        Some("maximum recursion depth exceeded"),
+    );
+
+    // 1b) 精确长度边界（9998 字节未闭合 `[` 串 == MAX_DEPTH + 1，同样触发深度错）：
+    // 若阈值被放宽到 `MAX_DEPTH + 2` 会被此用例立刻捕获。
+    let open_9998 = "[".repeat(9998);
+    let edge_len_chunks = vec![prescreen_chunk(0, 0, 8, 0, |cols, _| {
+        if let ColumnData::Json(v) = cols[9].values_mut() {
+            v[1] = open_9998.as_bytes().to_vec();
+        }
+    })];
+    assert_all_match_raw(
+        &edge_len_chunks,
+        r#"j["k"] > 500 and tag == 9"#,
+        Some("maximum recursion depth exceeded"),
+    );
+
+    // 2) 非法 UTF-8 位于被后缀滤掉的行上：`j["k"]` 与 `text_match(j, ...)` 都必须报错。
+    let bad_utf8_chunks = vec![prescreen_chunk(0, 0, 8, 0, |cols, _| {
+        if let ColumnData::Json(v) = cols[9].values_mut() {
+            v[1] = vec![0xff, 0xfe]; // tag == 1 != 9
+        }
+    })];
+    assert_all_match_raw(
+        &bad_utf8_chunks,
+        r#"j["k"] > 500 and tag == 9"#,
+        Some("utf-8"),
+    );
+    assert_all_match_raw(
+        &bad_utf8_chunks,
+        r#"text_match(j, "w1") and tag == 9"#,
+        Some("utf-8"),
+    );
+    // 非空前缀 `tag == 9` 短路 `text_match(j, ...)`（`j` 不在 `columns::referenced_columns` 中）。
+    assert_all_match_raw(
+        &bad_utf8_chunks,
+        r#"tag == 9 and text_match(j, "w1")"#,
+        None,
+    );
+    // 无动态键 Hybrid 中 `j` 被 `like` 引用（属于 `columns::referenced_columns`）：即使前面有非空前缀 `tag == 9`，
+    // `hybrid_skip_json_cols` 必须先于 ModeB 拒绝跳相，使 `source_columns` 先行的 UTF-8 报错不被吞掉。
+    assert_all_match_raw(
+        &bad_utf8_chunks,
+        r#"tag == 9 and j like "%a%" and text_match(txt, "w1")"#,
+        Some("utf-8"),
+    );
+
+    // 3) `geo["k"]` 深度 9998（`DataType::Geometry` 内部存为 `ColumnData::VarChar`）位于被后缀滤掉的行。
+    let deep_geo_chunks = vec![prescreen_chunk(0, 0, 8, 0, |cols, _| {
+        if let ColumnData::VarChar(v) = cols[10].values_mut() {
+            v[1] = deep.clone();
+        }
+    })];
+    assert_all_match_raw(
+        &deep_geo_chunks,
+        r#"geo["k"] == 1 and tag == 9"#,
+        Some("maximum recursion depth exceeded"),
+    );
+
+    // 4) `Contains.targets` 中含稀疏向量、非布尔嵌套、嵌套列表，`json_contains` 传 `[1]`，
+    // 裸动态非布尔、`j["k"] in [1, 2]`（值为列表）、`Hybrid` 超 i64 字面量，全部不得因后缀预筛吞错。
+    let err_chunks = vec![prescreen_chunk(0, 0, 8, 0, |cols, meta| {
+        if let ColumnData::Json(v) = cols[9].values_mut() {
+            v[1] = br#"{"k":[1],"l":[1,2]}"#.to_vec();
+        }
+        meta[1].insert("bad_bool".into(), serde_json::json!(42));
+    })];
+    assert_all_match_raw(
+        &err_chunks,
+        r#"json_contains(j["l"], [1]) and tag == 9"#,
+        Some("ListLit"),
+    );
+    assert_all_match_raw(
+        &err_chunks,
+        r#"array_contains(arr, (bad_bool and true)) and tag == 9"#,
+        Some("non-boolean"),
+    );
+    assert_all_match_raw(
+        &err_chunks,
+        "array_contains(arr, sp) and tag == 9",
+        Some("sparse vector"),
+    );
+    assert_all_match_raw(
+        &err_chunks,
+        "array_contains(arr, (not arr)) and tag == 9",
+        Some("non-boolean"),
+    );
+    assert_all_match_raw(
+        &err_chunks,
+        "array_contains(arr, (arr in [1])) and tag == 9",
+        Some("unhashable type"),
+    );
+    assert_all_match_raw(
+        &bad_utf8_chunks,
+        "array_contains(arr, j) and tag == 9",
+        Some("utf-8"),
+    );
+    let deep_s_chunks = vec![prescreen_chunk(0, 0, 8, 0, |cols, _| {
+        if let ColumnData::VarChar(v) = cols[7].values_mut() {
+            v[1] = deep.clone();
+        }
+    })];
+    assert_all_match_raw(
+        &deep_s_chunks,
+        r#"array_contains(arr, s["k"]) and tag == 9"#,
+        Some("maximum recursion depth exceeded"),
+    );
+    assert_all_match_raw(
+        &deep_s_chunks,
+        "array_contains(arr, array_length(s)) and tag == 9",
+        Some("maximum recursion depth exceeded"),
+    );
+    assert_all_match_raw(
+        &deep_s_chunks,
+        "array_contains(arr, array_contains(s, 1)) and tag == 9",
+        Some("maximum recursion depth exceeded"),
+    );
+    assert_all_match_raw(
+        &err_chunks,
+        r#"arr in [1, 2] and j["k"] >= 0 and tag == 9"#,
+        Some("unhashable type"),
+    );
+    assert_all_match_raw(
+        &err_chunks,
+        r#"tag == 9223372036854775808 and text_match(txt, "w1")"#,
+        Some("too large"),
+    );
+    assert_all_match_raw(
+        &err_chunks,
+        r#"text_match(txt, "w1") and tag == 9223372036854775808"#,
+        None,
+    );
+
+    // 5) 含动态键的 `Hybrid` 严禁预筛（否则丢行会改变整源动态类型推断）。
+    let dyn_hybrid = Predicate::from_parsed(
+        &ParsedFilter::parse(r#"text_match(txt, "w1") and dyn == 2 and tag == 1"#).unwrap(),
+        &schema,
+    )
+    .unwrap();
+    assert!(!dyn_hybrid.has_pre_screen());
+    assert_all_match_raw(
+        &err_chunks,
+        r#"text_match(txt, "w1") and dyn == 2 and tag == 1"#,
+        None,
+    );
+
+    // 6) 可空 `not in`、`Like` 结尾 `\n`、浮点 `-0.0 in [0.0]` 与未预筛逐位一致。
+    for expr in [
+        r#"ni not in [1] and j["k"] > 300"#,
+        r#"ni not in [] and j["k"] > 300"#,
+        r#"not (ni in [1]) and j["k"] > 300"#,
+        r#"s like "ab" and j["k"] >= 0"#,
+        r#"d in [0.0] and j["k"] >= 0"#,
+        r#"d not in [0.0] and j["k"] >= 0"#,
+    ] {
+        assert_all_match_raw(&err_chunks, expr, None);
+    }
+
+    // 7) 多源异构：
+    // 7a) 源 0 短 JSON + 源 1 深度 9998（在 tag == 1 != 9 行上）：
+    let hetero_deep = vec![
+        prescreen_chunk(0, 0, 8, 0, |_, _| {}),
+        prescreen_chunk(1, 0, 8, 0, |cols, _| {
+            if let ColumnData::Json(v) = cols[9].values_mut() {
+                v[1] = deep.as_bytes().to_vec();
+            }
+        }),
+    ];
+    assert_all_match_raw(
+        &hetero_deep,
+        r#"j["k"] > 500 and tag == 9"#,
+        Some("maximum recursion depth exceeded"),
+    );
+    assert_all_match_raw(&hetero_deep, r#"tag == 9 and j["k"] > 500"#, None);
+
+    // 7b) 源 0 正常 + 源 1 含 `tag == 2^54` 与浮点 `1.0` 比较（预筛在源 1 返回 None）：
+    // 必须不改动源 1 并回落完整 Python，且并行入口仍返回 `Batch::Adopted`（0046 既有不变量）！
+    let hetero_big = vec![
+        prescreen_chunk(0, 0, 8, 0, |_, _| {}),
+        prescreen_chunk(1, 0, 8, 0, |cols, _| {
+            if let ColumnData::Int64(v) = cols[2].values_mut() {
+                v[2] = 1_i64 << 54;
+            }
+        }),
+    ];
+    let expr_big = r#"j["k"] > 300 and tag > 1.0"#;
+    assert_all_match_raw(&hetero_big, expr_big, None);
+    let pred_big =
+        Predicate::from_parsed(&ParsedFilter::parse(expr_big).unwrap(), &schema).unwrap();
+    let mut par_copy = hetero_big.clone();
+    assert!(matches!(
+        filter_parallel(&mut par_copy, &pred_big, &pool, MIN),
+        Batch::Adopted
+    ));
+
+    // 8) `merge_tail` 缓存失效：先写入短字符串触发 `JsonSafeCache` = Safe(1)，再追加深度 9998 行触发尾合并，
+    // 必须重新扫描并返回 Unsafe(2) 从而报出深度错误。
+    let mut col = Collection::new("mt", schema.clone()).unwrap();
+    let make_row = |id_val: i64, tag_val: i64, s_val: String| InsertBatch {
+        num_rows: 1,
+        columns: vec![
+            ("id".into(), InputValues::Int(vec![id_val])),
+            (
+                "v".into(),
+                InputValues::FloatVector {
+                    dim: 1,
+                    values: vec![1.0],
+                },
+            ),
+            ("tag".into(), InputValues::Int(vec![tag_val])),
+            ("ni".into(), InputValues::Int(vec![1])),
+            ("d".into(), InputValues::Float(vec![1.0])),
+            ("fl".into(), InputValues::Float(vec![1.0])),
+            ("b".into(), InputValues::Bool(vec![true])),
+            ("s".into(), InputValues::Str(vec![s_val])),
+            ("txt".into(), InputValues::Str(vec!["w1".into()])),
+            (
+                "j".into(),
+                InputValues::Json(vec![br#"{"k":600}"#.to_vec()]),
+            ),
+            ("geo".into(), InputValues::Str(vec!["POINT (0 0)".into()])),
+            (
+                "arr".into(),
+                InputValues::Array(vec![Some(InputValues::Int(vec![1]))]),
+            ),
+            (
+                "sp".into(),
+                InputValues::SparseFloatVector(vec![vec![(1, 1.0)]]),
+            ),
+        ],
+    };
+    col.insert(make_row(1, 5, r#"{"k":600}"#.into())).unwrap();
+    col.load().unwrap();
+    let snap1 = col.read_snapshot();
+    assert!(snap1.chunks[0].json_decode_safe(7));
+    assert_eq!(
+        snap1
+            .count_filtered(r#"s["k"] > 500 and tag == 5"#)
+            .unwrap(),
+        1
+    );
+    // 追加深度 9998 行（tag == 1 != 5）合并进同一尾块。
+    col.insert(make_row(2, 1, deep.clone())).unwrap();
+    let snap2 = col.read_snapshot();
+    assert_eq!(snap2.chunks.len(), 1, "expected merge_tail into 1 chunk");
+    assert!(
+        !snap2.chunks[0].json_decode_safe(7),
+        "merged chunk must invalidate JsonSafeCache"
+    );
+    let err = snap2
+        .count_filtered(r#"s["k"] > 500 and tag == 5"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("maximum recursion depth exceeded"), "{err}");
+
+    // 9) `JsonSafeCache` 槽位越界防御（模拟测试在构造 ChunkData 后追加列）：不得 panic。
+    let mut extra = prescreen_chunk(0, 0, 4, 0, |_, _| {});
+    let extra_idx = extra.columns.len();
+    Arc::make_mut(&mut extra.data)
+        .columns
+        .push(ColumnData::Json(vec![deep.as_bytes().to_vec(); 4]));
+    assert!(!extra.json_decode_safe(extra_idx));
+    let safe_idx = extra.columns.len();
+    Arc::make_mut(&mut extra.data)
+        .columns
+        .push(ColumnData::Json(vec![br#"{"a":1}"#.to_vec(); 4]));
+    assert!(extra.json_decode_safe(safe_idx));
+}
+
+/// 0050 支柱 3：预设序无错 `Query` 限流早停与全量 `query` 对拍，覆盖 `limit`/`offset` 边界、
+/// 试探未凑够转入 `chunks[next..]` 续收的 `RowRef.chunk` 偏移、以及第 3 块之后出错与越界整转浮不得早停。
+#[test]
+fn presorted_query_early_stop_matches_full_query_and_preserves_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = crate::DataDir::open(root.path()).unwrap();
+    let db = crate::Db::new(dir, compute(2)).unwrap();
+    let schema = prescreen_schema();
+    db.create_collection("", "q", schema.clone()).unwrap();
+    // 写入 5 个独立已提交段（每段 8 行，共 40 行），构成 `presorted == true` 的 5 块快照。
+    for seg in 0..5_i64 {
+        let n = 8_usize;
+        let ids: Vec<i64> = (0..n as i64).map(|i| seg * 10 + i).collect();
+        let tags: Vec<i64> = (0..n as i64)
+            .map(|i| {
+                if seg == 4 && i >= 5 {
+                    999
+                } else {
+                    seg * 10 + i
+                }
+            })
+            .collect();
+        db.insert(
+            "",
+            "q",
+            InsertBatch {
+                num_rows: n,
+                columns: vec![
+                    ("id".into(), InputValues::Int(ids)),
+                    (
+                        "v".into(),
+                        InputValues::FloatVector {
+                            dim: 1,
+                            values: vec![1.0; n],
+                        },
+                    ),
+                    ("tag".into(), InputValues::Int(tags)),
+                    ("ni".into(), InputValues::Int((0..n as i64).collect())),
+                    ("d".into(), InputValues::Float(vec![1.5; n])),
+                    ("fl".into(), InputValues::Float(vec![2.5; n])),
+                    ("b".into(), InputValues::Bool(vec![true; n])),
+                    (
+                        "s".into(),
+                        InputValues::Str((0..n).map(|i| format!("seg{seg}_r{i}")).collect()),
+                    ),
+                    (
+                        "txt".into(),
+                        InputValues::Str((0..n).map(|i| format!("w{} item", i % 3)).collect()),
+                    ),
+                    (
+                        "j".into(),
+                        InputValues::Json(
+                            (0..n)
+                                .map(|i| {
+                                    format!(r#"{{"k":{}}}"#, seg * 100 + i as i64 * 10).into_bytes()
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "geo".into(),
+                        InputValues::Str(vec!["POINT (0 0)".into(); n]),
+                    ),
+                    (
+                        "arr".into(),
+                        InputValues::Array(vec![Some(InputValues::Int(vec![1, 2])); n]),
+                    ),
+                    (
+                        "sp".into(),
+                        InputValues::SparseFloatVector(vec![vec![(1, 1.0)]; n]),
+                    ),
+                ],
+            },
+        )
+        .unwrap();
+        db.flush_collection("", "q").unwrap();
+    }
+    db.collection("", "q").unwrap().write().load().unwrap();
+    let snap = db.collection("", "q").unwrap().read().read_snapshot();
+    assert_eq!(snap.chunks.len(), 5);
+    let pool = compute(2);
+    let out_fields = vec!["id".into(), "tag".into(), "s".into()];
+
+    // 1) S1 / Arrow / Python / 无动态键 Hybrid 在各类 limit/offset 下均与不限流再切片完全一致；
+    // 特别覆盖 `tag == 999`（仅第 5 块命中，试探前 2 块为空后转入 `&chunks[2..]` 续收，校验 `RowRef.chunk = next + index`）。
+    for expr in [
+        "tag < 30",
+        "tag == 999",
+        "id in [2, 3, 45, 46, 47]",
+        "(tag >= 5 and tag < 25) or tag == 999",
+        r#"j["k"] >= 100 and tag >= 10"#,
+        r#"j["k"] >= 400 and tag == 999"#,
+        r#"text_match(txt, "w1") and tag >= 0"#,
+    ] {
+        let parsed = ParsedFilter::parse(expr).unwrap();
+        let pred = Predicate::from_parsed(&parsed, &schema).unwrap();
+        assert!(
+            pred.is_chunk_error_free_on(|c| source_json_safe(&snap.chunks, c)),
+            "expected error-free early stop: {expr}"
+        );
+        let full = snap.query_parsed(&parsed, &out_fields, None, 0).unwrap();
+        for (limit, offset) in [
+            (Some(0), 0),
+            (Some(-1), 0),
+            (Some(1), 0),
+            (Some(3), 0),
+            (Some(5), 2),
+            (Some(10), 0),
+            (Some(3), -2),
+            (Some(10), -2),
+            (Some(50), 0),
+        ] {
+            let par = snap
+                .query_parallel(&parsed, &out_fields, limit, offset, &pool)
+                .unwrap();
+            let ser = snap
+                .query_parsed(&parsed, &out_fields, limit, offset)
+                .unwrap();
+            assert_eq!(par.rows, ser.rows, "{expr} limit={limit:?} offset={offset}");
+            assert_eq!(pool.serial_filter_count(), 0);
+            // 对照 `query_page` 的截断规则：与 `order_by_pk = false` 全量扫描截取一致（含负 offset）。
+            let end = limit.map(|l| {
+                usize::try_from((i128::from(offset) + i128::from(l)).max(1)).unwrap_or(usize::MAX)
+            });
+            let taken = end.map_or(full.rows.pks.len(), |e| full.rows.pks.len().min(e));
+            let start = if offset < 0 {
+                usize::try_from((taken as i128 + i128::from(offset)).max(0)).unwrap_or(0)
+            } else {
+                usize::try_from(offset).unwrap_or(usize::MAX).min(taken)
+            };
+            let want_len = taken.saturating_sub(start);
+            assert_eq!(
+                par.rows.pks.len(),
+                want_len,
+                "{expr} limit={limit:?} offset={offset}"
+            );
+            assert_eq!(
+                par.rows.pks,
+                full.rows.pks[start..taken],
+                "{expr} pks mismatch"
+            );
+            if expr == "tag == 999" && limit == Some(3) && offset == 0 {
+                // 确认从第 5 块读出的字符串字段值精确无误（而非误索引到 chunk 2）。
+                let (_, s_col) = par
+                    .rows
+                    .fields
+                    .iter()
+                    .find(|(name, _)| name == "s")
+                    .unwrap();
+                let ColumnData::VarChar(vals) = s_col.values() else {
+                    panic!("expected VarChar");
+                };
+                assert_eq!(vals, &["seg4_r5", "seg4_r6", "seg4_r7"]);
+            }
+        }
+    }
+
+    // 2) `fl > 16777217` 与 `d > 9007199254740993` 必须返回 `is_chunk_error_free_on == false` 且报错。
+    for bad_s1 in ["fl > 16777217", "d > 9007199254740993"] {
+        let parsed = ParsedFilter::parse(bad_s1).unwrap();
+        let pred = Predicate::from_parsed(&parsed, &schema).unwrap();
+        assert!(!pred.is_chunk_error_free_on(|c| source_json_safe(&snap.chunks, c)));
+        assert!(
+            snap.query_parallel(&parsed, &out_fields, Some(1), 0, &pool)
+                .is_err()
+        );
+    }
+
+    // 3) 错误块在第 5 块（索引 4 > PROBE_CHUNKS）时，即使第 0 块已凑够 `limit = 1` 也绝不能早停漏报！
+    let deep = format!("{}{}", "[".repeat(9998), "]".repeat(9998));
+    let mut err_snap = db.collection("", "q").unwrap().read().read_snapshot();
+    {
+        let data = Arc::make_mut(&mut err_snap.chunks[4].data);
+        if let ColumnData::Json(v) = data.columns[9].values_mut() {
+            v[0] = deep.into_bytes();
+        }
+        if let ColumnData::Int64(v) = data.columns[2].values_mut() {
+            v[0] = 1_i64 << 54;
+        }
+    }
+    for (expr, want_err) in [
+        (
+            r#"j["k"] >= 0 and tag >= 0"#,
+            "maximum recursion depth exceeded",
+        ),
+        ("tag > 1.0", "not in range"),
+        ("tag > 1.0 or tag == 0", "not in range"),
+    ] {
+        let parsed = ParsedFilter::parse(expr).unwrap();
+        let pred = Predicate::from_parsed(&parsed, &schema).unwrap();
+        assert!(
+            !pred.is_chunk_error_free_on(|c| source_json_safe(&err_snap.chunks, c)),
+            "must disable early stop: {expr}"
+        );
+        let err = err_snap
+            .query_parallel(&parsed, &out_fields, Some(1), 0, &pool)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(want_err), "{expr}: {err}");
+        assert_eq!(pool.serial_filter_count(), 0);
+    }
     db.close();
 }

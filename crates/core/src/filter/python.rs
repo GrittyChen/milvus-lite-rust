@@ -1294,11 +1294,30 @@ fn node_value<'a>(values: &mut [Option<Value<'a>>], id: usize) -> Result<Value<'
         .ok_or_else(|| EngineError::Storage("Python filter lost evaluated operand".into()))
 }
 pub(super) fn evaluate_tree(tree: &Tree, rows: &[DynamicRow<'_>]) -> Result<SourceBits> {
-    evaluate_tree_with(tree, rows, num::LIMITS)
+    evaluate_tree_roots(tree, None, rows, num::LIMITS)
+}
+/// 0050 支柱 3：对根部 `And` 预筛后的残余合取项 `conjuncts` 逐行做 Python 求值。
+/// 严格按原序执行 Kleene `And` 短路（`Some(false)` 即停，`None` 不短路继续求值后续项），
+/// 同行复用 `Checked`、`Budget` 与 `RowScratch`，稳态下零逐行堆分配。
+pub(super) fn evaluate_tree_conjuncts(
+    tree: &Tree,
+    conjuncts: &[usize],
+    rows: &[DynamicRow<'_>],
+) -> Result<SourceBits> {
+    evaluate_tree_roots(tree, Some(conjuncts), rows, num::LIMITS)
 }
 /// `limits` 只在测试中替换，用小尺寸覆盖边界与分配失败路径。
+#[cfg(test)]
 pub(super) fn evaluate_tree_with(
     tree: &Tree,
+    rows: &[DynamicRow<'_>],
+    limits: Limits,
+) -> Result<SourceBits> {
+    evaluate_tree_roots(tree, None, rows, limits)
+}
+fn evaluate_tree_roots(
+    tree: &Tree,
+    conjuncts: Option<&[usize]>,
     rows: &[DynamicRow<'_>],
     limits: Limits,
 ) -> Result<SourceBits> {
@@ -1310,318 +1329,341 @@ pub(super) fn evaluate_tree_with(
     let mut values = vec![None; tree.ast.nodes.len()];
     let mut tasks = Vec::new();
     let mut scratch = RowScratch::default();
+    let single = [tree.ast.root];
+    let roots = conjuncts.unwrap_or(&single);
     for (row_index, row) in rows.iter().enumerate() {
         budget.reset();
         checked.0.clear();
         values.fill(None);
-        tasks.clear();
-        tasks.push(Task::Visit(tree.ast.root));
-        while let Some(task) = tasks.pop() {
-            match task {
-                Task::Visit(id) => {
-                    if let Some(integer) = &tree.integers[id] {
-                        values[id] = Some(Value::Integer(integer.clone()));
-                        continue;
-                    }
-                    if let Some(op) = &tree.operands[id] {
-                        values[id] = Some(operand(op, row)?);
-                        continue;
-                    }
-                    match &tree.ast.nodes[id].kind {
-                        Kind::Field(name) if name == "_seq" => {
-                            values[id] = Some(row.sequence.map_or(Value::Null, unsigned));
+        let mut unknown = false;
+        let mut matched = true;
+        for &root in roots {
+            tasks.clear();
+            tasks.push(Task::Visit(root));
+            while let Some(task) = tasks.pop() {
+                match task {
+                    Task::Visit(id) => {
+                        if let Some(integer) = &tree.integers[id] {
+                            values[id] = Some(Value::Integer(integer.clone()));
+                            continue;
                         }
-                        Kind::Field(name) if name == "_partition" => {
-                            values[id] = Some(Value::Null);
+                        if let Some(op) = &tree.operands[id] {
+                            values[id] = Some(operand(op, row)?);
+                            continue;
                         }
-                        Kind::And(_) | Kind::Or(_) => tasks.push(Task::BooleanNext(id, 0, false)),
-                        Kind::Contains { value, .. } => {
-                            tasks.extend([Task::Contains(id), Task::Visit(*value)]);
-                        }
-                        Kind::List(_) => {
-                            return Err(EngineError::invalid("unknown AST node: ListLit"));
-                        }
-                        kind => {
-                            tasks.push(Task::Finish(id));
-                            match kind {
-                                Kind::Cmp(_, a, b) | Kind::Arith(_, a, b) => {
-                                    tasks.extend([Task::Visit(*b), Task::Visit(*a)])
+                        match &tree.ast.nodes[id].kind {
+                            Kind::Field(name) if name == "_seq" => {
+                                values[id] = Some(row.sequence.map_or(Value::Null, unsigned));
+                            }
+                            Kind::Field(name) if name == "_partition" => {
+                                values[id] = Some(Value::Null);
+                            }
+                            Kind::And(_) | Kind::Or(_) => {
+                                tasks.push(Task::BooleanNext(id, 0, false))
+                            }
+                            Kind::Contains { value, .. } => {
+                                tasks.extend([Task::Contains(id), Task::Visit(*value)]);
+                            }
+                            Kind::List(_) => {
+                                return Err(EngineError::invalid("unknown AST node: ListLit"));
+                            }
+                            kind => {
+                                tasks.push(Task::Finish(id));
+                                match kind {
+                                    Kind::Cmp(_, a, b) | Kind::Arith(_, a, b) => {
+                                        tasks.extend([Task::Visit(*b), Task::Visit(*a)])
+                                    }
+                                    Kind::Not(value)
+                                    | Kind::Like { value, .. }
+                                    | Kind::Length(value)
+                                    | Kind::IsNull { value, .. }
+                                    | Kind::TextMatch { field: value, .. }
+                                    | Kind::Geometry { field: value, .. }
+                                    | Kind::In { field: value, .. } => {
+                                        tasks.push(Task::Visit(*value))
+                                    }
+                                    Kind::Path { base, .. } => tasks.push(Task::Visit(*base)),
+                                    _ => return Err(super::eval::unsupported()),
                                 }
-                                Kind::Not(value)
-                                | Kind::Like { value, .. }
-                                | Kind::Length(value)
-                                | Kind::IsNull { value, .. }
-                                | Kind::TextMatch { field: value, .. }
-                                | Kind::Geometry { field: value, .. }
-                                | Kind::In { field: value, .. } => tasks.push(Task::Visit(*value)),
-                                Kind::Path { base, .. } => tasks.push(Task::Visit(*base)),
-                                _ => return Err(super::eval::unsupported()),
                             }
                         }
                     }
-                }
-                Task::BooleanNext(id, index, unknown) => {
-                    let ids = match &tree.ast.nodes[id].kind {
-                        Kind::And(ids) | Kind::Or(ids) => ids,
-                        _ => {
-                            return Err(EngineError::Storage(
-                                "Python boolean continuation lost node".into(),
-                            ));
-                        }
-                    };
-                    if index == ids.len() {
-                        values[id] = Some(if unknown {
-                            Value::Null
-                        } else {
-                            Value::Bool(matches!(tree.ast.nodes[id].kind, Kind::And(_)))
-                        });
-                    } else {
-                        tasks.extend([
-                            Task::BooleanAfter(id, index, unknown),
-                            Task::Visit(ids[index]),
-                        ]);
-                    }
-                }
-                Task::BooleanAfter(id, index, unknown) => {
-                    let ids = match &tree.ast.nodes[id].kind {
-                        Kind::And(ids) | Kind::Or(ids) => ids,
-                        _ => {
-                            return Err(EngineError::Storage(
-                                "Python boolean continuation lost node".into(),
-                            ));
-                        }
-                    };
-                    let b = node_value(&mut values, ids[index])?.boolean()?;
-                    let short = if matches!(tree.ast.nodes[id].kind, Kind::And(_)) {
-                        Some(false)
-                    } else {
-                        Some(true)
-                    };
-                    if b == short {
-                        values[id] = Some(Value::Bool(b.ok_or_else(|| {
-                            EngineError::Storage("Python short circuit lost bool".into())
-                        })?));
-                    } else {
-                        tasks.push(Task::BooleanNext(id, index + 1, unknown || b.is_none()));
-                    }
-                }
-                Task::Contains(id) => {
-                    let Kind::Contains {
-                        value,
-                        targets,
-                        mode,
-                    } = &tree.ast.nodes[id].kind
-                    else {
-                        return Err(EngineError::Storage(
-                            "Python contains continuation lost node".into(),
-                        ));
-                    };
-                    let array = container(
-                        node_value(&mut values, *value)?,
-                        is_schema_field(tree, *value),
-                        &mut checked,
-                    )?;
-                    if !matches!(array.atom()?, Atom::List(_)) {
-                        values[id] = Some(Value::Bool(false));
-                        continue;
-                    }
-                    if let Some(ids) = target_operands(tree, mode, *targets) {
-                        // 3.x 先求出整个目标列表再逐个查找：各元素的取值错误先于查找报出。
-                        // 这里只为报错先取一遍，查找时再逐个取，不收集成列表。
-                        for &child in ids {
-                            operand(target_operand(tree, child)?, row)?;
-                        }
-                        tasks.push(Task::ContainsFinish(id, array));
-                        continue;
-                    }
-                    tasks.extend([Task::ContainsFinish(id, array), Task::Visit(*targets)]);
-                }
-                Task::ContainsFinish(id, array) => {
-                    let Kind::Contains { targets, mode, .. } = &tree.ast.nodes[id].kind else {
-                        return Err(EngineError::Storage(
-                            "Python contains continuation lost node".into(),
-                        ));
-                    };
-                    // 目标：列表字面量的各元素（按节点逐个取值）、目标值本身，或目标列表的各元素。
-                    let (operands, target, count) = match target_operands(tree, mode, *targets) {
-                        Some(ids) => (ids, None, ids.len()),
-                        None => {
-                            let target = node_value(&mut values, *targets)?;
-                            let count = match target.atom()? {
-                                Atom::List(len) if mode != "any_one" => Some(len),
-                                _ => None,
-                            };
-                            (&[][..], Some((target, count.is_some())), count.unwrap_or(1))
-                        }
-                    };
-                    let Atom::List(len) = array.atom()? else {
-                        return Err(EngineError::Storage("Python contains lost array".into()));
-                    };
-                    let mut result = mode == "all";
-                    for k in 0..count {
-                        let item;
-                        let target = match &target {
-                            None => {
-                                let id = *operands.get(k).ok_or_else(|| {
-                                    EngineError::Storage("Python targets lost operand".into())
-                                })?;
-                                item = operand(target_operand(tree, id)?, row)?;
-                                &item
+                    Task::BooleanNext(id, index, unknown) => {
+                        let ids = match &tree.ast.nodes[id].kind {
+                            Kind::And(ids) | Kind::Or(ids) => ids,
+                            _ => {
+                                return Err(EngineError::Storage(
+                                    "Python boolean continuation lost node".into(),
+                                ));
                             }
-                            Some((list, true)) => {
-                                item = list.list_item(k)?.ok_or_else(|| {
-                                    EngineError::Storage("Python targets lost element".into())
-                                })?;
-                                &item
-                            }
-                            Some((target, false)) => target,
                         };
-                        let mut found = false;
-                        if let Value::JsonList(list) = array {
-                            // 顺序走一遍元素，不按下标逐个从头定位。
-                            for at in json::items(list, 0) {
-                                if json_item_equals(target, list, at)? {
-                                    found = true;
-                                    break;
-                                }
-                            }
+                        if index == ids.len() {
+                            values[id] = Some(if unknown {
+                                Value::Null
+                            } else {
+                                Value::Bool(matches!(tree.ast.nodes[id].kind, Kind::And(_)))
+                            });
                         } else {
-                            for i in 0..len {
-                                let item = array.list_item(i)?.ok_or_else(|| {
-                                    EngineError::Storage("Python contains lost element".into())
-                                })?;
-                                if equal(target, &item, true)? {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if mode == "all" && !found {
-                            result = false;
-                            break;
-                        }
-                        if mode != "all" && found {
-                            result = true;
-                            break;
+                            tasks.extend([
+                                Task::BooleanAfter(id, index, unknown),
+                                Task::Visit(ids[index]),
+                            ]);
                         }
                     }
-                    values[id] = Some(Value::Bool(result));
-                }
-                Task::Finish(id) => {
-                    values[id] = Some(match &tree.ast.nodes[id].kind {
-                        Kind::Cmp(op, a, b) => compare(
-                            &node_value(&mut values, *a)?,
-                            &node_value(&mut values, *b)?,
-                            Comparison::parse(op)?,
-                        )?
-                        .map_or(Value::Null, Value::Bool),
-                        Kind::Arith(op, a, b) => {
-                            let (a, b) =
-                                (node_value(&mut values, *a)?, node_value(&mut values, *b)?);
-                            arithmetic(op, &a, &b, &mut budget)?
-                        }
-                        Kind::Not(value) => node_value(&mut values, *value)?
-                            .boolean()?
-                            .map_or(Value::Null, |b| Value::Bool(!b)),
-                        Kind::IsNull { value, negate, .. } => Value::Bool(
-                            matches!(node_value(&mut values, *value)?.atom()?, Atom::Null)
-                                != *negate,
-                        ),
-                        Kind::Like { value, .. } => {
-                            match node_value(&mut values, *value)?.atom()? {
-                                Atom::Null => Value::Null,
-                                Atom::Text(text) => Value::Bool(
-                                    tree.patterns[id]
-                                        .as_ref()
-                                        .ok_or_else(|| {
-                                            EngineError::Storage(
-                                                "LIKE pattern was not prepared".into(),
-                                            )
-                                        })?
-                                        .matches(
-                                            text.units_in(&mut scratch.units),
-                                            true,
-                                            (&mut scratch.reachable, &mut scratch.next),
-                                        ),
-                                ),
-                                _ => Value::Bool(false),
+                    Task::BooleanAfter(id, index, unknown) => {
+                        let ids = match &tree.ast.nodes[id].kind {
+                            Kind::And(ids) | Kind::Or(ids) => ids,
+                            _ => {
+                                return Err(EngineError::Storage(
+                                    "Python boolean continuation lost node".into(),
+                                ));
                             }
+                        };
+                        let b = node_value(&mut values, ids[index])?.boolean()?;
+                        let short = if matches!(tree.ast.nodes[id].kind, Kind::And(_)) {
+                            Some(false)
+                        } else {
+                            Some(true)
+                        };
+                        if b == short {
+                            values[id] = Some(Value::Bool(b.ok_or_else(|| {
+                                EngineError::Storage("Python short circuit lost bool".into())
+                            })?));
+                        } else {
+                            tasks.push(Task::BooleanNext(id, index + 1, unknown || b.is_none()));
                         }
-                        Kind::TextMatch { field, .. } => {
-                            let query = tree.text_queries[id].as_ref().ok_or_else(|| {
-                                EngineError::Storage("text_match lost its query".into())
-                            })?;
-                            // 3.x 只对 str 分词；NULL 和其他类型都是 False，不是未知。
-                            let value = node_value(&mut values, *field)?;
-                            Value::Bool(match value.atom()? {
-                                Atom::Text(text) => query
-                                    .matches(text.units_in(&mut scratch.units), &mut scratch.token),
-                                _ => false,
-                            })
-                        }
-                        Kind::Geometry { field, .. } => {
-                            let test = tree.geometries[id].as_ref().ok_or_else(|| {
-                                EngineError::Storage("geometry predicate lost its literal".into())
-                            })?;
-                            // 3.x：NULL 是 False 而不是未知；值不是合法 WKT 时谓词内部的异常也当作 False。
-                            let value = node_value(&mut values, *field)?;
-                            Value::Bool(match value.atom()? {
-                                Atom::Text(text) => text
-                                    .as_str()
-                                    .is_some_and(|text| test.matches(&text, &mut scratch.points)),
-                                _ => false,
-                            })
-                        }
-                        Kind::Path { base, .. } => path(
-                            node_value(&mut values, *base)?,
-                            tree.paths[id].as_deref().ok_or_else(|| {
-                                EngineError::Storage("path steps were not prepared".into())
-                            })?,
-                            uses[id],
-                            is_schema_field(tree, *base),
+                    }
+                    Task::Contains(id) => {
+                        let Kind::Contains {
+                            value,
+                            targets,
+                            mode,
+                        } = &tree.ast.nodes[id].kind
+                        else {
+                            return Err(EngineError::Storage(
+                                "Python contains continuation lost node".into(),
+                            ));
+                        };
+                        let array = container(
+                            node_value(&mut values, *value)?,
+                            is_schema_field(tree, *value),
                             &mut checked,
-                        )?,
-                        Kind::Length(value) => {
-                            let value = container(
-                                node_value(&mut values, *value)?,
-                                is_schema_field(tree, *value),
-                                &mut checked,
-                            )?;
-                            unsigned(if let Atom::List(len) = value.atom()? {
-                                len as u64
-                            } else {
-                                0
-                            })
+                        )?;
+                        if !matches!(array.atom()?, Atom::List(_)) {
+                            values[id] = Some(Value::Bool(false));
+                            continue;
                         }
-                        Kind::In {
-                            field,
-                            list,
-                            negate,
-                        } => {
-                            let Kind::List(ids) = &tree.ast.nodes[*list].kind else {
-                                return Err(EngineError::Storage("bound IN node lost list".into()));
-                            };
-                            let literal = |id: &usize| match &tree.ast.nodes[*id].kind {
-                                Kind::Lit(l) => Some(l),
-                                _ => None,
-                            };
-                            if ids.iter().any(|id| literal(id).is_none()) {
-                                return Err(super::eval::unsupported());
+                        if let Some(ids) = target_operands(tree, mode, *targets) {
+                            // 3.x 先求出整个目标列表再逐个查找：各元素的取值错误先于查找报出。
+                            // 这里只为报错先取一遍，查找时再逐个取，不收集成列表。
+                            for &child in ids {
+                                operand(target_operand(tree, child)?, row)?;
                             }
-                            membership(
-                                &node_value(&mut values, *field)?,
-                                ids.iter().filter_map(literal),
-                            )?
-                            .map_or(Value::Null, |b| Value::Bool(b != *negate))
+                            tasks.push(Task::ContainsFinish(id, array));
+                            continue;
                         }
-                        _ => return Err(super::eval::unsupported()),
-                    });
+                        tasks.extend([Task::ContainsFinish(id, array), Task::Visit(*targets)]);
+                    }
+                    Task::ContainsFinish(id, array) => {
+                        let Kind::Contains { targets, mode, .. } = &tree.ast.nodes[id].kind else {
+                            return Err(EngineError::Storage(
+                                "Python contains continuation lost node".into(),
+                            ));
+                        };
+                        // 目标：列表字面量的各元素（按节点逐个取值）、目标值本身，或目标列表的各元素。
+                        let (operands, target, count) = match target_operands(tree, mode, *targets)
+                        {
+                            Some(ids) => (ids, None, ids.len()),
+                            None => {
+                                let target = node_value(&mut values, *targets)?;
+                                let count = match target.atom()? {
+                                    Atom::List(len) if mode != "any_one" => Some(len),
+                                    _ => None,
+                                };
+                                (&[][..], Some((target, count.is_some())), count.unwrap_or(1))
+                            }
+                        };
+                        let Atom::List(len) = array.atom()? else {
+                            return Err(EngineError::Storage("Python contains lost array".into()));
+                        };
+                        let mut result = mode == "all";
+                        for k in 0..count {
+                            let item;
+                            let target = match &target {
+                                None => {
+                                    let id = *operands.get(k).ok_or_else(|| {
+                                        EngineError::Storage("Python targets lost operand".into())
+                                    })?;
+                                    item = operand(target_operand(tree, id)?, row)?;
+                                    &item
+                                }
+                                Some((list, true)) => {
+                                    item = list.list_item(k)?.ok_or_else(|| {
+                                        EngineError::Storage("Python targets lost element".into())
+                                    })?;
+                                    &item
+                                }
+                                Some((target, false)) => target,
+                            };
+                            let mut found = false;
+                            if let Value::JsonList(list) = array {
+                                // 顺序走一遍元素，不按下标逐个从头定位。
+                                for at in json::items(list, 0) {
+                                    if json_item_equals(target, list, at)? {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for i in 0..len {
+                                    let item = array.list_item(i)?.ok_or_else(|| {
+                                        EngineError::Storage("Python contains lost element".into())
+                                    })?;
+                                    if equal(target, &item, true)? {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if mode == "all" && !found {
+                                result = false;
+                                break;
+                            }
+                            if mode != "all" && found {
+                                result = true;
+                                break;
+                            }
+                        }
+                        values[id] = Some(Value::Bool(result));
+                    }
+                    Task::Finish(id) => {
+                        values[id] = Some(match &tree.ast.nodes[id].kind {
+                            Kind::Cmp(op, a, b) => compare(
+                                &node_value(&mut values, *a)?,
+                                &node_value(&mut values, *b)?,
+                                Comparison::parse(op)?,
+                            )?
+                            .map_or(Value::Null, Value::Bool),
+                            Kind::Arith(op, a, b) => {
+                                let (a, b) =
+                                    (node_value(&mut values, *a)?, node_value(&mut values, *b)?);
+                                arithmetic(op, &a, &b, &mut budget)?
+                            }
+                            Kind::Not(value) => node_value(&mut values, *value)?
+                                .boolean()?
+                                .map_or(Value::Null, |b| Value::Bool(!b)),
+                            Kind::IsNull { value, negate, .. } => Value::Bool(
+                                matches!(node_value(&mut values, *value)?.atom()?, Atom::Null)
+                                    != *negate,
+                            ),
+                            Kind::Like { value, .. } => {
+                                match node_value(&mut values, *value)?.atom()? {
+                                    Atom::Null => Value::Null,
+                                    Atom::Text(text) => Value::Bool(
+                                        tree.patterns[id]
+                                            .as_ref()
+                                            .ok_or_else(|| {
+                                                EngineError::Storage(
+                                                    "LIKE pattern was not prepared".into(),
+                                                )
+                                            })?
+                                            .matches(
+                                                text.units_in(&mut scratch.units),
+                                                true,
+                                                (&mut scratch.reachable, &mut scratch.next),
+                                            ),
+                                    ),
+                                    _ => Value::Bool(false),
+                                }
+                            }
+                            Kind::TextMatch { field, .. } => {
+                                let query = tree.text_queries[id].as_ref().ok_or_else(|| {
+                                    EngineError::Storage("text_match lost its query".into())
+                                })?;
+                                // 3.x 只对 str 分词；NULL 和其他类型都是 False，不是未知。
+                                let value = node_value(&mut values, *field)?;
+                                Value::Bool(match value.atom()? {
+                                    Atom::Text(text) => query.matches(
+                                        text.units_in(&mut scratch.units),
+                                        &mut scratch.token,
+                                    ),
+                                    _ => false,
+                                })
+                            }
+                            Kind::Geometry { field, .. } => {
+                                let test = tree.geometries[id].as_ref().ok_or_else(|| {
+                                    EngineError::Storage(
+                                        "geometry predicate lost its literal".into(),
+                                    )
+                                })?;
+                                // 3.x：NULL 是 False 而不是未知；值不是合法 WKT 时谓词内部的异常也当作 False。
+                                let value = node_value(&mut values, *field)?;
+                                Value::Bool(match value.atom()? {
+                                    Atom::Text(text) => text.as_str().is_some_and(|text| {
+                                        test.matches(&text, &mut scratch.points)
+                                    }),
+                                    _ => false,
+                                })
+                            }
+                            Kind::Path { base, .. } => path(
+                                node_value(&mut values, *base)?,
+                                tree.paths[id].as_deref().ok_or_else(|| {
+                                    EngineError::Storage("path steps were not prepared".into())
+                                })?,
+                                uses[id],
+                                is_schema_field(tree, *base),
+                                &mut checked,
+                            )?,
+                            Kind::Length(value) => {
+                                let value = container(
+                                    node_value(&mut values, *value)?,
+                                    is_schema_field(tree, *value),
+                                    &mut checked,
+                                )?;
+                                unsigned(if let Atom::List(len) = value.atom()? {
+                                    len as u64
+                                } else {
+                                    0
+                                })
+                            }
+                            Kind::In {
+                                field,
+                                list,
+                                negate,
+                            } => {
+                                let Kind::List(ids) = &tree.ast.nodes[*list].kind else {
+                                    return Err(EngineError::Storage(
+                                        "bound IN node lost list".into(),
+                                    ));
+                                };
+                                let literal = |id: &usize| match &tree.ast.nodes[*id].kind {
+                                    Kind::Lit(l) => Some(l),
+                                    _ => None,
+                                };
+                                if ids.iter().any(|id| literal(id).is_none()) {
+                                    return Err(super::eval::unsupported());
+                                }
+                                membership(
+                                    &node_value(&mut values, *field)?,
+                                    ids.iter().filter_map(literal),
+                                )?
+                                .map_or(Value::Null, |b| Value::Bool(b != *negate))
+                            }
+                            _ => return Err(super::eval::unsupported()),
+                        });
+                    }
                 }
             }
+            match node_value(&mut values, root)?.boolean()? {
+                Some(false) => {
+                    matched = false;
+                    break;
+                }
+                Some(true) => {}
+                None => unknown = true,
+            }
         }
-        words[row_index / 64] |=
-            u64::from(node_value(&mut values, tree.ast.root)?.boolean()? == Some(true))
-                << (row_index % 64);
+        words[row_index / 64] |= u64::from(matched && !unknown) << (row_index % 64);
     }
     Ok(SourceBits::from_words(rows.len(), words))
 }

@@ -1422,6 +1422,18 @@ fn evaluate_bound(
     n: usize,
     live: &SourceBits,
 ) -> ColumnResult<SourceBits> {
+    evaluate_root(tree, tree.ast.root, base, keys, bound, n, live)
+}
+
+fn evaluate_root(
+    tree: &Tree,
+    root_id: usize,
+    base: &(impl ColumnSet + ?Sized),
+    keys: &std::collections::BTreeSet<&str>,
+    bound: &std::collections::BTreeMap<&str, Bound<'_>>,
+    n: usize,
+    live: &SourceBits,
+) -> ColumnResult<SourceBits> {
     let collision = |operand: &Operand| match operand {
         Operand::Dynamic(key) => tree
             .names
@@ -1432,7 +1444,7 @@ fn evaluate_bound(
             .any(|key| tree.names[*i] == format!("__meta__{key}")),
         _ => false,
     };
-    let mut work = vec![(tree.ast.root, false)];
+    let mut work = vec![(root_id, false)];
     let mut values: Vec<Option<Column<'_>>> = (0..tree.ast.nodes.len()).map(|_| None).collect();
     while let Some((id, finish)) = work.pop() {
         if !finish {
@@ -1602,7 +1614,7 @@ fn evaluate_bound(
         };
         values[id] = Some(column);
     }
-    let root = values[tree.ast.root]
+    let root = values[root_id]
         .as_ref()
         .ok_or_else(|| Failure::Fatal(EngineError::Storage("column route lost root".into())))?;
     matching(root, n)
@@ -1705,9 +1717,8 @@ fn referenced_columns(tree: &Tree) -> std::collections::BTreeSet<usize> {
         .collect()
 }
 
-/// 在一个块的原列上求值，只用于 [`Tree::chunk_local`] 的树：列式路线上每行的结果只取决于本行，与整源路径
-/// 在成功时逐行相同，也就不必按源的遍历顺序逐行复制列。任何错误都返回 None：报错的行序与文案取决于整源
-/// 的遍历顺序，调用方丢弃按块结果、回到整源路径重新求值。
+/// 在一个块的原列上求值，只用于 [`Tree::chunk_local`] 或 `RecordFilter` 的 `PythonEquiv` 树：
+/// 每行的结果只取决于本行，任何错误都返回 None，由调用方回到整源 / Python 路径。
 pub(super) fn evaluate_chunk(
     tree: &Tree,
     columns: &[ColumnData],
@@ -1716,6 +1727,48 @@ pub(super) fn evaluate_chunk(
     let mut mask = evaluate(tree, columns, &[], live.len, live).ok()?;
     mask.intersect(live);
     Some(mask)
+}
+
+/// 0050 支柱 3：按块对满足 `PythonEquiv` 白名单的根合取项子集 `conjuncts` 做列式预筛。
+/// 若 `nullable_in_cols` 中任一列在本块存在 null（`validity().is_some()`），或任一合取项遇到内核错误
+/// （如 `int64 > 2^53` 与浮点比较），均返回 `None` 放弃本源预筛并回落完整 Python 表达式。
+pub(super) fn evaluate_conjuncts(
+    tree: &Tree,
+    conjuncts: &[usize],
+    nullable_in_cols: &[usize],
+    columns: &[ColumnData],
+    live: &SourceBits,
+) -> Option<SourceBits> {
+    if !live.any_live() {
+        return Some(live.clone());
+    }
+    if nullable_in_cols
+        .iter()
+        .any(|&col| columns[col].validity().is_some())
+    {
+        return None;
+    }
+    let empty_keys = std::collections::BTreeSet::new();
+    let empty_bound = std::collections::BTreeMap::new();
+    let mut cur = live.clone();
+    for &root_id in conjuncts {
+        let mut mask = evaluate_root(
+            tree,
+            root_id,
+            columns,
+            &empty_keys,
+            &empty_bound,
+            live.len,
+            &cur,
+        )
+        .ok()?;
+        mask.intersect(&cur);
+        cur = mask;
+        if !cur.any_live() {
+            break;
+        }
+    }
+    Some(cur)
 }
 
 #[cfg(test)]

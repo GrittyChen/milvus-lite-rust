@@ -966,6 +966,7 @@ fn evaluate_bound<'a>(
         let one = Predicate {
             terms: vec![term],
             pk_in: None,
+            s1_error_free: false,
             field_names: None,
             tree: None,
         };
