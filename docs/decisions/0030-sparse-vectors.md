@@ -51,7 +51,7 @@
 
 - 稀疏检索与稠密检索共用候选窗口（`effective_top_k`），接入现有的后半段（range、boost、分组、offset）和 HybridSearch 的 `rank_route`。
 - 已提交的块（segment）：每个块缓存一份倒排，维度映射到 `(行, f32)` 列表，构建时规范化全部物理行。有效位在打分时应用，过滤沿用 `filtered_chunks_compiled` 按数据源选择路线。
-- MemTable：活跃代和冻结代合在一起，算一个数据源。新增一个强制走 Python 逐行求值的入口（`Tree::compile` 加 `python::evaluate_tree`，`DynamicRow` 带 `meta`），不改 boost 用的 `RowFilter`。处理顺序为解码、过滤、规范化，与 3.x 相同。
+- MemTable：活跃代和冻结代合在一起，算一个数据源。0030 初版每次检索临时构建，并新增了强制走 Python 逐行求值的入口（`Tree::compile` 加 `python::evaluate_tree`，`DynamicRow` 带 `meta`），不改 boost 用的 `RowFilter`。[0048](0048-memtable-sparse-cache.md) 起改为按块缓存倒排（沿用 `ChunkData` 槽位，只收录建立时的全局存活行，有效位与分段并行的逐行过滤在打分时应用），并把含稀疏字段集合的尾合并上限收紧到 `CHUNK_ROWS`；原路线（解码、过滤、规范化、整体建倒排）保留为出错、子集不满足或负 `top_k` 时的回退，对外语义与 3.x 逐位一致。
 - 排序：键为（f32 分数降序，数据源先后，f64 分数降序，首个命中的查询维度序号，源内行位次），即 3.x 源内 `heapq.nlargest` 按 double 取前 k、并列保持 dict 插入顺序，再跨源按 float32 稳定排序。查询维度按查询给出的顺序遍历、不排序（pymilvus 发出的查询已排序，原始 RPC 可以不排序）。稠密路径的序号固定为 0，double 层取同一个 f32 值，所以现有稠密次序不变。
 - 打分的计算任务是「一个数据源上的一段查询」，查询按计算池的线程数分段：只有一个 segment 时多条查询也能并行。每条查询仍在同一数据源上按同样的次序累加，结果与不分段时逐位相同。工作区每行 12 字节（double 分数与首个命中序号），每个任务一份、算完即释放。
 - 错误：按 3.x 的处理次序报出第一个错误：调参项 → 查询 → 过滤编译 → 逐个 segment（建倒排 → 过滤求值）→ MemTable（解码 → 过滤 → 规范化）。缺失的倒排先在计算池上并行构建，错误留到按次序遍历时再报。
