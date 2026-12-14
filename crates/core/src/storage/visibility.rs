@@ -79,6 +79,16 @@ impl SourceBits {
         self.bits.iter().any(|word| *word != 0)
     }
 
+    /// 全部有效位是否均为 1；空位图返回 `true`。尾部填充位由构造与写路径保证为零。
+    pub(crate) fn all_live(&self) -> bool {
+        let full = self.len / 64;
+        if !self.bits[..full].iter().all(|&word| word == u64::MAX) {
+            return false;
+        }
+        let rem = self.len % 64;
+        rem == 0 || self.bits[full] == (1_u64 << rem) - 1
+    }
+
     pub(crate) fn count_live(&self) -> usize {
         self.bits
             .iter()
@@ -1288,5 +1298,41 @@ mod tests {
         let noisy = SourceBits::from_words(len, vec![u64::MAX, u64::MAX, u64::MAX]);
         assert!(sup.is_subset_of(&noisy));
         assert!(noisy.is_subset_of(&SourceBits::from_live(&vec![true; len])));
+    }
+
+    #[test]
+    fn source_bits_all_live_handles_empty_word_boundaries_and_single_cleared_bits() {
+        // 空位图视为全存活。
+        assert!(SourceBits::new(0).all_live());
+        assert!(SourceBits::from_live(&[]).all_live());
+
+        // 覆盖非 64 倍数、恰好 64 倍数与多字长度：全 1 为真，任意位置（首/中/字边界/尾）清零均为假。
+        for len in [1, 2, 63, 64, 65, 127, 128, 129, 130] {
+            let full = SourceBits::from_live(&vec![true; len]);
+            assert!(full.all_live(), "len={len} full should be all_live");
+            assert!(
+                !SourceBits::new(len).all_live(),
+                "len={len} empty bits should not be all_live"
+            );
+
+            // from_words 带尾部脏填充位会被清零，all_live 仍为真。
+            let noisy = SourceBits::from_words(len, vec![u64::MAX; len.div_ceil(64)]);
+            assert!(noisy.all_live(), "len={len} noisy full should be all_live");
+
+            let mut positions = vec![0, len / 2, len - 1];
+            for boundary in [63, 64, 127, 128] {
+                if boundary < len {
+                    positions.push(boundary);
+                }
+            }
+            for pos in positions {
+                let mut bits = full.clone();
+                bits.set(pos, false);
+                assert!(
+                    !bits.all_live(),
+                    "len={len} clearing bit {pos} must make all_live false"
+                );
+            }
+        }
     }
 }

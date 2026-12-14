@@ -9,6 +9,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 #[cfg(test)]
+mod bm25_batch_tests;
+#[cfg(test)]
 mod chunk_layout_tests;
 #[cfg(test)]
 mod filter_parallel_tests;
@@ -987,6 +989,59 @@ impl ReadSnapshot {
         filter_grain: FilterGrain,
         force_memtable_fallback: bool,
     ) -> Result<Vec<TopK>> {
+        self.rank_sparse_inner(
+            req,
+            compute,
+            field_pos,
+            expr,
+            timezone,
+            take,
+            filter_grain,
+            force_memtable_fallback,
+            false,
+        )
+    }
+
+    /// 仅测试对拍基准使用：禁用 0049 精确剪枝与共享阈值，走原路线 TAAT。
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn rank_sparse_taat_reference(
+        &self,
+        req: &SearchRequest,
+        compute: &Compute,
+        field_pos: usize,
+        expr: &str,
+        timezone: &crate::timezone::TimezoneSource<'_>,
+        take: usize,
+        filter_grain: FilterGrain,
+        force_memtable_fallback: bool,
+    ) -> Result<Vec<TopK>> {
+        self.rank_sparse_inner(
+            req,
+            compute,
+            field_pos,
+            expr,
+            timezone,
+            take,
+            filter_grain,
+            force_memtable_fallback,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rank_sparse_inner(
+        &self,
+        req: &SearchRequest,
+        compute: &Compute,
+        field_pos: usize,
+        expr: &str,
+        timezone: &crate::timezone::TimezoneSource<'_>,
+        take: usize,
+        filter_grain: FilterGrain,
+        force_memtable_fallback: bool,
+        force_taat: bool,
+    ) -> Result<Vec<TopK>> {
         use crate::data::sparse;
         use crate::sparse_index::{self, Postings};
         let field = &self.schema.fields[field_pos];
@@ -1219,20 +1274,9 @@ impl ReadSnapshot {
             };
 
         let mut tops: Vec<TopK> = queries.iter().map(|_| TopK::new(metric, take)).collect();
-        if take == 0 {
+        if take == 0 || queries.is_empty() {
             return Ok(tops);
         }
-        // BM25 的数据源统计与每条查询各词的 IDF；`source` 是下标。
-        let mut stats: Vec<(sparse_index::Bm25Source, Vec<Vec<Option<f32>>>)> = Vec::new();
-        let mut source_stats = |blocks: &[&Postings]| -> Option<Option<usize>> {
-            let Some((_, (k1, b))) = bm25 else {
-                return Some(None);
-            };
-            let source = sparse_index::Bm25Source::new(blocks, k1, b)?;
-            let idf = queries.iter().map(|q| source.idf(blocks, q)).collect();
-            stats.push((source, idf));
-            Some(Some(stats.len() - 1))
-        };
         #[derive(Clone, Copy)]
         enum Unit<'a> {
             /// 已提交块或 MemTable 缓存块：按块内物理行号打分，数据源名次由 `rank` 给出。
@@ -1240,6 +1284,8 @@ impl ReadSnapshot {
                 chunk: usize,
                 rank: usize,
                 built: &'a Postings,
+                /// 倒排中收录的行是否全部在当前快照（含过滤）中存活，可免逐行位图查找。
+                all_live: bool,
             },
             /// MemTable 原路线：整体临时倒排，由 `locations` 映射回块与行号。
             MemoryFallback {
@@ -1248,70 +1294,311 @@ impl ReadSnapshot {
                 built: &'a Postings,
             },
         }
-        // 一个计算任务是一个数据源上的一段查询：只有一个 segment 时，多条查询也能分到各个线程。
-        // 每条查询仍在同一数据源上按同样的次序打分，结果与不分段时逐位相同。
-        struct ScoreLeaf<'a> {
-            unit: Unit<'a>,
-            /// BM25 时为数据源统计的下标。
-            source: Option<usize>,
-            queries: std::ops::Range<usize>,
-            tops: Vec<TopK>,
-        }
-        let mut units: Vec<(Unit, Option<usize>)> = Vec::new();
-        for range in &segments {
-            // 3.x 跳过没有有效行的 segment；有的话，统计包含这个 segment 的全部块。
-            if !range.clone().any(|i| chunks[i].live.any_live()) {
-                continue;
+        impl<'a> Unit<'a> {
+            fn built(&self) -> &'a Postings {
+                match *self {
+                    Self::Block { built, .. } | Self::MemoryFallback { built, .. } => built,
+                }
             }
-            let blocks: Vec<&Postings> = range
-                .clone()
-                .filter_map(|i| postings[i].as_deref())
-                .collect();
-            let Some(source) = source_stats(&blocks) else {
-                continue;
+        }
+
+        // 测试对拍基准路线：完整保留原 TAAT 逻辑（不走 0049 预解析、MaxScore 与共享阈值）。
+        #[cfg(test)]
+        if force_taat {
+            let mut stats: Vec<(sparse_index::Bm25Source, Vec<Vec<Option<f32>>>)> = Vec::new();
+            let mut source_stats = |blocks: &[&Postings]| -> Option<Option<usize>> {
+                let Some((_, (k1, b))) = bm25 else {
+                    return Some(None);
+                };
+                let source = sparse_index::Bm25Source::new(blocks, k1, b)?;
+                let idf = queries.iter().map(|q| source.idf(blocks, q)).collect();
+                stats.push((source, idf));
+                Some(Some(stats.len() - 1))
             };
-            for i in range.clone() {
-                if let Some(built) = &postings[i]
-                    && chunks[i].live.any_live()
+            struct RefLeaf<'a> {
+                unit: Unit<'a>,
+                source: Option<usize>,
+                queries: std::ops::Range<usize>,
+                tops: Vec<TopK>,
+            }
+            let mut units: Vec<(Unit, Option<usize>)> = Vec::new();
+            for range in &segments {
+                if !range.clone().any(|i| chunks[i].live.any_live()) {
+                    continue;
+                }
+                let blocks: Vec<&Postings> = range
+                    .clone()
+                    .filter_map(|i| postings[i].as_deref())
+                    .collect();
+                let Some(source) = source_stats(&blocks) else {
+                    continue;
+                };
+                for i in range.clone() {
+                    if let Some(built) = &postings[i]
+                        && chunks[i].live.any_live()
+                    {
+                        units.push((
+                            Unit::Block {
+                                chunk: i,
+                                rank: chunks[i].source_rank,
+                                built,
+                                all_live: false,
+                            },
+                            source,
+                        ));
+                    }
+                }
+            }
+            if let Some((rank, locations, built)) = &memory_fallback {
+                if !locations.is_empty()
+                    && let Some(source) = source_stats(&[built])
                 {
                     units.push((
-                        Unit::Block {
-                            chunk: i,
-                            rank: chunks[i].source_rank,
+                        Unit::MemoryFallback {
+                            rank: *rank,
+                            locations,
                             built,
                         },
                         source,
                     ));
                 }
+            } else if !mem_active.is_empty() {
+                let mem_rank = chunks[memtable[0].start].source_rank;
+                let live_mem: Vec<(usize, &Postings)> = mem_active
+                    .iter()
+                    .filter_map(|&i| {
+                        chunks[i]
+                            .live
+                            .any_live()
+                            .then(|| postings[i].as_deref().map(|built| (i, built)))
+                            .flatten()
+                    })
+                    .collect();
+                if !live_mem.is_empty() {
+                    let source = if let Some((_, (k1, b))) = bm25 {
+                        let n: usize = live_mem
+                            .iter()
+                            .map(|&(i, _)| chunks[i].live.count_live())
+                            .sum();
+                        let total: f64 = live_mem
+                            .iter()
+                            .map(|&(i, built)| built.bm25_masked_total(&chunks[i].live))
+                            .sum();
+                        match sparse_index::Bm25Source::from_totals(n, total, k1, b) {
+                            Some(source) => {
+                                let idf = memtable_bm25_idf(
+                                    &source, &live_mem, &chunks, &queries, compute,
+                                );
+                                stats.push((source, idf));
+                                Some(Some(stats.len() - 1))
+                            }
+                            None => None,
+                        }
+                    } else {
+                        Some(None)
+                    };
+                    if let Some(source) = source {
+                        for (i, built) in live_mem {
+                            units.push((
+                                Unit::Block {
+                                    chunk: i,
+                                    rank: mem_rank,
+                                    built,
+                                    all_live: false,
+                                },
+                                source,
+                            ));
+                        }
+                    }
+                }
             }
+            let per_leaf = queries.len().div_ceil(compute.threads().max(1)).max(1);
+            let mut leaves: Vec<RefLeaf> = Vec::new();
+            for (unit, source) in units {
+                for start in (0..queries.len()).step_by(per_leaf) {
+                    leaves.push(RefLeaf {
+                        unit,
+                        source,
+                        queries: start..(start + per_leaf).min(queries.len()),
+                        tops: Vec::new(),
+                    });
+                }
+            }
+            let chunks_ref = &chunks;
+            let stats_ref = &stats;
+            compute.for_each(&mut leaves, |leaf| {
+                leaf.tops = leaf
+                    .queries
+                    .clone()
+                    .map(|_| TopK::new(metric, take))
+                    .collect();
+                let rows = match &leaf.unit {
+                    Unit::Block { chunk, .. } => chunks_ref[*chunk].live.len,
+                    Unit::MemoryFallback { locations, .. } => locations.len(),
+                };
+                let mut scratch = sparse_index::Scratch::with_rows(rows);
+                for (q, top) in leaf.queries.clone().zip(leaf.tops.iter_mut()) {
+                    let source = leaf.source.map(|source| {
+                        let (source, idf) = &stats_ref[source];
+                        (source, idf[q].as_slice())
+                    });
+                    match &leaf.unit {
+                        Unit::Block {
+                            chunk, rank, built, ..
+                        } => {
+                            let i = *chunk;
+                            let rank = *rank;
+                            let chunk = &chunks_ref[i];
+                            score_sparse_unit(
+                                built,
+                                &queries[q],
+                                source,
+                                |row| chunk.live.get(row as usize),
+                                |row| {
+                                    let row = row as usize;
+                                    let order = row_order(chunk, row);
+                                    (
+                                        rank,
+                                        RowRef {
+                                            order,
+                                            chunk: i,
+                                            row,
+                                        },
+                                    )
+                                },
+                                &mut scratch,
+                                top,
+                            );
+                        }
+                        Unit::MemoryFallback {
+                            rank,
+                            locations,
+                            built,
+                        } => score_sparse_unit(
+                            built,
+                            &queries[q],
+                            source,
+                            |_| true,
+                            |index| {
+                                let (i, row) = locations[index as usize];
+                                let order = row_order(&chunks_ref[i], row);
+                                (
+                                    *rank,
+                                    RowRef {
+                                        order,
+                                        chunk: i,
+                                        row,
+                                    },
+                                )
+                            },
+                            &mut scratch,
+                            top,
+                        ),
+                    }
+                }
+                leaf.tops.iter_mut().for_each(TopK::shrink);
+            });
+            for leaf in leaves {
+                for (top, part) in tops[leaf.queries].iter_mut().zip(leaf.tops) {
+                    top.absorb(part);
+                }
+            }
+            return Ok(tops);
         }
-        if let Some((rank, locations, built)) = &memory_fallback {
-            if !locations.is_empty()
-                && let Some(source) = source_stats(&[built])
-            {
-                units.push((
-                    Unit::MemoryFallback {
-                        rank: *rank,
-                        locations,
-                        built,
-                    },
-                    source,
-                ));
+        #[cfg(not(test))]
+        let _ = force_taat;
+
+        // BM25 路径（0049）：唯一维度预解析、去重并行 IDF、块级上界排序、防长尾工作量切分、
+        // 组 0 热阈值种子与共享单调原子阈值。
+        if let Some((_, (k1, b))) = bm25 {
+            struct Bm25Unit<'a> {
+                unit: Unit<'a>,
+                source: usize,
             }
-        } else if !mem_active.is_empty() {
-            let mem_rank = chunks[memtable[0].start].source_rank;
-            let live_mem: Vec<(usize, &Postings)> = mem_active
-                .iter()
-                .filter_map(|&i| {
-                    chunks[i]
-                        .live
-                        .any_live()
-                        .then(|| postings[i].as_deref().map(|built| (i, built)))
-                        .flatten()
-                })
-                .collect();
-            if !live_mem.is_empty() {
-                let source = if let Some((_, (k1, b))) = bm25 {
+            enum Bm25SourceKind<'a> {
+                Segment {
+                    unit_range: std::ops::Range<usize>,
+                    /// 同 segment 内因过滤/删除全死的块，仍须计入 segment df 以对齐 3.x。
+                    dead_blocks: Vec<&'a Postings>,
+                },
+                MemtableCached {
+                    unit_range: std::ops::Range<usize>,
+                },
+            }
+            let mut bm25_sources: Vec<sparse_index::Bm25Source> = Vec::new();
+            let mut source_kinds: Vec<Bm25SourceKind<'_>> = Vec::new();
+            let mut units: Vec<Bm25Unit<'_>> = Vec::new();
+
+            for range in &segments {
+                if !range.clone().any(|i| chunks[i].live.any_live()) {
+                    continue;
+                }
+                let blocks: Vec<&Postings> = range
+                    .clone()
+                    .filter_map(|i| postings[i].as_deref())
+                    .collect();
+                let Some(source) = sparse_index::Bm25Source::new(&blocks, k1, b) else {
+                    continue;
+                };
+                let si = bm25_sources.len();
+                bm25_sources.push(source);
+                let live_start = units.len();
+                let mut dead_blocks = Vec::new();
+                for i in range.clone() {
+                    if let Some(built) = postings[i].as_deref() {
+                        if chunks[i].live.any_live() {
+                            units.push(Bm25Unit {
+                                unit: Unit::Block {
+                                    chunk: i,
+                                    rank: chunks[i].source_rank,
+                                    built,
+                                    all_live: chunks[i].live.all_live(),
+                                },
+                                source: si,
+                            });
+                        } else {
+                            dead_blocks.push(built);
+                        }
+                    }
+                }
+                source_kinds.push(Bm25SourceKind::Segment {
+                    unit_range: live_start..units.len(),
+                    dead_blocks,
+                });
+            }
+            if let Some((rank, locations, built)) = &memory_fallback {
+                if !locations.is_empty()
+                    && let Some(source) = sparse_index::Bm25Source::new(&[built], k1, b)
+                {
+                    let si = bm25_sources.len();
+                    bm25_sources.push(source);
+                    let start = units.len();
+                    units.push(Bm25Unit {
+                        unit: Unit::MemoryFallback {
+                            rank: *rank,
+                            locations,
+                            built,
+                        },
+                        source: si,
+                    });
+                    source_kinds.push(Bm25SourceKind::Segment {
+                        unit_range: start..units.len(),
+                        dead_blocks: Vec::new(),
+                    });
+                }
+            } else if !mem_active.is_empty() {
+                let mem_rank = chunks[memtable[0].start].source_rank;
+                let live_mem: Vec<(usize, &Postings)> = mem_active
+                    .iter()
+                    .filter_map(|&i| {
+                        chunks[i]
+                            .live
+                            .any_live()
+                            .then(|| postings[i].as_deref().map(|built| (i, built)))
+                            .flatten()
+                    })
+                    .collect();
+                if !live_mem.is_empty() {
                     let n: usize = live_mem
                         .iter()
                         .map(|&(i, _)| chunks[i].live.count_live())
@@ -1320,46 +1607,578 @@ impl ReadSnapshot {
                         .iter()
                         .map(|&(i, built)| built.bm25_masked_total(&chunks[i].live))
                         .sum();
-                    match sparse_index::Bm25Source::from_totals(n, total, k1, b) {
-                        Some(source) => {
-                            let idf =
-                                memtable_bm25_idf(&source, &live_mem, &chunks, &queries, compute);
-                            stats.push((source, idf));
-                            Some(Some(stats.len() - 1))
+                    if let Some(source) = sparse_index::Bm25Source::from_totals(n, total, k1, b) {
+                        let si = bm25_sources.len();
+                        bm25_sources.push(source);
+                        let start = units.len();
+                        for (i, built) in live_mem {
+                            let all_live = chunks[i].live.all_live()
+                                || built.included() == Some(&chunks[i].live);
+                            units.push(Bm25Unit {
+                                unit: Unit::Block {
+                                    chunk: i,
+                                    rank: mem_rank,
+                                    built,
+                                    all_live,
+                                },
+                                source: si,
+                            });
                         }
-                        None => None,
-                    }
-                } else {
-                    Some(None)
-                };
-                if let Some(source) = source {
-                    for (i, built) in live_mem {
-                        units.push((
-                            Unit::Block {
-                                chunk: i,
-                                rank: mem_rank,
-                                built,
-                            },
-                            source,
-                        ));
+                        source_kinds.push(Bm25SourceKind::MemtableCached {
+                            unit_range: start..units.len(),
+                        });
                     }
                 }
             }
+            if units.is_empty() {
+                return Ok(tops);
+            }
+
+            // 1. 去重查询词项。
+            let mut unique_dims: Vec<u32> = Vec::new();
+            let mut dim_to_unique: HashMap<u32, usize> = HashMap::new();
+            let q_unique_idx: Vec<Vec<usize>> = queries
+                .iter()
+                .map(|q| {
+                    q.iter()
+                        .map(|&(dim, _)| {
+                            *dim_to_unique.entry(dim).or_insert_with(|| {
+                                let id = unique_dims.len();
+                                unique_dims.push(dim);
+                                id
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            if unique_dims.is_empty() {
+                return Ok(tops);
+            }
+
+            // 2. 一次性预解析每个打分单元上所有唯一维度的倒排槽位。
+            let threads = compute.threads().max(1);
+            let n_units = units.len();
+            let n_unique = unique_dims.len();
+            let mut unit_lists: Vec<Vec<u32>> = vec![Vec::new(); n_units];
+            if n_units > 1 && n_units.saturating_mul(n_unique) >= 256 && threads > 1 {
+                let mut tasks: Vec<(usize, Vec<u32>)> =
+                    (0..n_units).map(|ui| (ui, Vec::new())).collect();
+                let units_ref = &units;
+                let unique_ref = &unique_dims;
+                compute.for_each(&mut tasks, |(ui, out)| {
+                    let built = units_ref[*ui].unit.built();
+                    *out = unique_ref.iter().map(|&dim| built.find(dim)).collect();
+                });
+                for (ui, list) in tasks {
+                    unit_lists[ui] = list;
+                }
+            } else {
+                for (ui, u) in units.iter().enumerate() {
+                    let built = u.unit.built();
+                    unit_lists[ui] = unique_dims.iter().map(|&dim| built.find(dim)).collect();
+                }
+            }
+
+            // 3. 复用 `unit_lists` 计算各 BM25 数据源的去重 IDF。
+            let mut source_unique_idf: Vec<Vec<Option<f32>>> =
+                Vec::with_capacity(bm25_sources.len());
+            for (source, kind) in bm25_sources.iter().zip(&source_kinds) {
+                match kind {
+                    Bm25SourceKind::Segment {
+                        unit_range,
+                        dead_blocks,
+                    } => {
+                        let mut dfs = vec![0usize; n_unique];
+                        for ui in unit_range.clone() {
+                            let built = units[ui].unit.built();
+                            let lists = &unit_lists[ui];
+                            for (d, &idx) in lists.iter().enumerate() {
+                                dfs[d] += built.list_len_by_index(idx);
+                            }
+                        }
+                        if !dead_blocks.is_empty() {
+                            if n_unique > 1
+                                && n_unique.saturating_mul(dead_blocks.len()) >= 256
+                                && threads > 1
+                            {
+                                let mut dead_dfs: Vec<(usize, usize)> =
+                                    (0..n_unique).map(|d| (d, 0)).collect();
+                                let unique_ref = &unique_dims;
+                                compute.for_each(&mut dead_dfs, |(d, df)| {
+                                    let dim = unique_ref[*d];
+                                    *df = dead_blocks.iter().map(|b| b.term_df(dim, None)).sum();
+                                });
+                                for (d, df) in dead_dfs {
+                                    dfs[d] += df;
+                                }
+                            } else {
+                                for (d, &dim) in unique_dims.iter().enumerate() {
+                                    dfs[d] += dead_blocks
+                                        .iter()
+                                        .map(|b| b.term_df(dim, None))
+                                        .sum::<usize>();
+                                }
+                            }
+                        }
+                        source_unique_idf
+                            .push(dfs.into_iter().map(|df| source.idf_from_df(df)).collect());
+                    }
+                    Bm25SourceKind::MemtableCached { unit_range } => {
+                        let masks: Vec<(usize, Option<&SourceBits>)> = unit_range
+                            .clone()
+                            .map(|ui| {
+                                let filter = match units[ui].unit {
+                                    Unit::Block {
+                                        chunk,
+                                        all_live: false,
+                                        ..
+                                    } => Some(&chunks[chunk].live),
+                                    _ => None,
+                                };
+                                (ui, filter)
+                            })
+                            .collect();
+                        let mut term_dfs: Vec<(usize, usize)> =
+                            (0..n_unique).map(|d| (d, 0)).collect();
+                        if n_unique > 1 && threads > 1 {
+                            let units_ref = &units;
+                            let lists_ref = &unit_lists;
+                            compute.for_each(&mut term_dfs, |(d, df)| {
+                                let d = *d;
+                                *df = masks
+                                    .iter()
+                                    .map(|&(ui, mask)| {
+                                        units_ref[ui]
+                                            .unit
+                                            .built()
+                                            .term_df_by_index(lists_ref[ui][d], mask)
+                                    })
+                                    .sum();
+                            });
+                        } else {
+                            for (d, df) in &mut term_dfs {
+                                let d = *d;
+                                *df = masks
+                                    .iter()
+                                    .map(|&(ui, mask)| {
+                                        units[ui]
+                                            .unit
+                                            .built()
+                                            .term_df_by_index(unit_lists[ui][d], mask)
+                                    })
+                                    .sum();
+                            }
+                        }
+                        source_unique_idf.push(
+                            term_dfs
+                                .into_iter()
+                                .map(|(_, df)| source.idf_from_df(df))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            let source_query_idf: Vec<Vec<Vec<Option<f32>>>> = source_unique_idf
+                .iter()
+                .map(|u_idf| {
+                    q_unique_idx
+                        .iter()
+                        .map(|q_idx| q_idx.iter().map(|&d| u_idf[d]).collect())
+                        .collect()
+                })
+                .collect();
+
+            // 4. 单遍计算每条查询各块的上界与工作量估计；全部上界已知时按上界降序排列。
+            type Bm25UnitUb = (usize, Option<f64>);
+            type Bm25Group = Vec<Bm25UnitUb>;
+            let nq = queries.len();
+            let mut q_units: Vec<Bm25Group> = Vec::with_capacity(nq);
+            let mut q_sorted: Vec<bool> = Vec::with_capacity(nq);
+            let mut q_est: Vec<usize> = Vec::with_capacity(nq);
+            let mut q_list_buf: Vec<u32> = Vec::new();
+            for q in 0..nq {
+                let mut ord: Bm25Group = Vec::with_capacity(n_units);
+                let mut est = 0usize;
+                let mut all_known = true;
+                for ui in 0..n_units {
+                    let si = units[ui].source;
+                    q_list_buf.clear();
+                    q_list_buf.extend(q_unique_idx[q].iter().map(|&d| unit_lists[ui][d]));
+                    let (ub, postings_cnt) = units[ui].unit.built().bm25_block_ub(
+                        &bm25_sources[si],
+                        &source_query_idf[si][q],
+                        &queries[q],
+                        &q_list_buf,
+                    );
+                    if postings_cnt == 0 {
+                        continue;
+                    }
+                    est = est.saturating_add(postings_cnt);
+                    if ub.is_none() {
+                        all_known = false;
+                    }
+                    ord.push((ui, ub));
+                }
+                if all_known && ord.len() > 1 {
+                    ord.sort_unstable_by(|a, b| {
+                        b.1.unwrap_or(0.0)
+                            .total_cmp(&a.1.unwrap_or(0.0))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                }
+                q_units.push(ord);
+                q_sorted.push(all_known);
+                q_est.push(est);
+            }
+
+            // 5. 防长尾工作量切分与组 0 单块热阈值布局。
+            let total_est: usize = q_est.iter().copied().fold(0usize, usize::saturating_add);
+            let target_leaves = (threads * 8).max(nq);
+            let mut q_groups: Vec<Vec<Bm25Group>> = Vec::with_capacity(nq);
+            let mut max_g = 0usize;
+            for q in 0..nq {
+                let ord = std::mem::take(&mut q_units[q]);
+                if ord.is_empty() {
+                    q_groups.push(Vec::new());
+                    continue;
+                }
+                let g_cnt = if threads == 1 || ord.len() <= 1 {
+                    1
+                } else {
+                    let max_groups_per_q = if nq == 1 {
+                        (threads * 2).min(ord.len())
+                    } else {
+                        threads.min(ord.len())
+                    };
+                    let est = q_est[q];
+                    let prop = if total_est > 0 {
+                        let num = (est as u128) * (target_leaves as u128);
+                        usize::try_from(num.div_ceil(total_est as u128)).unwrap_or(max_groups_per_q)
+                    } else {
+                        1
+                    };
+                    let min_g = if nq == 1 {
+                        max_groups_per_q
+                    } else if nq <= threads * 4
+                        && max_groups_per_q >= 2
+                        && est >= 16_384
+                        && ord.len() >= 8
+                    {
+                        (threads / 2).clamp(2, max_groups_per_q)
+                    } else {
+                        1
+                    };
+                    prop.max(min_g).clamp(1, max_groups_per_q)
+                };
+                let mut groups: Vec<Bm25Group> = (0..g_cnt).map(|_| Vec::new()).collect();
+                if g_cnt >= 2 && ord.len() > g_cnt {
+                    // 组 0 单独放 1 个最高上界块，其余块交错分入组 1..g_cnt（每组保持上界降序）。
+                    groups[0].push(ord[0]);
+                    let rem_groups = g_cnt - 1;
+                    for (pos, &item) in ord[1..].iter().enumerate() {
+                        groups[1 + (pos % rem_groups)].push(item);
+                    }
+                } else {
+                    for (pos, &item) in ord.iter().enumerate() {
+                        groups[pos % g_cnt].push(item);
+                    }
+                }
+                max_g = max_g.max(groups.len());
+                q_groups.push(groups);
+            }
+
+            // 6. 共享单调原子阈值、组 0 预热与组号外层并行执行。
+            use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+            let shared_thresholds: Vec<AtomicU32> = (0..nq).map(|_| AtomicU32::new(0)).collect();
+            let chunks_ref = &chunks;
+            let units_ref = &units;
+            let bm25_sources_ref = &bm25_sources;
+            let source_query_idf_ref = &source_query_idf;
+            let q_unique_idx_ref = &q_unique_idx;
+            let unit_lists_ref = &unit_lists;
+            let queries_ref = &queries;
+            let shared_ref = &shared_thresholds;
+
+            let run_bm25_group = |q: usize,
+                                  sorted: bool,
+                                  items: &[(usize, Option<f64>)],
+                                  scratch: &mut sparse_index::Scratch,
+                                  list_buf: &mut Vec<u32>,
+                                  top: &mut TopK| {
+                let query = &queries_ref[q];
+                let q_len = query.len();
+                let q_u = &q_unique_idx_ref[q];
+                let shared = &shared_ref[q];
+                let mut local_t = top.current_prune_threshold();
+                let mut shared_t = f32::from_bits(shared.load(AtomicOrdering::Relaxed));
+                let mut cur_t = local_t.max(shared_t);
+                for &(ui, ub_opt) in items {
+                    let fresh_shared = f32::from_bits(shared.load(AtomicOrdering::Relaxed));
+                    if fresh_shared > shared_t {
+                        shared_t = fresh_shared;
+                        if shared_t > cur_t {
+                            cur_t = shared_t;
+                        }
+                    }
+                    if let Some(ub) = ub_opt
+                        && sparse_index::upper_bound_below(ub, cur_t, q_len)
+                    {
+                        if sorted {
+                            break;
+                        }
+                        continue;
+                    }
+                    let u = &units_ref[ui];
+                    let si = u.source;
+                    let source = &bm25_sources_ref[si];
+                    let idf = &source_query_idf_ref[si][q];
+                    list_buf.clear();
+                    list_buf.extend(q_u.iter().map(|&d| unit_lists_ref[ui][d]));
+                    match u.unit {
+                        Unit::Block {
+                            chunk,
+                            rank,
+                            built,
+                            all_live,
+                        } => {
+                            let chunk_ref = &chunks_ref[chunk];
+                            sparse_index::score_bm25_fast(
+                                built,
+                                source,
+                                idf,
+                                query,
+                                list_buf,
+                                all_live,
+                                |row| chunk_ref.live.get(row as usize),
+                                cur_t,
+                                scratch,
+                                |row, score| {
+                                    let dist = -(score.exact as f32);
+                                    if top.push(dist, || {
+                                        let row_u = row as usize;
+                                        let order = row_order(chunk_ref, row_u);
+                                        RankedRow::sparse(
+                                            rank,
+                                            score,
+                                            RowRef {
+                                                order,
+                                                chunk,
+                                                row: row_u,
+                                            },
+                                        )
+                                    }) {
+                                        let next_local = top.tighten_prune_threshold(cur_t <= 0.0);
+                                        if next_local > local_t {
+                                            local_t = next_local;
+                                            if local_t > cur_t {
+                                                cur_t = local_t;
+                                                if cur_t > shared_t
+                                                    && cur_t > 0.0
+                                                    && cur_t.is_finite()
+                                                {
+                                                    let prev = f32::from_bits(shared.fetch_max(
+                                                        cur_t.to_bits(),
+                                                        AtomicOrdering::Relaxed,
+                                                    ));
+                                                    shared_t = cur_t.max(prev);
+                                                    if shared_t > cur_t {
+                                                        cur_t = shared_t;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cur_t
+                                },
+                            );
+                        }
+                        Unit::MemoryFallback {
+                            rank,
+                            locations,
+                            built,
+                        } => {
+                            sparse_index::score_bm25_fast(
+                                built,
+                                source,
+                                idf,
+                                query,
+                                list_buf,
+                                true,
+                                |_| true,
+                                cur_t,
+                                scratch,
+                                |index, score| {
+                                    let dist = -(score.exact as f32);
+                                    if top.push(dist, || {
+                                        let (chunk, row_u) = locations[index as usize];
+                                        let order = row_order(&chunks_ref[chunk], row_u);
+                                        RankedRow::sparse(
+                                            rank,
+                                            score,
+                                            RowRef {
+                                                order,
+                                                chunk,
+                                                row: row_u,
+                                            },
+                                        )
+                                    }) {
+                                        let next_local = top.tighten_prune_threshold(cur_t <= 0.0);
+                                        if next_local > local_t {
+                                            local_t = next_local;
+                                            if local_t > cur_t {
+                                                cur_t = local_t;
+                                                if cur_t > shared_t
+                                                    && cur_t > 0.0
+                                                    && cur_t.is_finite()
+                                                {
+                                                    let prev = f32::from_bits(shared.fetch_max(
+                                                        cur_t.to_bits(),
+                                                        AtomicOrdering::Relaxed,
+                                                    ));
+                                                    shared_t = cur_t.max(prev);
+                                                    if shared_t > cur_t {
+                                                        cur_t = shared_t;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cur_t
+                                },
+                            );
+                        }
+                    }
+                }
+                top.shrink();
+                let final_local = top.current_prune_threshold();
+                if final_local > shared_t && final_local > 0.0 && final_local.is_finite() {
+                    shared.fetch_max(final_local.to_bits(), AtomicOrdering::Relaxed);
+                }
+            };
+
+            let mut seed_done = vec![false; nq];
+            if nq <= 2 && n_units >= 4 && threads > 1 {
+                let mut seed_scratch = sparse_index::Scratch::default();
+                let mut seed_list_buf = Vec::new();
+                for q in 0..nq {
+                    if q_groups[q].len() >= 2 && q_groups[q][0].len() == 1 {
+                        let items = std::mem::take(&mut q_groups[q][0]);
+                        run_bm25_group(
+                            q,
+                            q_sorted[q],
+                            &items,
+                            &mut seed_scratch,
+                            &mut seed_list_buf,
+                            &mut tops[q],
+                        );
+                        seed_done[q] = true;
+                    }
+                }
+            }
+
+            struct Bm25Leaf {
+                q: usize,
+                items: Vec<(usize, Option<f64>)>,
+                top: TopK,
+            }
+            let mut leaves: Vec<Bm25Leaf> = Vec::new();
+            for g in 0..max_g {
+                for q in 0..nq {
+                    if g == 0 && seed_done[q] {
+                        continue;
+                    }
+                    if g < q_groups[q].len() && !q_groups[q][g].is_empty() {
+                        leaves.push(Bm25Leaf {
+                            q,
+                            items: std::mem::take(&mut q_groups[q][g]),
+                            top: TopK::new(metric, take),
+                        });
+                    }
+                }
+            }
+            if !leaves.is_empty() {
+                let q_sorted_ref = &q_sorted;
+                compute.for_each(&mut leaves, |leaf| {
+                    let mut scratch = sparse_index::Scratch::default();
+                    let mut list_buf = Vec::new();
+                    run_bm25_group(
+                        leaf.q,
+                        q_sorted_ref[leaf.q],
+                        &leaf.items,
+                        &mut scratch,
+                        &mut list_buf,
+                        &mut leaf.top,
+                    );
+                });
+                for leaf in leaves {
+                    tops[leaf.q].absorb(leaf.top);
+                }
+            }
+            return Ok(tops);
         }
-        let per_leaf = queries.len().div_ceil(compute.threads().max(1));
-        let mut leaves: Vec<ScoreLeaf> = Vec::new();
-        for (unit, source) in units {
-            for start in (0..queries.len()).step_by(per_leaf.max(1)) {
-                leaves.push(ScoreLeaf {
+
+        // 普通稀疏 IP 路径（0049）：保持原 `(unit, query_slice)` 叶子切分以保留块级 L2/L3 局部性，
+        // 仅接入全存活快路径（含 MemTable `built.included() == Some(&chunk.live)`）与 `TopK::push` 非 NaN 快检。
+        struct IpLeaf<'a> {
+            unit: Unit<'a>,
+            queries: std::ops::Range<usize>,
+            tops: Vec<TopK>,
+        }
+        let mut units: Vec<Unit> = Vec::new();
+        for range in &segments {
+            if !range.clone().any(|i| chunks[i].live.any_live()) {
+                continue;
+            }
+            for i in range.clone() {
+                if let Some(built) = postings[i].as_deref()
+                    && chunks[i].live.any_live()
+                {
+                    units.push(Unit::Block {
+                        chunk: i,
+                        rank: chunks[i].source_rank,
+                        built,
+                        all_live: chunks[i].live.all_live(),
+                    });
+                }
+            }
+        }
+        if let Some((rank, locations, built)) = &memory_fallback {
+            if !locations.is_empty() {
+                units.push(Unit::MemoryFallback {
+                    rank: *rank,
+                    locations,
+                    built,
+                });
+            }
+        } else if !mem_active.is_empty() {
+            let mem_rank = chunks[memtable[0].start].source_rank;
+            for &i in &mem_active {
+                if chunks[i].live.any_live()
+                    && let Some(built) = postings[i].as_deref()
+                {
+                    let all_live =
+                        chunks[i].live.all_live() || built.included() == Some(&chunks[i].live);
+                    units.push(Unit::Block {
+                        chunk: i,
+                        rank: mem_rank,
+                        built,
+                        all_live,
+                    });
+                }
+            }
+        }
+        let per_leaf = queries.len().div_ceil(compute.threads().max(1)).max(1);
+        let mut leaves: Vec<IpLeaf> = Vec::new();
+        for unit in units {
+            for start in (0..queries.len()).step_by(per_leaf) {
+                leaves.push(IpLeaf {
                     unit,
-                    source,
                     queries: start..(start + per_leaf).min(queries.len()),
                     tops: Vec::new(),
                 });
             }
         }
         let chunks_ref = &chunks;
-        let stats_ref = &stats;
         compute.for_each(&mut leaves, |leaf| {
             leaf.tops = leaf
                 .queries
@@ -1372,59 +2191,67 @@ impl ReadSnapshot {
             };
             let mut scratch = sparse_index::Scratch::with_rows(rows);
             for (q, top) in leaf.queries.clone().zip(leaf.tops.iter_mut()) {
-                let source = leaf.source.map(|source| {
-                    let (source, idf) = &stats_ref[source];
-                    (source, idf[q].as_slice())
-                });
                 match &leaf.unit {
-                    Unit::Block { chunk, rank, built } => {
+                    Unit::Block {
+                        chunk,
+                        rank,
+                        built,
+                        all_live,
+                    } => {
                         let i = *chunk;
                         let rank = *rank;
+                        let all_live = *all_live;
                         let chunk = &chunks_ref[i];
-                        score_sparse_unit(
+                        sparse_index::score_ip(
                             built,
                             &queries[q],
-                            source,
+                            rows,
+                            all_live,
                             |row| chunk.live.get(row as usize),
-                            |row| {
-                                let row = row as usize;
-                                let order = row_order(chunk, row);
-                                (
-                                    rank,
-                                    RowRef {
-                                        order,
-                                        chunk: i,
-                                        row,
-                                    },
-                                )
-                            },
                             &mut scratch,
-                            top,
+                            |row, score| {
+                                top.push(score.exact as f32, || {
+                                    let row = row as usize;
+                                    let order = row_order(chunk, row);
+                                    RankedRow::sparse(
+                                        rank,
+                                        score,
+                                        RowRef {
+                                            order,
+                                            chunk: i,
+                                            row,
+                                        },
+                                    )
+                                });
+                            },
                         );
                     }
                     Unit::MemoryFallback {
                         rank,
                         locations,
                         built,
-                    } => score_sparse_unit(
+                    } => sparse_index::score_ip(
                         built,
                         &queries[q],
-                        source,
+                        rows,
+                        true,
                         |_| true,
-                        |index| {
-                            let (i, row) = locations[index as usize];
-                            let order = row_order(&chunks_ref[i], row);
-                            (
-                                *rank,
-                                RowRef {
-                                    order,
-                                    chunk: i,
-                                    row,
-                                },
-                            )
-                        },
                         &mut scratch,
-                        top,
+                        |index, score| {
+                            top.push(score.exact as f32, || {
+                                let (i, row) = locations[index as usize];
+                                let order = row_order(&chunks_ref[i], row);
+                                RankedRow::sparse(
+                                    *rank,
+                                    score,
+                                    RowRef {
+                                        order,
+                                        chunk: i,
+                                        row,
+                                    },
+                                )
+                            });
+                        },
                     ),
                 }
             }
@@ -6913,7 +7740,8 @@ fn build_memtable_fallback(
     Ok((locations, built))
 }
 
-/// MemTable 块缓存路线的 BM25 IDF（0048）：对全部查询中的不同词在计算池上并行统计 df，各查询共用。
+/// MemTable 块缓存路线的 BM25 IDF（仅测试对拍基准使用）。
+#[cfg(test)]
 fn memtable_bm25_idf(
     source: &crate::sparse_index::Bm25Source,
     live_mem: &[(usize, &crate::sparse_index::Postings)],
@@ -6960,8 +7788,8 @@ fn memtable_bm25_idf(
         .collect()
 }
 
-/// 一个稀疏打分单元（一个块或 MemTable）上的一条查询：`source` 为 BM25 的数据源统计与这条查询各词的 IDF，
-/// 对外距离是 `-score`；为 None 时是 IP，对外分数是内积。`at` 给出行的数据源名次与位置。
+/// 一个稀疏打分单元（仅测试对拍基准使用）。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn score_sparse_unit(
     built: &crate::sparse_index::Postings,
@@ -7061,24 +7889,85 @@ impl TopK {
     }
 
     #[inline(always)]
-    fn push(&mut self, score: f32, pos: impl FnOnce() -> RankedRow) {
+    fn push(&mut self, score: f32, pos: impl FnOnce() -> RankedRow) -> bool {
         if self.take == 0 {
-            return;
+            return false;
         }
-        // 严格更差的分数无需读取源内位次；并列（含 NaN 与 ±0）仍必须按完整位置判定。
-        let rank = self.bound.map(|b| flat::rank(self.metric, score, b.0));
-        if rank.is_some_and(|rank| rank.is_gt()) {
-            return;
+        // 非 NaN 严格更差的分数直接跳过，省去 `flat::rank` 与源内位次读取；
+        // NaN 与并列（含 ±0）均使 `<` / `>` 为 false，落入 `flat::rank` 与完整位置判定。
+        if let Some(b) = self.bound {
+            let worse = if self.metric.higher_is_better() {
+                score < b.0
+            } else {
+                score > b.0
+            };
+            if worse {
+                return false;
+            }
+            let rank = flat::rank(self.metric, score, b.0);
+            if rank.is_gt() {
+                return false;
+            }
+            let pos = pos();
+            if rank.is_eq() && pos >= b.1 {
+                return false;
+            }
+            self.candidates.push((score, pos));
+        } else {
+            self.candidates.push((score, pos()));
         }
-        let pos = pos();
-        if rank.is_some_and(|rank| rank.is_eq()) && self.bound.is_some_and(|b| pos >= b.1) {
-            return;
-        }
-        self.candidates.push((score, pos));
-        // 攒够一批再筛，均摊每个候选的筛选代价。
+        // 攒够一批再筛，均摊每个候选的筛选代价（保持稠密检索既有候选预算合同不变）。
         if self.candidates.len() >= self.take.saturating_mul(2).max(64) {
             self.shrink();
         }
+        true
+    }
+
+    /// 当前已确定的 BM25 正分数下界（`bound` 存放 `-score`）；未凑满 `take` 或下界非正/非有限时返回 `0.0`。
+    #[inline]
+    fn current_prune_threshold(&self) -> f32 {
+        debug_assert_eq!(self.metric, Metric::Bm25);
+        if self.take == 0 {
+            return 0.0;
+        }
+        match self.bound {
+            Some((dist, _)) => {
+                let score = -dist;
+                if score > 0.0 && score.is_finite() {
+                    score
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        }
+    }
+
+    /// 在 BM25 写入新候选后收紧 `bound` 并返回最新正分数下界。
+    /// `eager` 为真（当前尚无正阈值）时凑满 `take` 即收紧，否则按 `take + max(take / 4, 1)` 批量收紧。
+    #[inline]
+    fn tighten_prune_threshold(&mut self, eager: bool) -> f32 {
+        debug_assert_eq!(self.metric, Metric::Bm25);
+        let k = self.take;
+        if k == 0 {
+            return 0.0;
+        }
+        if self.bound.is_none() && self.candidates.len() == k {
+            let metric = self.metric;
+            self.candidates
+                .select_nth_unstable_by(k - 1, |a, b| order(metric, a, b));
+            self.bound = Some(self.candidates[k - 1]);
+        } else {
+            let limit = if eager {
+                k
+            } else {
+                k.saturating_add((k / 4).max(1))
+            };
+            if self.candidates.len() > limit {
+                self.shrink();
+            }
+        }
+        self.current_prune_threshold()
     }
 
     /// 只留前 `take` 个，并记下第 `take` 名。
