@@ -2866,81 +2866,64 @@ fn prescreen_security_boundaries_and_heterogeneous_sources() {
 /// 试探未凑够转入 `chunks[next..]` 续收的 `RowRef.chunk` 偏移、以及第 3 块之后出错与越界整转浮不得早停。
 #[test]
 fn presorted_query_early_stop_matches_full_query_and_preserves_errors() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = crate::DataDir::open(root.path()).unwrap();
-    let db = crate::Db::new(dir, compute(2)).unwrap();
     let schema = prescreen_schema();
-    db.create_collection("", "q", schema.clone()).unwrap();
-    // 写入 5 个独立已提交段（每段 8 行，共 40 行），构成 `presorted == true` 的 5 块快照。
-    for seg in 0..5_i64 {
-        let n = 8_usize;
-        let ids: Vec<i64> = (0..n as i64).map(|i| seg * 10 + i).collect();
-        let tags: Vec<i64> = (0..n as i64)
-            .map(|i| {
-                if seg == 4 && i >= 5 {
-                    999
-                } else {
-                    seg * 10 + i
-                }
+    // 直接构造 5 个 `generation == 0` 独立已提交段块（每段 8 行，共 40 行），构成 `presorted == true` 的
+    // 确定性 5 块快照，避免 `Db` 后台 compaction 合并小段引入竞态。
+    let make_chunks = || -> Vec<Chunk> {
+        (0..5_u64)
+            .map(|seg| {
+                let n = 8_usize;
+                let mut c = prescreen_chunk(seg, 0, n, 0, |cols, _| {
+                    cols[0] =
+                        ColumnData::Int64((0..n as i64).map(|i| seg as i64 * 10 + i).collect());
+                    cols[2] = ColumnData::Int64(
+                        (0..n as i64)
+                            .map(|i| {
+                                if seg == 4 && i >= 5 {
+                                    999
+                                } else {
+                                    seg as i64 * 10 + i
+                                }
+                            })
+                            .collect(),
+                    );
+                    cols[3] = ColumnData::Int64((0..n as i64).collect());
+                    cols[4] = ColumnData::Double(vec![1.5; n]);
+                    cols[5] = ColumnData::Float(vec![2.5; n]);
+                    cols[6] = ColumnData::Bool(vec![true; n]);
+                    cols[7] =
+                        ColumnData::VarChar((0..n).map(|i| format!("seg{seg}_r{i}")).collect());
+                    cols[8] =
+                        ColumnData::VarChar((0..n).map(|i| format!("w{} item", i % 3)).collect());
+                    cols[9] = ColumnData::Json(
+                        (0..n)
+                            .map(|i| {
+                                format!(r#"{{"k":{}}}"#, seg as i64 * 100 + i as i64 * 10)
+                                    .into_bytes()
+                            })
+                            .collect(),
+                    );
+                    cols[10] = ColumnData::VarChar(vec!["POINT (0 0)".into(); n]);
+                });
+                c.live = SourceBits::all_ones(n);
+                c
             })
-            .collect();
-        db.insert(
-            "",
-            "q",
-            InsertBatch {
-                num_rows: n,
-                columns: vec![
-                    ("id".into(), InputValues::Int(ids)),
-                    (
-                        "v".into(),
-                        InputValues::FloatVector {
-                            dim: 1,
-                            values: vec![1.0; n],
-                        },
-                    ),
-                    ("tag".into(), InputValues::Int(tags)),
-                    ("ni".into(), InputValues::Int((0..n as i64).collect())),
-                    ("d".into(), InputValues::Float(vec![1.5; n])),
-                    ("fl".into(), InputValues::Float(vec![2.5; n])),
-                    ("b".into(), InputValues::Bool(vec![true; n])),
-                    (
-                        "s".into(),
-                        InputValues::Str((0..n).map(|i| format!("seg{seg}_r{i}")).collect()),
-                    ),
-                    (
-                        "txt".into(),
-                        InputValues::Str((0..n).map(|i| format!("w{} item", i % 3)).collect()),
-                    ),
-                    (
-                        "j".into(),
-                        InputValues::Json(
-                            (0..n)
-                                .map(|i| {
-                                    format!(r#"{{"k":{}}}"#, seg * 100 + i as i64 * 10).into_bytes()
-                                })
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "geo".into(),
-                        InputValues::Str(vec!["POINT (0 0)".into(); n]),
-                    ),
-                    (
-                        "arr".into(),
-                        InputValues::Array(vec![Some(InputValues::Int(vec![1, 2])); n]),
-                    ),
-                    (
-                        "sp".into(),
-                        InputValues::SparseFloatVector(vec![vec![(1, 1.0)]; n]),
-                    ),
-                ],
-            },
-        )
-        .unwrap();
-        db.flush_collection("", "q").unwrap();
-    }
-    db.collection("", "q").unwrap().write().load().unwrap();
-    let snap = db.collection("", "q").unwrap().read().read_snapshot();
+            .collect()
+    };
+    let make_snap = |chunks: Vec<Chunk>| ReadSnapshot {
+        name: "q".into(),
+        schema: schema.clone(),
+        pk_pos: 0,
+        vector_pos: Some(1),
+        chunks,
+        indexes: Vec::new(),
+        load_state: LoadState::Loaded,
+        deleted: false,
+        unusable: false,
+        sparse_epoch: (Arc::new(std::sync::atomic::AtomicU64::new(0)), 0),
+        bm25: Arc::from([]),
+    };
+    let snap = make_snap(make_chunks());
     assert_eq!(snap.chunks.len(), 5);
     let pool = compute(2);
     let out_fields = vec!["id".into(), "tag".into(), "s".into()];
@@ -3032,7 +3015,7 @@ fn presorted_query_early_stop_matches_full_query_and_preserves_errors() {
 
     // 3) 错误块在第 5 块（索引 4 > PROBE_CHUNKS）时，即使第 0 块已凑够 `limit = 1` 也绝不能早停漏报！
     let deep = format!("{}{}", "[".repeat(9998), "]".repeat(9998));
-    let mut err_snap = db.collection("", "q").unwrap().read().read_snapshot();
+    let mut err_snap = make_snap(make_chunks());
     {
         let data = Arc::make_mut(&mut err_snap.chunks[4].data);
         if let ColumnData::Json(v) = data.columns[9].values_mut() {
@@ -3063,5 +3046,4 @@ fn presorted_query_early_stop_matches_full_query_and_preserves_errors() {
         assert!(err.contains(want_err), "{expr}: {err}");
         assert_eq!(pool.serial_filter_count(), 0);
     }
-    db.close();
 }
