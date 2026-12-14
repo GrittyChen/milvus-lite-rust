@@ -30,6 +30,9 @@ pub(super) struct Tree {
     pub(super) integers: Vec<Option<super::python_num::Integer>>,
     /// 路径节点的各级键与下标，编译期转好，Python 路线各行共享。
     pub(super) paths: Vec<Option<Vec<super::python_json::PathStep>>>,
+    /// 各 AST 节点是否为 schema 声明的字段引用（对应 3.x 改写动态字段后保留的 `FieldRef`）。
+    /// 不随 `RowFilter` 对主键 `operands` 的改绑而改变（参照 `dc96228` / #385）。
+    pub(super) schema_fields: Vec<bool>,
     /// 列式路线、只引用 schema 中的非 JSON 列：每行结果只取决于本行的列值，可以逐块在原列上求值。
     /// 动态字段要按整个源推断类型，JSON 列在整源路径里先转成文本，二者都不满足。
     pub(super) chunk_local: bool,
@@ -590,6 +593,16 @@ impl Tree {
                 Operand::Literal(_) => true,
                 Operand::Dynamic(_) | Operand::Absent => false,
             });
+        let schema_fields = ast
+            .nodes
+            .iter()
+            .map(|node| {
+                matches!(
+                    &node.kind,
+                    Kind::Field(name) if schema.fields.iter().any(|f| &f.name == name)
+                )
+            })
+            .collect();
         let memberships = super::columns::Memberships::new(ast.nodes.len());
         Ok(Self {
             ast,
@@ -603,6 +616,7 @@ impl Tree {
             geometries,
             integers,
             paths,
+            schema_fields,
         })
     }
 

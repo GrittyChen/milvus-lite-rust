@@ -658,6 +658,29 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(!f.matches(&columns, 0, Some(&meta)).unwrap());
+
+            // #385：`$id` 覆盖主键时，`id` 仍是 AST 中的 `FieldRef`；字符串 `$id` 经路径访问按一次 JSON 解码，
+            // 嵌套路径取出的字符串不再二次解码，超深嵌套照常传播深度错误。
+            let f = filter("id[0] == 0", true).unwrap().unwrap();
+            assert!(
+                f.matches(&columns, 0, Some(&map(json!({"$id": "[0]"}))))
+                    .unwrap()
+            );
+            assert!(
+                !f.matches(&columns, 0, Some(&map(json!({"$id": "[9]"}))))
+                    .unwrap()
+            );
+            let nested = map(json!({"$id": "{\"l\":[4],\"s\":\"[4]\"}"}));
+            let f_list = filter("json_contains(id['l'], 4)", true).unwrap().unwrap();
+            let f_str = filter("json_contains(id['s'], 4)", true).unwrap().unwrap();
+            assert!(f_list.matches(&columns, 0, Some(&nested)).unwrap());
+            assert!(!f_str.matches(&columns, 0, Some(&nested)).unwrap());
+            let deep = format!("{}{}", "[".repeat(9998), "]".repeat(9998));
+            let err = f
+                .matches(&columns, 0, Some(&map(json!({"$id": deep}))))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("maximum recursion depth exceeded"), "{err}");
         }
 
         #[test]

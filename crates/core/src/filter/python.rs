@@ -672,24 +672,36 @@ fn path_uses(tree: &Tree) -> Vec<PathUse> {
     uses
 }
 
-/// 路径取值。JSON 字段的原文先校验整份文本（同一行只一次），再在原文上定位；其余与此前相同：
-/// 先按 `json.loads` 解码，再逐级取键或下标。
+/// 节点是否为 schema 声明的字段引用（对应 3.x 改写动态字段后保留的 `FieldRef`）。
+/// 使用编译期记录的 `tree.schema_fields`，即使 `RowFilter` 改绑主键的 `operands` 仍保持 `FieldRef` 语义。
+fn is_schema_field(tree: &Tree, id: usize) -> bool {
+    tree.schema_fields[id]
+}
+
+/// 路径取值。声明的 schema 字段（`is_field`）按 3.x `_eval_container` 语义解码：JSON 字段的原文先校验
+/// 整份文本（同一行只一次）再在原文上定位，其余声明字符串字段（VARCHAR）按 `json.loads` 解码；动态字段与
+/// 嵌套路径已解码，字符串保留为标量、不再二次解码（参照 `dc96228` / #385）。
 fn path<'a>(
     base: Value<'a>,
     steps: &[PathStep],
     usage: PathUse,
+    is_field: bool,
     checked: &mut Checked,
 ) -> Result<Value<'a>> {
-    if let Value::JsonText(text) = base {
-        if !checked.valid(text)? {
-            return Ok(Value::Null);
+    let mut value = if is_field {
+        if let Value::JsonText(text) = base {
+            if !checked.valid(text)? {
+                return Ok(Value::Null);
+            }
+            return match json::locate(text, steps) {
+                Some(at) => json_value(text, at, usage == PathUse::Container),
+                None => Ok(Value::Null),
+            };
         }
-        return match json::locate(text, steps) {
-            Some(at) => json_value(text, at, usage == PathUse::Container),
-            None => Ok(Value::Null),
-        };
-    }
-    let mut value = base.parsed()?;
+        base.parsed()?
+    } else {
+        base
+    };
     for step in steps {
         value = match step {
             PathStep::Key(text, units) => value.key(units, Some(text)).unwrap_or(Value::Null),
@@ -700,10 +712,15 @@ fn path<'a>(
     Ok(value)
 }
 
-/// `array_length` / `json_contains` 的操作数按 `json.loads` 解码；JSON 字段的原文只校验，列表不建文档。
-fn container<'a>(value: Value<'a>, checked: &mut Checked) -> Result<Value<'a>> {
+/// `array_length` / `json_contains` 的操作数按 3.x `_eval_container` 语义求值：只有声明的 schema 字段
+/// （`is_field`）对字符串按 `json.loads` 解码（JSON 字段的原文只校验、列表不建文档）；动态字段与路径结果
+/// 已解码，字符串不再二次解析（参照 `dc96228` / #385）。
+fn container<'a>(value: Value<'a>, is_field: bool, checked: &mut Checked) -> Result<Value<'a>> {
+    if !is_field {
+        return Ok(value);
+    }
     match value {
-        Value::JsonText(_) => path(value, &[], PathUse::Container, checked),
+        Value::JsonText(_) => path(value, &[], PathUse::Container, true, checked),
         value => value.parsed(),
     }
 }
@@ -1399,7 +1416,11 @@ pub(super) fn evaluate_tree_with(
                             "Python contains continuation lost node".into(),
                         ));
                     };
-                    let array = container(node_value(&mut values, *value)?, &mut checked)?;
+                    let array = container(
+                        node_value(&mut values, *value)?,
+                        is_schema_field(tree, *value),
+                        &mut checked,
+                    )?;
                     if !matches!(array.atom()?, Atom::List(_)) {
                         values[id] = Some(Value::Bool(false));
                         continue;
@@ -1557,10 +1578,15 @@ pub(super) fn evaluate_tree_with(
                                 EngineError::Storage("path steps were not prepared".into())
                             })?,
                             uses[id],
+                            is_schema_field(tree, *base),
                             &mut checked,
                         )?,
                         Kind::Length(value) => {
-                            let value = container(node_value(&mut values, *value)?, &mut checked)?;
+                            let value = container(
+                                node_value(&mut values, *value)?,
+                                is_schema_field(tree, *value),
+                                &mut checked,
+                            )?;
                             unsigned(if let Atom::List(len) = value.atom()? {
                                 len as u64
                             } else {
@@ -1666,14 +1692,20 @@ mod tests {
 
     fn decoded_path(text: &str, parts: &[PathStep]) -> Result<Value<'static>> {
         let base = Value::Str(Arc::new(text.chars().map(u32::from).collect()));
-        path(base, parts, PathUse::Value, &mut Checked::default())
+        path(base, parts, PathUse::Value, true, &mut Checked::default())
     }
 
     fn check_text(text: &str, parts: &[PathPart]) {
         let parts = &steps(parts)[..];
         let expected = outcome(decoded_path(text, parts));
         let mut checked = Checked::default();
-        if let Ok(value) = path(Value::JsonText(text), parts, PathUse::Value, &mut checked) {
+        if let Ok(value) = path(
+            Value::JsonText(text),
+            parts,
+            PathUse::Value,
+            true,
+            &mut checked,
+        ) {
             // 算术的列表元素要保持不计费的 `Decoded` 形式。
             assert!(
                 !matches!(value.atom(), Ok(Atom::List(_) | Atom::Object(_)))
@@ -1682,25 +1714,36 @@ mod tests {
             );
         }
         for usage in [PathUse::Value, PathUse::Container] {
-            let got = outcome(path(Value::JsonText(text), parts, usage, &mut checked));
+            let got = outcome(path(
+                Value::JsonText(text),
+                parts,
+                usage,
+                true,
+                &mut checked,
+            ));
             assert_eq!(got, expected, "{} {text:?} {parts:?}", usage as u8);
         }
-        // `array_length` / `json_contains`：路径的值（或整份文本）再按 `json.loads` 解码一层。
-        let expected = outcome(decoded_path(text, parts).and_then(Value::parsed));
+        // `array_length` / `json_contains`：路径节点不是 FieldRef，结果不再二次按 `json.loads` 解码；
+        // 整份 JSON 字段作为 FieldRef 时只解码一层。
         let got = outcome(
             path(
                 Value::JsonText(text),
                 parts,
                 PathUse::Container,
+                true,
                 &mut checked,
             )
-            .and_then(|v| container(v, &mut checked)),
+            .and_then(|v| container(v, false, &mut checked)),
         );
         assert_eq!(got, expected, "container {text:?} {parts:?}");
         if parts.is_empty() {
             let expected =
                 outcome(Value::Str(Arc::new(text.chars().map(u32::from).collect())).parsed());
-            let got = outcome(container(Value::JsonText(text), &mut Checked::default()));
+            let got = outcome(container(
+                Value::JsonText(text),
+                true,
+                &mut Checked::default(),
+            ));
             assert_eq!(got, expected, "root {text:?}");
         }
     }
@@ -1994,12 +2037,61 @@ mod tests {
         }
         let mut checked = Checked::default();
         assert_eq!(
-            path(Value::JsonText(&deep(9997, "{\"a\":", "}", "{}")), &[], PathUse::Value, &mut checked)
-                .err()
-                .map(|e| e.to_string()),
+            path(
+                Value::JsonText(&deep(9997, "{\"a\":", "}", "{}")),
+                &[],
+                PathUse::Value,
+                true,
+                &mut checked
+            )
+            .err()
+            .map(|e| e.to_string()),
             Some("maximum recursion depth exceeded while decoding a JSON object from a unicode string".into())
         );
         assert!(checked.0.is_empty());
+
+        // #385：非 FieldRef（动态字段或嵌套路径结果）中的字符串不再二次 `json.loads` 解码；
+        // 声明的 schema 字段（is_field=true）仍按存储格式解码。
+        let idx0 = steps(&[index("0")]);
+        let key_a = steps(&[key("a")]);
+        assert_eq!(
+            outcome(path(
+                Value::Utf8("[0]"),
+                &idx0,
+                PathUse::Value,
+                false,
+                &mut checked
+            )),
+            Ok("N;".into())
+        );
+        assert_eq!(
+            outcome(path(
+                Value::Utf8("{\"a\":1}"),
+                &key_a,
+                PathUse::Value,
+                false,
+                &mut checked
+            )),
+            Ok("N;".into())
+        );
+        assert_eq!(
+            outcome(path(
+                Value::Utf8("[0]"),
+                &idx0,
+                PathUse::Value,
+                true,
+                &mut checked
+            )),
+            Ok("I0;".into())
+        );
+        assert_eq!(
+            outcome(container(Value::Utf8("[0]"), false, &mut checked)),
+            Ok("S[91, 48, 93];".into())
+        );
+        assert_eq!(
+            outcome(container(Value::Utf8("[0]"), true, &mut checked)),
+            Ok("L1;I0;".into())
+        );
     }
 
     #[test]

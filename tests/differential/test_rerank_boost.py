@@ -245,6 +245,15 @@ def test_boost_same_named_fields_match_3x(pair):
             for expr in ("id > 10 and pk > 0", "pk > 0", "$meta['pk'] > 0", "$meta['$id'] > 0", "id > 10", "id == 'k1'"):
                 c.check(f"pk key {pk} {output} {expr}", name, data=QUERY, limit=4, ranker=boost(2.0, expr), output_fields=output)
                 total += 1
+    # #385：动态键 `$id` 为 JSON 文本覆盖主键时，`id` 仍保留 FieldRef 语义（解码一次，嵌套字符串不再二次解码）。
+    name = c.create([], [
+        {"id": "k0", "v": vector(0), "age": 0, "$id": "[0]"},
+        {"id": "k1", "v": vector(1), "age": 1, "$id": "[9]"},
+        {"id": "k2", "v": vector(2), "age": 2, "$id": '{"l":[4],"s":"[4]"}'},
+    ], dynamic=True, pk=DataType.VARCHAR)
+    for expr in ("id[0] == 0", "json_contains(id['l'], 4)", "json_contains(id['s'], 4)"):
+        c.check(f"pk json str $id {expr}", name, data=QUERY, limit=3, ranker=boost(0.1, expr), output_fields=["*"])
+        total += 1
     for label, row_value in (("str", "x"), ("list", [1, "a"]), ("dict", {"a": 1}), ("bool", True), ("null", None), ("float", 1.5)):
         for key in ("$id", "$distance"):
             for metric in ("COSINE", "IP", "L2"):

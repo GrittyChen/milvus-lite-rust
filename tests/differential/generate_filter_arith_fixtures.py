@@ -1,4 +1,4 @@
-"""真实 3.x / 1320d26 的过滤算术组件真值（0032）；--verify 不改写语料。
+"""真实 3.x / dc96228 的过滤算术组件真值（0032）；--verify 不改写语料。
 
 与 generate_filter_tree_fixtures.py 结构相同，但使用独立的 schema（含可空列与 ARRAY），
 不改动既有语料。参照的 tests/search/filter/test_e2e.py、test_semantic.py 与
@@ -298,10 +298,10 @@ def main():
     args = parser.parse_args()
     assert milvus_lite.__version__ == "3.2.2"
     assert Path(milvus_lite.__file__).resolve().is_relative_to(ROOT / "references/milvus-lite")
-    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "1320d26"
+    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "dc96228"
     compiled_schema = schema()
     payload = {
-        "reference": "3.2.2+3 / 1320d26",
+        "reference": "3.2.2+5 / dc96228",
         "fields": [list(field) for field in FIELDS],
         "columns": COLUMNS,
         "slots": SLOTS,

@@ -61,7 +61,7 @@ fn nullable_typed_columns_match_reference_all_routes() {
     .unwrap();
     assert_eq!(
         fixture["reference"],
-        "1320d26ec3d88b23b525e774df6e3c8e7c208f81"
+        "dc962283f5a860e2220ed2755e532c30c451b26d"
     );
     let mut failures = Vec::new();
     for (index, case) in fixture["cases"].as_array().unwrap().iter().enumerate() {
@@ -1187,8 +1187,8 @@ fn json_field_paths_validate_then_locate() {
             "j[\"a\"] == 2 and json_contains(j[\"l\"], 3) and json_contains_all(j[\"l\"], [1, 2])",
             [true, false, false],
         ),
-        // 路径取到的字符串再按 `json.loads` 解码一层。
-        ("json_contains(j[\"s\"], 4)", [true, false, false]),
+        // #385：路径取到的字符串已是 JSON 标量，不再二次按 `json.loads` 解码。
+        ("json_contains(j[\"s\"], 4)", [false, false, false]),
         ("array_length(j) == 3", [false, false, true]),
         ("json_contains(j, 2)", [false, false, true]),
         ("json_contains_any(j[\"l\"], [7, 3])", [true, false, false]),

@@ -1,4 +1,4 @@
-# 复制自 milvus-lite v3.2.1（43d1257）的 tests/adapter/test_dynamic_field_coverage.py，Apache-2.0 许可。
+# 复制自 milvus-lite（dc96228，含 #385 新增用例）的 tests/adapter/test_dynamic_field_coverage.py，Apache-2.0 许可。
 # 只保留当前支持范围内的用例（逐条状态见 INVENTORY.md），并删去随之不再使用的 import、helper 与分节标题。
 """Comprehensive dynamic-field regression coverage through pymilvus."""
 
@@ -38,6 +38,7 @@ def _create_dynamic_collection(client, name):
             "payload": {"items": [{"score": 2}]},
             "nullable": None,
             "array_field": [0, 1, 2],
+            "mixed": [0],
         },
         {
             "id": 2,
@@ -51,6 +52,7 @@ def _create_dynamic_collection(client, name):
             "tags": [2, 3],
             "payload": {"items": [{"score": 0}]},
             "array_field": [1, 2],
+            "mixed": "[0]",
         },
         {
             "id": 3,
@@ -145,6 +147,9 @@ def test_dynamic_multi_query_search_with_meta_projection(milvus_client):
         ('payload["items"][99]["score"] > 0', set()),
         ('payload["missing"][0] > 0', set()),
         ('source[0] == "f"', set()),
+        ("mixed[0] == 0", {1}),
+        ("array_contains(mixed, 0)", {1}),
+        ("array_length(mixed) == 1", {1}),
         ("array_contains(array_field, 0)", {1}),
         ("array_contains_all(array_field, [1, 2])", {1, 2}),
         ("array_contains_any(array_field, [0, 9])", {1}),

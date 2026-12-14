@@ -1,4 +1,4 @@
-"""真实 3.x / 1320d26 的切片 B 组件真值；--verify 不改写语料。"""
+"""真实 3.x / dc96228 的切片 B 组件真值；--verify 不改写语料。"""
 
 import argparse
 import json
@@ -162,6 +162,19 @@ def cases():
             "j['x'] + j['y'] == j['y'] + j['x']", "j['x'] * 2 == j['x'] + j['x']",
         ]:
             yield {"expression": expression, "columns": columns, "dynamic": True, "meta": JSON_META, "collision": False}
+    # #385：动态字段中的字符串不再被二次 json.loads 解码，声明 VARCHAR 字段仍按存储格式解码。
+    for expression in (
+        "x[0] == 0", "$meta['x'][0] == 0", "x['a'] == 1", "$meta['x']['a'] == 1",
+        "array_contains(x, 0)", "json_contains(x, 0)", "array_length(x) == 1",
+        "s[0] == 0", "s['a'] == 1",
+    ):
+        yield {
+            "expression": expression,
+            "columns": {**BASE, "s": ["[0]", '{"a":1}', "0", "plain"]},
+            "dynamic": True,
+            "meta": [{"x": [0]}, {"x": "[0]"}, {"x": {"a": 1}}, {"x": '{"a": 1}'}],
+            "collision": False,
+        }
     # 只有第一行深；其余行是短文本，逐行重新校验。
     for depth in (9997, 9998):
         for opening, closing in [("[", "]"), ('{"a":', "}")]:
@@ -206,8 +219,8 @@ def main():
     args = parser.parse_args()
     assert milvus_lite.__version__ == "3.2.2"
     assert Path(milvus_lite.__file__).resolve().is_relative_to(ROOT / "references/milvus-lite")
-    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "1320d26"
-    payload = {"reference": "3.2.2+3 / 1320d26", "fields": [list(field) for field in FIELDS], "cases": [run_case(case) for case in cases()]}
+    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "dc96228"
+    payload = {"reference": "3.2.2+5 / dc96228", "fields": [list(field) for field in FIELDS], "cases": [run_case(case) for case in cases()]}
     if args.dump_results:
         print(json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
         return

@@ -1,6 +1,6 @@
 {
-  "reference": "1320d26ec3d88b23b525e774df6e3c8e7c208f81",
-  "generator_sha256": "0980a33822634181d5536489556915f7bf5245c23bf58e69e90b7ab15f2fb99a",
+  "reference": "dc962283f5a860e2220ed2755e532c30c451b26d",
+  "generator_sha256": "938d0c87fb2e3188f89d8749d4264252f45fd5d0592b0946f733b3e9d5ff45d8",
   "conversions": [
     {
       "type": "bool",
@@ -28126,5 +28126,5 @@
       ]
     }
   ],
-  "business_generator_sha256": "2fc27fa0ef83772400bc4865d679aa7c4b7cc22ded617409c743dd7b47a45f99"
+  "business_generator_sha256": "ca0e8217c36d149b17327067dc938b661ad5d88da8ff03755ccda71800959423"
 }

@@ -78,6 +78,13 @@ def test_execution_errors_and_short_circuit_do_not_publish_failed_deletes(diff, 
         assert diff.step("after", lambda c: c.query(name, output_fields=["*"])) == before
 
 
+def schema_with_blobs(*names):
+    value = schema()
+    for name in names:
+        value.add_field(name, DataType.VARCHAR, max_length=65535)
+    return value
+
+
 @pytest.mark.parametrize("raw", [
     '{"x":NaN}', '{"x":Infinity}', '{"x":1e999}', '{"x":"\\ud800"}',
     '{"x":"\\ud83d\\ude00"}', '{"x":1,"x":2}', '{"x":}', '{"x":[NaN]}',
@@ -85,7 +92,7 @@ def test_execution_errors_and_short_circuit_do_not_publish_failed_deletes(diff, 
 def test_string_json_decoder_runs_through_real_sdk_and_reopen(pair, raw):
     diff = pair.open()
     name = "tree_decode"
-    diff.step("create", lambda c: c.create_collection(name, schema=schema(), index_params=index("L2")))
+    diff.step("create", lambda c: c.create_collection(name, schema=schema_with_blobs("blob", "other"), index_params=index("L2")))
     diff.step("insert", lambda c: c.insert(name, [{**ROWS[0], "blob": raw, "other": raw}]))
     for expression in ["blob['x'] is null", "blob['x'] == other['x']", "not (blob['x'] == 1)", "blob['x'] like '_'", "json_contains(blob['x'], other['x'])"]:
         diff.step(expression, lambda c: c.query(name, filter=expression, output_fields=["id"]))
@@ -133,7 +140,7 @@ def test_nan_ordering_and_type_errors_across_all_consumers(pair, op, negate, ope
             expected.append({"id": i})
     diff = pair.open()
     name = "tree_nan_order"
-    diff.step("create", lambda c: c.create_collection(name, schema=schema(), index_params=index("L2")))
+    diff.step("create", lambda c: c.create_collection(name, schema=schema_with_blobs("blob"), index_params=index("L2")))
     diff.step("insert", lambda c: c.insert(name, rows))
     for stage in ("active", "committed", "reopened"):
         if stage == "committed":
@@ -180,7 +187,7 @@ def test_large_decoded_objects_keep_duplicate_and_equality_semantics(pair):
     ordinary["key0"] = -1
     diff = pair.open()
     name = "tree_object"
-    diff.step("create", lambda c: c.create_collection(name, schema=schema(), index_params=index("L2")))
+    diff.step("create", lambda c: c.create_collection(name, schema=schema_with_blobs("blob"), index_params=index("L2")))
     rows = [
         {**ROWS[0], "blob": raw},
         {**ROWS[1], "blob": raw + " trailing"},
@@ -200,3 +207,53 @@ def test_large_decoded_objects_keep_duplicate_and_equality_semantics(pair):
     diff = pair.open()
     diff.step("load", lambda c: c.load_collection(name))
     assert diff.step("reopened", lambda c: c.query(name, filter="blob['x'] == blob['y']", output_fields=["id"])) == ("ok", [{"id": 1}, {"id": 3}])
+
+
+def test_dynamic_and_nested_strings_are_not_json_decoded(diff):
+    """参照 dc96228 (#385)：动态字段与嵌套路径取出的字符串不再二次按 JSON 解码，声明字段仍按存储格式解码。"""
+    name = "tree_no_redecode"
+    s = schema()
+    s.add_field("arr_s", DataType.ARRAY, element_type=DataType.VARCHAR, max_capacity=4, max_length=32)
+    diff.step("create", lambda c: c.create_collection(name, schema=s, index_params=index("L2")))
+    deep = "[" * 9998 + "]" * 9998
+    rows = [
+        {"id": 1, "age": 1, "title": "[0]", "vector": [0.0, 0.0], "j": {"arr": [4, 5], "s": "[4, 5]"}, "arr_s": ["[0]"], "mixed": [0], "obj": {"a": 1}, "deep_dyn": deep},
+        {"id": 2, "age": 2, "title": "plain", "vector": [1.0, 0.0], "j": {"arr": [1], "s": "[9]"}, "arr_s": ["plain"], "mixed": "[0]", "obj": '{"a": 1}', "deep_dyn": [1]},
+        {"id": 3, "age": 3, "title": '{"a": 1}', "vector": [2.0, 0.0], "j": [4, 5], "arr_s": [], "mixed": [], "obj": {}, "deep_dyn": "ok"},
+    ]
+    diff.step("insert", lambda c: c.insert(name, rows))
+    cases = [
+        ("mixed[0] == 0", [{"id": 1}]),
+        ("$meta['mixed'][0] == 0", [{"id": 1}]),
+        ("obj['a'] == 1", [{"id": 1}]),
+        ("$meta['obj']['a'] == 1", [{"id": 1}]),
+        ("array_contains(mixed, 0)", [{"id": 1}]),
+        ("array_contains_all(mixed, [0])", [{"id": 1}]),
+        ("array_contains_any(mixed, [0, 9])", [{"id": 1}]),
+        ("json_contains(mixed, 0)", [{"id": 1}]),
+        ("array_length(mixed) == 1", [{"id": 1}]),
+        ("deep_dyn[0] == 1", [{"id": 2}]),
+        ("array_contains(deep_dyn, 1)", [{"id": 2}]),
+        ("array_length(deep_dyn) == 0", [{"id": 1}, {"id": 3}]),
+        ("array_contains(arr_s[0], 0)", []),
+        ("json_contains(j['arr'], 4)", [{"id": 1}]),
+        ("json_contains(j['s'], 4)", []),
+        ("j['s'][0] == 4", []),
+        ("json_contains(j, 4)", [{"id": 3}]),
+        ("array_length(j) == 2", [{"id": 3}]),
+        ("title[0] == 0", [{"id": 1}]),
+        ("title['a'] == 1", [{"id": 3}]),
+    ]
+    for stage in ("active", "committed"):
+        if stage == "committed":
+            diff.step("flush", lambda c: c.flush(name))
+        for expr, expected in cases:
+            assert diff.step(f"{stage}_q_{expr}", lambda c, e=expr: c.query(name, filter=e, output_fields=["id"])) == ("ok", expected)
+            assert diff.step(f"{stage}_c_{expr}", lambda c, e=expr: c.query(name, filter=e, output_fields=["count(*)"])) == ("ok", [{"count(*)": len(expected)}])
+            diff.step(
+                f"{stage}_s_{expr}",
+                lambda c, e=expr: c.search(name, [[0.0, 0.0]], filter=e, limit=3, search_params={"metric_type": "L2"}),
+                hits("L2", [[0.0, 0.0]], {r["id"]: r["vector"] for r in rows}, k=len(expected)),
+            )
+    diff.step("delete", lambda c: c.delete(name, filter="array_contains(mixed, 0)"))
+    assert diff.step("remaining", lambda c: c.query(name, output_fields=["id"])) == ("ok", [{"id": 2}, {"id": 3}])
