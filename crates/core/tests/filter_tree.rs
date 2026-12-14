@@ -370,13 +370,41 @@ fn reserved_contains_target_reads_the_existing_sequence_without_weakening_checks
 fn deep_string_json_limits_do_not_depend_on_serdes_storage_limit() {
     let root = tempfile::tempdir().unwrap();
     let db = open(root.path());
-    db.create_collection("", "c", schema()).unwrap();
+    let mut definition = schema();
+    let mut blob = FieldSchema::new("blob", DataType::VarChar);
+    blob.max_length = Some(65535);
+    definition.fields.push(blob);
+    db.create_collection("", "c", definition).unwrap();
     for (i, depth) in [128, 129, 9997, 9998].into_iter().enumerate() {
-        insert(
-            &db,
-            i as i64 + 1,
-            &[json!({"blob":format!("{}0{}","[".repeat(depth),"]".repeat(depth))})],
-        );
+        let deep = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        db.insert(
+            "",
+            "c",
+            InsertBatch {
+                num_rows: 1,
+                columns: vec![
+                    ("id".into(), InputValues::Int(vec![i as i64 + 1])),
+                    ("age".into(), InputValues::Int(vec![1])),
+                    (
+                        "v".into(),
+                        InputValues::FloatVector {
+                            dim: 2,
+                            values: vec![1.0, 1.0],
+                        },
+                    ),
+                    (
+                        "j".into(),
+                        InputValues::Json(vec![json!({"s": deep}).to_string().into_bytes()]),
+                    ),
+                    ("blob".into(), InputValues::Str(vec![deep.clone()])),
+                    (
+                        "$meta".into(),
+                        InputValues::Json(vec![json!({"dyn_blob": deep}).to_string().into_bytes()]),
+                    ),
+                ],
+            },
+        )
+        .unwrap();
     }
     let snapshot = db.collection("", "c").unwrap().read().read_snapshot();
     assert_eq!(
@@ -392,6 +420,14 @@ fn deep_string_json_limits_do_not_depend_on_serdes_storage_limit() {
     assert!(
         matches!(snapshot.count_filtered("blob[0] is null"),Err(EngineError::InvalidArgument(ref text)) if text=="maximum recursion depth exceeded while decoding a JSON array from a unicode string")
     );
+    // #385：动态字段与嵌套路径中的字符串不再按 JSON 二次解码，即使深度达到 9998 也不触发递归深度报错。
+    assert_eq!(
+        snapshot.count_filtered("dyn_blob[0] is not null").unwrap(),
+        0
+    );
+    assert_eq!(snapshot.count_filtered("dyn_blob[0] is null").unwrap(), 4);
+    assert_eq!(snapshot.count_filtered("j['s'][0] is not null").unwrap(), 0);
+    assert_eq!(snapshot.count_filtered("j['s'][0] is null").unwrap(), 4);
     db.close();
 }
 
