@@ -461,13 +461,8 @@ fn random_memtable_sparse_and_bm25_match_fallback_bitwise() {
                 if rng.range(2) == 0 { "x" } else { "y" },
             ));
         }
-        db.insert_partition_with_pk_type(
-            "",
-            "bm",
-            make_bm25_batch(ids, tags, texts, dyns),
-            part,
-        )
-        .unwrap();
+        db.insert_partition_with_pk_type("", "bm", make_bm25_batch(ids, tags, texts, dyns), part)
+            .unwrap();
         if step == 3 {
             db.flush_collection("", "bm").unwrap();
         }
@@ -610,7 +605,13 @@ fn bm25_stats_and_exact_int_fallback() {
         1,
         pack(&[(term_alpha, 10_000_000.0), (term_beta, 0.5)]),
     );
-    patch_chunk_sparse_row(&mut snap_frac, 1, 3, 2, pack(&[(term_alpha, -10_000_000.0)]));
+    patch_chunk_sparse_row(
+        &mut snap_frac,
+        1,
+        3,
+        2,
+        pack(&[(term_alpha, -10_000_000.0)]),
+    );
     assert_rank_matches_fallback(&snap_frac, &req, &comp, 3, "tag == 77", 10);
     assert_eq!(
         snap_frac.chunks[1]
@@ -680,7 +681,8 @@ fn included_rows_partition_then_full_and_older_snapshot_fallback() {
     let comp = compute(2);
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path());
-    db.create_collection("", "sp", sparse_schema(false)).unwrap();
+    db.create_collection("", "sp", sparse_schema(false))
+        .unwrap();
     db.create_index("", "sp", "sp", sparse_index_req("IP"))
         .unwrap();
     db.create_partition("", "sp", "p1").unwrap();
@@ -787,7 +789,8 @@ fn error_precedence_matches_fallback() {
     let comp = compute(2);
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path());
-    db.create_collection("", "sp", sparse_schema(false)).unwrap();
+    db.create_collection("", "sp", sparse_schema(false))
+        .unwrap();
     db.create_index("", "sp", "sp", sparse_index_req("IP"))
         .unwrap();
     db.create_partition("", "sp", "p1").unwrap();
@@ -1023,13 +1026,7 @@ fn error_precedence_matches_fallback() {
         db.insert(
             "",
             "sp_filt",
-            make_sparse_batch(
-                ids1,
-                tags1,
-                vec![Some(vec![(1, 1.0)]); n1],
-                false,
-                dyns1,
-            ),
+            make_sparse_batch(ids1, tags1, vec![Some(vec![(1, 1.0)]); n1], false, dyns1),
         )
         .unwrap();
 
@@ -1114,7 +1111,8 @@ fn cache_reuse_invalidation_and_tail_merge_rebuild() {
     let comp = compute(2);
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path());
-    db.create_collection("", "sp", sparse_schema(false)).unwrap();
+    db.create_collection("", "sp", sparse_schema(false))
+        .unwrap();
     db.create_index("", "sp", "sp", sparse_index_req("IP"))
         .unwrap();
     let handle = db.collection("", "sp").unwrap();
@@ -1141,7 +1139,11 @@ fn cache_reuse_invalidation_and_tail_merge_rebuild() {
     let s1 = handle.read().read_snapshot();
     assert!(s1.chunks[0].data.sparse.get(2).is_none());
     s1.rank_sparse(&req, &comp, 2, "", &tz, 5).unwrap();
-    let p1 = s1.chunks[0].data.sparse.get(2).expect("cached on first search");
+    let p1 = s1.chunks[0]
+        .data
+        .sparse
+        .get(2)
+        .expect("cached on first search");
     let s2 = handle.read().read_snapshot();
     s2.rank_sparse(&req, &comp, 2, "", &tz, 5).unwrap();
     let p2 = s2.chunks[0].data.sparse.get(2).unwrap();
@@ -1245,7 +1247,8 @@ fn tail_merge_limit_for_sparse_and_flush_byte_identical() {
     let dir = tempfile::tempdir().unwrap();
     {
         let db = open_db(dir.path());
-        db.create_collection("", "sp", sparse_schema(false)).unwrap();
+        db.create_collection("", "sp", sparse_schema(false))
+            .unwrap();
         db.create_index("", "sp", "sp", sparse_index_req("IP"))
             .unwrap();
         let handle = db.collection("", "sp").unwrap();
@@ -1378,7 +1381,8 @@ fn tail_merge_limit_for_sparse_and_flush_byte_identical() {
     let run_flush_bytes = |batch_sizes: &[usize]| -> BTreeMap<String, Vec<u8>> {
         let d = tempfile::tempdir().unwrap();
         let db = open_db(d.path());
-        db.create_collection("", "sp", sparse_schema(false)).unwrap();
+        db.create_collection("", "sp", sparse_schema(false))
+            .unwrap();
         let mut cursor = 0_usize;
         for &sz in batch_sizes {
             let ids: Vec<i64> = (cursor..cursor + sz).map(|i| i as i64).collect();
@@ -1408,7 +1412,8 @@ fn tail_merge_limit_for_sparse_and_flush_byte_identical() {
     let run_part_flush_bytes = |split: usize| -> BTreeMap<String, Vec<u8>> {
         let d = tempfile::tempdir().unwrap();
         let db = open_db(d.path());
-        db.create_collection("", "sp", sparse_schema(false)).unwrap();
+        db.create_collection("", "sp", sparse_schema(false))
+            .unwrap();
         db.create_partition("", "sp", "p1").unwrap();
         let insert_range = |range: std::ops::Range<usize>, part: &str| {
             let ids: Vec<i64> = range.map(|i| i as i64).collect();
@@ -1474,7 +1479,8 @@ fn parallel_row_filter_segments_admission_and_error_order() {
     let comp = compute(4);
     let dir = tempfile::tempdir().unwrap();
     let db = open_db(dir.path());
-    db.create_collection("", "sp", sparse_schema(false)).unwrap();
+    db.create_collection("", "sp", sparse_schema(false))
+        .unwrap();
     db.create_index("", "sp", "sp", sparse_index_req("IP"))
         .unwrap();
     let handle = db.collection("", "sp").unwrap();
@@ -1492,8 +1498,12 @@ fn parallel_row_filter_segments_admission_and_error_order() {
         .iter()
         .map(|i| dyn_map(i % 10, if i % 2 == 0 { "a" } else { "b" }))
         .collect();
-    db.insert("", "sp", make_sparse_batch(ids1, tags1, vecs1, false, dyns1))
-        .unwrap();
+    db.insert(
+        "",
+        "sp",
+        make_sparse_batch(ids1, tags1, vecs1, false, dyns1),
+    )
+    .unwrap();
 
     let n2 = CHUNK_ROWS + 3;
     let ids2: Vec<i64> = (100_000..100_000 + n2 as i64).collect();
@@ -1506,8 +1516,12 @@ fn parallel_row_filter_segments_admission_and_error_order() {
         .iter()
         .map(|i| dyn_map(i % 10, if i % 2 == 0 { "a" } else { "b" }))
         .collect();
-    db.insert("", "sp", make_sparse_batch(ids2, tags2, vecs2, false, dyns2))
-        .unwrap();
+    db.insert(
+        "",
+        "sp",
+        make_sparse_batch(ids2, tags2, vecs2, false, dyns2),
+    )
+    .unwrap();
 
     // 删除一部分行，并插入第 3 块覆盖 id=1（最小 order）与新增若干行。
     db.delete("", "sp", &[Pk::Int64(3), Pk::Int64(100_002)])
@@ -1756,7 +1770,15 @@ fn parallel_row_filter_segments_admission_and_error_order() {
     let b_req = bm25_req(vec!["rust cache".into(), "bm25 search".into()], 10, false);
     for expr in ["tag == 2 and ds == 'a'", "tag == 999"] {
         ADMISSION_HELD_AT_END.with(|h| h.set(false));
-        assert_rank_matches_fallback_with_grain(&bm_snap, &b_req, &comp, 3, expr, 10, parallel_grain);
+        assert_rank_matches_fallback_with_grain(
+            &bm_snap,
+            &b_req,
+            &comp,
+            3,
+            expr,
+            10,
+            parallel_grain,
+        );
         assert!(ADMISSION_HELD_AT_END.with(|h| h.get()));
     }
     let mut bm_err_snap = bm_handle.read().read_snapshot();
@@ -1779,12 +1801,24 @@ fn parallel_row_filter_segments_admission_and_error_order() {
                     .map(|r| (ci, r))
             })
             .unwrap();
-        if let Some(meta) = Arc::make_mut(&mut bm_err_snap.chunks[ci].data).meta.as_mut() {
+        if let Some(meta) = Arc::make_mut(&mut bm_err_snap.chunks[ci].data)
+            .meta
+            .as_mut()
+        {
             meta[ri].insert("dk".into(), val);
         }
     }
     let bm_err = bm_err_snap
-        .rank_sparse_impl(&b_req, &comp, 3, "dk in [1, 2]", &tz, 10, parallel_grain, false)
+        .rank_sparse_impl(
+            &b_req,
+            &comp,
+            3,
+            "dk in [1, 2]",
+            &tz,
+            10,
+            parallel_grain,
+            false,
+        )
         .err()
         .expect("BM25 multi-segment filter error must propagate");
     assert!(bm_err.to_string().contains("unhashable type: 'dict'"));

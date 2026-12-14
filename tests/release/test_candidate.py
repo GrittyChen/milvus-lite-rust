@@ -85,7 +85,7 @@ def test_matrix_shape():
         diffs = sorted(s for s in stages_ if s.startswith(("differential-", "dump-diff-", "interop")))
         assert diffs == (["differential-3.0.4", "dump-diff-3.0.4"] if platform == "linux-x86_64" else []), platform
     x86 = scorecard.MATRIX["linux-x86_64"]
-    assert x86["differential-3.0.4"] == {"collected": 874, "executed": 874, "group": 405}
+    assert x86["differential-3.0.4"] == {"collected": 876, "executed": 876, "group": 407}
     assert x86["dump-diff-3.0.4"] == {"collected": 20, "executed": 20, "group": 0}
     assert "previous-reader" not in scorecard.MATRIX["linux-aarch64"]
     assert x86["previous-reader"] == {"cases": 7}
@@ -93,7 +93,7 @@ def test_matrix_shape():
 
 def test_scorecard_expect_cli(capsys):
     scorecard.main(["expect", "linux-x86_64", "differential-3.0.4", "group"])
-    assert capsys.readouterr().out == "405\n"
+    assert capsys.readouterr().out == "407\n"
     with pytest.raises(KeyError):
         scorecard.main(["expect", "macos-x86_64", "differential-3.0.4", "collected"])
     with pytest.raises(SystemExit):

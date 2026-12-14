@@ -1184,11 +1184,11 @@ impl ReadSnapshot {
 
         // MemTable（活跃代与冻结代，3.x 中是一个数据源）：优先走按块缓存路线，不满足条件时整体改走原路线。
         if !mem_fallback && !mem_active.is_empty() && bm25.is_some() {
-            let exact = sparse_index::bm25_exact_abs_within_limit(
-                mem_active
-                    .iter()
-                    .map(|&i| postings[i].as_deref().and_then(Postings::bm25_exact_abs_total)),
-            );
+            let exact = sparse_index::bm25_exact_abs_within_limit(mem_active.iter().map(|&i| {
+                postings[i]
+                    .as_deref()
+                    .and_then(Postings::bm25_exact_abs_total)
+            }));
             if !exact {
                 mem_fallback = true;
             }
@@ -1201,22 +1201,22 @@ impl ReadSnapshot {
             mem_fallback = true;
         }
         type MemoryFallbackSource = (usize, Vec<(usize, usize)>, Postings);
-        let memory_fallback: Option<MemoryFallbackSource> = if mem_fallback && !mem_active.is_empty()
-        {
-            let rank = self.chunks[memtable[0].start].source_rank;
-            let (locations, built) = build_memtable_fallback(
-                &self.chunks,
-                &mem_active,
-                field_pos,
-                bm25.is_some(),
-                record_filter.as_ref(),
-                compute,
-                req.negative_top_k,
-            )?;
-            Some((rank, locations, built))
-        } else {
-            None
-        };
+        let memory_fallback: Option<MemoryFallbackSource> =
+            if mem_fallback && !mem_active.is_empty() {
+                let rank = self.chunks[memtable[0].start].source_rank;
+                let (locations, built) = build_memtable_fallback(
+                    &self.chunks,
+                    &mem_active,
+                    field_pos,
+                    bm25.is_some(),
+                    record_filter.as_ref(),
+                    compute,
+                    req.negative_top_k,
+                )?;
+                Some((rank, locations, built))
+            } else {
+                None
+            };
 
         let mut tops: Vec<TopK> = queries.iter().map(|_| TopK::new(metric, take)).collect();
         if take == 0 {
@@ -1322,13 +1322,8 @@ impl ReadSnapshot {
                         .sum();
                     match sparse_index::Bm25Source::from_totals(n, total, k1, b) {
                         Some(source) => {
-                            let idf = memtable_bm25_idf(
-                                &source,
-                                &live_mem,
-                                &chunks,
-                                &queries,
-                                compute,
-                            );
+                            let idf =
+                                memtable_bm25_idf(&source, &live_mem, &chunks, &queries, compute);
                             stats.push((source, idf));
                             Some(Some(stats.len() - 1))
                         }
@@ -6775,7 +6770,10 @@ fn filter_memtable_blocks(
     compute: &Compute,
     grain: FilterGrain,
 ) -> bool {
-    let total: usize = mem_active.iter().map(|&i| chunks[i].live.count_live()).sum();
+    let total: usize = mem_active
+        .iter()
+        .map(|&i| chunks[i].live.count_live())
+        .sum();
     if total == 0 {
         return true;
     }

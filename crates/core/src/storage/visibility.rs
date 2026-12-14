@@ -1272,7 +1272,9 @@ mod tests {
         // 跨 64 位字边界（130 位 = 2 完整字 + 2 位 + 62 个填充位）。
         let len = 130;
         let sup_bools: Vec<bool> = (0..len).map(|i| i % 3 != 0 || i == 129).collect();
-        let sub_bools: Vec<bool> = (0..len).map(|i| (i % 3 != 0 && i % 2 == 0) || i == 129).collect();
+        let sub_bools: Vec<bool> = (0..len)
+            .map(|i| (i % 3 != 0 && i % 2 == 0) || i == 129)
+            .collect();
         let mut extra_bools = sub_bools.clone();
         extra_bools[63] = true; // 落在第 0 字最高位，sup_bools[63] == false
         let sup = SourceBits::from_live(&sup_bools);

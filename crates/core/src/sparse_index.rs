@@ -304,9 +304,7 @@ impl Bm25Source {
     /// 单个词由 df 算出的 IDF（转成 float32 后参与运算）；df 为 0 时没有命中，为 None。
     /// 3.x：`math.log((N - df + 0.5) / (df + 0.5) + 1.0)`。
     pub(crate) fn idf_from_df(&self, df: usize) -> Option<f32> {
-        (df > 0).then(|| {
-            (((self.count - df) as f64 + 0.5) / (df as f64 + 0.5) + 1.0).ln() as f32
-        })
+        (df > 0).then(|| (((self.count - df) as f64 + 0.5) / (df as f64 + 0.5) + 1.0).ln() as f32)
     }
 
     /// 一条查询每个查询词的 IDF（转成 float32 后参与运算）；df 为 0 的词没有命中，为 None。
@@ -670,15 +668,9 @@ mod tests {
             2,
         );
         assert_eq!(exact_bound.bm25_exact_abs_total(), Some(2 * (1_u64 << 24)));
-        let over_bound = build_bm25(
-            [(0, [(1, 16_777_216.0_f32), (2, 1.0_f32)].as_slice())],
-            1,
-        );
+        let over_bound = build_bm25([(0, [(1, 16_777_216.0_f32), (2, 1.0_f32)].as_slice())], 1);
         assert_eq!(over_bound.bm25_exact_abs_total(), None);
-        let neg_over = build_bm25(
-            [(0, [(1, -16_777_216.0_f32), (2, -1.0_f32)].as_slice())],
-            1,
-        );
+        let neg_over = build_bm25([(0, [(1, -16_777_216.0_f32), (2, -1.0_f32)].as_slice())], 1);
         assert_eq!(neg_over.bm25_exact_abs_total(), None);
         let fractional = build_bm25([(0, [(1, 0.5_f32)].as_slice())], 1);
         assert_eq!(fractional.bm25_exact_abs_total(), None);
@@ -725,7 +717,14 @@ mod tests {
         assert!(build_memtable(&data, |_| true, bad_weight).is_err());
         let bad_bytes = SourceBits::from_live(&[true, false, true, false]);
         assert!(build_memtable(&data, |_| true, bad_bytes).is_err());
-        assert!(build_bm25_memtable(&data, |_| true, SourceBits::from_live(&[true, false, true, false])).is_err());
+        assert!(
+            build_bm25_memtable(
+                &data,
+                |_| true,
+                SourceBits::from_live(&[true, false, true, false])
+            )
+            .is_err()
+        );
         // 空值坏行不解码。
         let null_bad = SourceBits::from_live(&[true, true, true, false]);
         assert!(build_memtable(&data, |row| row == 0, null_bad).is_ok());
