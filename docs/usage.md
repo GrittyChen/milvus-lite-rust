@@ -128,7 +128,8 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 | 百万行过滤计数：`$meta["k"] > 500` | 24.2–26.3 ms | 103–105 ms | 29234 ms | 同上 |
 | 百万行过滤计数：`(tag > 10 and tag < 300) or name == "n42"` | 1.53–1.66 ms | 5.26–5.45 ms | 未测 | 同上 |
 | 30 万行未 flush 稀疏检索：`nq1` / `nq32` | 2.50 / 28.88 ms | 19.59 / 62.63 ms | 10 万行已达 7.9 / 14.9 s | [0048 性能对照](testing/0048-memtable-sparse-cache-performance.md) |
-| 30 万行未 flush BM25 检索：`nq1` / `nq32` | 2.19 / 17.52 ms | 2.12 / 11.88 ms | 10 万行已达 4.4 / 9.6 s | 同上 |
+| 30 万行未 flush BM25 检索：`nq1` / `nq32` | 1.50 / 5.75 ms | 2.35 / 12.69 ms | 10 万行已达 4.4 / 9.6 s | [0049 性能对照](testing/0049-bm25-batch-search-performance.md)（3.x 见 [0048 性能对照](testing/0048-memtable-sparse-cache-performance.md)） |
+| 50 万行已提交 BM25 检索：`nq1` / `nq32` / `nq64` | 1.31 / 6.48 / 11.00 ms | 3.13 / 15.02 / 26.53 ms | 1.38 / 33.8 / 67.4 s | [0049 性能对照](testing/0049-bm25-batch-search-performance.md) |
 
 写入期间的峰值仍高于 2.5.1，见上文「后台维护与内存」。批量检索的对照见[批量检索记录](testing/batch-search-performance.md)，只在原生 x86_64 上测得。
 
