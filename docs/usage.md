@@ -10,7 +10,7 @@
 
 ### 安装来源
 
-自 `0.9.0rc2` 起，每个版本在 GitHub Release 发布并通过公开下载核验后，再由上传工作流把同一组 wheel 与 sdist 上传 PyPI（[0042](decisions/0042-pypi-prerelease.md)）；两处的文件逐字节相同，README 的两条安装命令装到的是同一个文件。`0.9.0rc1` 及更早的版本只在 GitHub Release 上（TestPyPI 上用于演练的文件不是发行渠道）。某个版本是否已在 PyPI 上，以该版本的验收记录为准。
+自 `0.9.0rc2` 起，每个版本在 GitHub Release 发布并通过公开下载核验后，再把同一组 wheel 与 sdist 上传 PyPI（[0042](decisions/0042-pypi-prerelease.md)、[0044](decisions/0044-release-and-iteration-process.md)）；两处的文件逐字节相同，README 的两条安装命令装到的是同一个文件。`0.9.0rc1` 及更早的版本只在 GitHub Release 上（TestPyPI 上用于演练的文件不是发行渠道）。某个版本是否已在 PyPI 上，以 PyPI 页面与该版本的正式运行记录（1.0.1 及之前另见验收记录）为准。
 
 从 PyPI 安装时，命令中的 `--only-binary` 只作用于本包：不受支持的平台上没有对应的 wheel，安装直接失败，不会下载 sdist 在本机构建。不写版本号的按名安装取到 PyPI 上最新的正式版本（自 `1.0.0` 起），README 仍始终写明版本号。
 
@@ -43,11 +43,11 @@ sdist 在验收矩阵内的平台上纳入验收；musl、其他架构与更低 
 | macOS arm64 | macOS 11 | GitHub 托管 `macos-15` |
 | macOS x86_64（Intel） | macOS 11 | GitHub 托管 `macos-15-intel`，原生执行 |
 
-四个平台执行相同的适用门槛：正式 wheel 的归档与二进制检查；Rust 默认与故障注入构建的单测；CPython 3.10 与 3.15 上两条 SDK（pymilvus 2.6 与 3.0）的端到端全套；CPython 3.10 上两条 SDK 的 dump 端到端；3.11–3.14 的联合冒烟；正式 wheel 上与官方 3.x 的差分（含 dump）及 Arrow 15 / 25 / 26 的数据互通；故障注入测试包的恢复专项。Linux 另验 LOCK、strace 与容器 PID 1。
+四个平台在正式发行运行中执行相同的适用门槛：正式 wheel 与 FI wheel 的归档与二进制检查；Rust 默认与故障注入构建的单测；CPython 3.10 与 3.15 上两条 SDK（pymilvus 2.6 与 3.0）的端到端全套；CPython 3.10 上两条 SDK 的 dump 端到端；3.11–3.14 的联合冒烟；故障注入测试包的恢复专项与合并测试。正式 wheel 字节上的 3.0 线完整差分（含 dump）在 Linux x86_64 上执行，其余差分（Linux x86_64 的 2.6 线与其他平台的两条 SDK 线）与各平台的 Arrow 15 / 25 / 26 数据互通由持续集成的对照层与每晚全量运行（含 Intel Mac）覆盖；Linux 另验 LOCK、strace、容器 PID 1 与上一版本读取新目录（Linux x86_64）（[0044](decisions/0044-release-and-iteration-process.md) 第 7 条）。
 
 - Linux 在 glibc 2.28 的容器中运行，宿主内核是托管机器的较新版本；托管机器没有 macOS 11，最低系统版本由二进制检查核对，没有在 macOS 11 真机上运行。真实断电不在验收范围内。
 - Python 元数据为 `>=3.10`，不预先封顶；验证窗口是 GIL CPython 3.10–3.15，未测的新版本不据此宣称通过。3.10 是兼容下限，不代表承诺解释器的安全维护。
-- 每个版本的实际验收结果以 Release 附件中的候选结果与 Release 正文链接的验收记录为准。
+- 每个版本的实际验收结果以 Release 正文与附件中的候选结果 JSON 为准（1.0.1 及之前另见验收记录）。
 
 ## 嵌入使用
 
@@ -115,7 +115,7 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 
 ## 性能
 
-以下是同机对照（原生 x86_64 服务器容器，128 维 FLAT，各记录中的数据集与轮次），只适用于各自记录中的测量场景，不保证任意负载都优于官方 2.5.1 或 3.x。
+以下是同机对照（原生 x86_64 服务器容器，稠密向量为 128 维 FLAT，稀疏与 BM25 为 `SPARSE_INVERTED_INDEX`，各记录中的数据集与轮次），只适用于各自记录中的测量场景，不保证任意负载都优于官方 2.5.1 或 3.x。
 
 | 场景 | 本实现 | 2.5.1 | 3.x | 记录 |
 | --- | --- | --- | --- | --- |
@@ -124,9 +124,11 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 | 百万行写入并 flush 后的服务端内存（Linux） | 约 742 MiB | 约 930 MiB | — | [分配器保留内存](testing/allocator-retention.md) |
 | 百万行写入期间的进程内存峰值 | 约 1229–1309 MiB | 约 940 MiB | — | [Parquet 行组上限](testing/parquet-row-group-memory.md) |
 | 百万行 nq1000、limit 1000 检索，不含客户端构造结果 / 全程 | 1.8–1.9 s / 4.4–4.5 s | 2.55 s / 5.35 s | 单次约 200 s，未完成测量 | [大 limit 检索](testing/large-limit-search-performance.md) |
-| 百万行过滤计数：`like` 前缀 / 后缀 | 12 / 14 ms | 13 / 126 ms | 2145 ms / 未测 | [过滤性能](testing/filter-performance.md) |
-| 百万行过滤计数：`$meta["k"] > 500` | 128–135 ms | 103 ms | 28747 ms | 同上 |
-| 百万行过滤计数：`(a and b) or c` | 15 ms | 7–9 ms | 未测 | 同上 |
+| 百万行过滤计数：`like` 前缀 / 后缀 | 2.98–3.02 / 1.93–2.43 ms | 13.2–13.5 / 126–127 ms | 2142 ms / 未测 | [过滤性能](testing/filter-performance.md#块粒度统一0047) |
+| 百万行过滤计数：`$meta["k"] > 500` | 24.2–26.3 ms | 103–105 ms | 29234 ms | 同上 |
+| 百万行过滤计数：`(tag > 10 and tag < 300) or name == "n42"` | 1.53–1.66 ms | 5.26–5.45 ms | 未测 | 同上 |
+| 30 万行未 flush 稀疏检索：`nq1` / `nq32` | 2.50 / 28.88 ms | 19.59 / 62.63 ms | 10 万行已达 7.9 / 14.9 s | [0048 性能对照](testing/0048-memtable-sparse-cache-performance.md) |
+| 30 万行未 flush BM25 检索：`nq1` / `nq32` | 2.19 / 17.52 ms | 2.12 / 11.88 ms | 10 万行已达 4.4 / 9.6 s | 同上 |
 
 写入期间的峰值仍高于 2.5.1，见上文「后台维护与内存」。批量检索的对照见[批量检索记录](testing/batch-search-performance.md)，只在原生 x86_64 上测得。
 

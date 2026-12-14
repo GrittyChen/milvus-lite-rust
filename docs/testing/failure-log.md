@@ -17,6 +17,11 @@
 
 | 日期 | 运行 | attempt | job | 用例 | 特征 | 处置 |
 | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-05 | 47461080502 | 1 | python-3.0.4 (macos-15) | tests/sharding/test_sharding.py::test_driver_signal_terminates_every_shard_and_records_failure[15] | 夜间运行中 driver.wait(timeout=30) 触发 subprocess.TimeoutExpired，无崩溃报告；artifact 上传因冒号路径失败且用例未抓取超时输出，残留进程被执行机清理；已于 bf43f41 补齐现场抓取与清理，Linux x86_64 服务器定向重复 200 轮不复现（故障平台为 macos-15） | 偶发 |
+| 2026-12-10 | 48500141490 | 1 | rust (macos-15) | filters_do_not_allocate_per_row | 进程级分配计数纳入 libtest 60s 提示线程分配，报 [parallel] malloc +3 超出余量 2 | 缺陷，31e95f2 修复 |
+| 2026-12-10 | 48500141490 | 1 | rust (ubuntu-24.04-arm) | filters_do_not_allocate_per_row | 进程级分配计数纳入 libtest 60s 提示线程分配，报 [parallel] malloc +3 超出余量 2 | 缺陷，31e95f2 修复 |
+| 2026-12-10 | 48500141490 | 2 | rust (ubuntu-24.04-arm) | filters_do_not_allocate_per_row | 进程级分配计数纳入 libtest 60s 提示线程分配，报 [parallel] malloc +3 超出余量 2 | 缺陷，31e95f2 修复 |
+| 2026-12-12 | 48961388161 | 1 | interop (macos-15-intel) | tests/storage_interop/test_cross_implementation.py::test_every_wal_byte_cut_and_middle_corruption_matches_reader[MILVUS_LITE_ARROW25_PYTHON] | 夜间运行中 shard-1 该用例单次失败，无崩溃报告；artifact 上传因冒号路径失败未留分片日志，已于 bf43f41 改为经 collect_records.sh 收集；前晚同提交 31e95f2（48756872844）与次晚 26261c2（49084534159）夜间运行均通过，Linux x86_64 服务器定向重复 200 轮不复现（故障平台为 macos-15-intel） | 偶发 |
 | 2026-12-14 | 49210208475 | 1 | rust (ubuntu-24.04) | cargo fmt --all -- --check | 代码未按 rustfmt 格式化 | 缺陷，f83652d 修复 |
 | 2026-12-14 | 49210208475 | 1 | rust (ubuntu-24.04-arm) | cargo fmt --all -- --check | 代码未按 rustfmt 格式化 | 缺陷，f83652d 修复 |
 | 2026-12-14 | 49210208475 | 1 | rust (macos-15) | cargo fmt --all -- --check | 代码未按 rustfmt 格式化 | 缺陷，f83652d 修复 |
