@@ -62,9 +62,67 @@ impl Comparison {
         }
     }
 }
+/// 主键 `in` 预构查找表（编译期一次性建立，避免逐块构造 `HashSet` 与重复排序）。
+#[derive(Debug)]
+pub(super) enum PkInKeys {
+    IntBits { min: i64, span: u64, bits: Vec<u64> },
+    Ints(Vec<i64>),
+    Strings(Vec<String>),
+}
+
+const PK_IN_BITMAP_SPAN: u64 = 1 << 16;
+
+impl PkInKeys {
+    fn prepare(column: usize, values: &[Literal], schema: &CollectionSchema) -> Option<Self> {
+        let field = schema.fields.get(column)?;
+        if field.nullable {
+            return None;
+        }
+        match field.data_type {
+            DataType::Int64 => {
+                let mut keys = Vec::with_capacity(values.len());
+                for lit in values {
+                    let Literal::Int(text) = lit else {
+                        return None;
+                    };
+                    keys.push(text.parse::<i64>().ok()?);
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                match (keys.first(), keys.last()) {
+                    (Some(&min), Some(&max)) if max.abs_diff(min) < PK_IN_BITMAP_SPAN => {
+                        let span = max.abs_diff(min) + 1;
+                        let mut bits = vec![0_u64; span.div_ceil(64) as usize];
+                        for &key in &keys {
+                            let offset = key.abs_diff(min);
+                            bits[(offset >> 6) as usize] |= 1_u64 << (offset & 63);
+                        }
+                        Some(Self::IntBits { min, span, bits })
+                    }
+                    _ => Some(Self::Ints(keys)),
+                }
+            }
+            DataType::VarChar => {
+                let mut keys = Vec::with_capacity(values.len());
+                for lit in values {
+                    let Literal::String(text) = lit else {
+                        return None;
+                    };
+                    keys.push(text.clone());
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                Some(Self::Strings(keys))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Predicate {
     pub(super) terms: Vec<Term>,
+    pub(super) pk_in: Option<(usize, PkInKeys)>,
     pub(super) field_names: Option<Vec<String>>,
     pub(super) tree: Option<super::tree::Tree>,
 }
@@ -208,6 +266,7 @@ impl Predicate {
         let Some(ast) = &parsed.ast else {
             return Ok(Self {
                 terms: Vec::new(),
+                pk_in: None,
                 field_names: None,
                 tree: None,
             });
@@ -216,6 +275,7 @@ impl Predicate {
             let tree = super::tree::Tree::compile(parsed, schema)?;
             return Ok(Self {
                 terms: Vec::new(),
+                pk_in: None,
                 field_names: Some(schema.fields.iter().map(|f| f.name.clone()).collect()),
                 tree: Some(tree),
             });
@@ -485,8 +545,21 @@ impl Predicate {
             }
             Term::In { operand, .. } => matches!(operand, Operand::Dynamic(_)),
         });
+        let pk_in = if !dynamic
+            && let [
+                Term::In {
+                    operand: Operand::Column(col),
+                    values,
+                },
+            ] = terms.as_slice()
+        {
+            PkInKeys::prepare(*col, values, schema).map(|keys| (*col, keys))
+        } else {
+            None
+        };
         Ok(Self {
             terms,
+            pk_in,
             field_names: dynamic.then(|| schema.fields.iter().map(|f| f.name.clone()).collect()),
             tree: None,
         })
@@ -521,6 +594,10 @@ impl Predicate {
         } else {
             self.evaluate(columns, live)
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.tree.is_none()
     }
 
     pub(crate) fn requires_source_rows(&self) -> bool {
@@ -658,6 +735,50 @@ impl Predicate {
                     let Operand::Column(column) = operand else {
                         return Err(unsupported());
                     };
+                    if let Some((pk_col, keys)) = &self.pk_in
+                        && *pk_col == *column
+                    {
+                        match (keys, columns.column(*column)) {
+                            (
+                                PkInKeys::IntBits { min, span, bits },
+                                ColumnRef::Data(ColumnData::Int64(values)),
+                            ) => {
+                                let (min, span) = (*min, *span);
+                                out.filter_live_in_place(|row| {
+                                    let offset = values[row].wrapping_sub(min) as u64;
+                                    offset < span
+                                        && (bits[(offset >> 6) as usize] >> (offset & 63)) & 1 == 1
+                                });
+                                continue;
+                            }
+                            (PkInKeys::Ints(keys), ColumnRef::Data(ColumnData::Int64(values))) => {
+                                if keys.is_empty() {
+                                    out = SourceBits::new(live.len);
+                                } else {
+                                    out.filter_live_in_place(|row| {
+                                        keys.binary_search(&values[row]).is_ok()
+                                    });
+                                }
+                                continue;
+                            }
+                            (PkInKeys::Strings(keys), col_ref) if col_ref.validity().is_none() => {
+                                if let Some(values) = col_ref.strings() {
+                                    if keys.is_empty() {
+                                        out = SourceBits::new(live.len);
+                                    } else {
+                                        out.filter_live_in_place(|row| {
+                                            keys.binary_search_by(|k| {
+                                                k.as_str().cmp(values.get(row))
+                                            })
+                                            .is_ok()
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     for lit in values {
                         validate_literal(&Operand::Literal(lit.clone()))?;
                     }
@@ -834,6 +955,8 @@ pub(super) fn value<'a, C: ColumnSet + ?Sized>(
             let column = columns.column(*i);
             if let Some(strings) = column.strings() {
                 Scalar::String(strings.get(row))
+            } else if let Some(bits) = column.bits() {
+                Scalar::Bool(bits.get(row))
             } else {
                 match column.data() {
                     Some(ColumnData::Int8(v)) => Scalar::Int(i64::from(v[row])),
@@ -874,36 +997,23 @@ fn compare_column(
     live: &SourceBits,
     out: &mut SourceBits,
 ) -> Result<()> {
-    if let Some(validity) = column.validity() {
-        let mut valid = live.clone();
-        valid.intersect(validity.bits());
-        compare_valid(column, constant, op, &valid, out)?;
-        out.intersect(&valid);
-        return Ok(());
-    }
-    compare_valid(column, constant, op, live, out)
-}
-/// 有效位已并入 `live` 之后的比较。
-fn compare_valid(
-    column: ColumnRef<'_>,
-    constant: Scalar<'_>,
-    op: Comparison,
-    live: &SourceBits,
-    out: &mut SourceBits,
-) -> Result<()> {
+    let validity = column.validity();
     if let Some(strings) = column.strings() {
         let Scalar::String(constant) = constant else {
             return Err(unsupported());
         };
+        if let Some(validity) = validity {
+            out.intersect(validity.bits());
+        }
         match strings {
             Strings::Owned(values) => {
-                compare_values(values, constant, |v| v.as_str(), op, live, out);
+                compare_values(values, constant, |v| v.as_str(), op, out);
             }
-            Strings::Borrowed(values) => compare_values(values, constant, |v| *v, op, live, out),
+            Strings::Borrowed(values) => compare_values(values, constant, |v| *v, op, out),
         }
         return Ok(());
     }
-    let Some(column) = column.data() else {
+    let Some(data) = column.data() else {
         return Err(unsupported());
     };
     macro_rules! integer {
@@ -911,20 +1021,33 @@ fn compare_valid(
             let values = $values;
             match constant {
                 Scalar::Int(constant) => {
-                    compare_values(values, constant, |v| i64::from(*v), op, live, out);
+                    if let Some(validity) = validity {
+                        out.intersect(validity.bits());
+                    }
+                    compare_values(values, constant, |v| i64::from(*v), op, out);
                 }
                 Scalar::Float(constant) => {
                     // S1 只比较字段与字面量；整数列只有配 float64 字面量才会提升。
-                    for row in live.live_rows() {
-                        check_integer_range(i64::from(values[row]), 9_007_199_254_740_992)?;
+                    // 越界检查仍覆盖原来的全部非空活行，不被前序合取项短路。
+                    if let Some(validity) = validity {
+                        for row in live.live_rows() {
+                            if validity.get(row) {
+                                check_integer_range(i64::from(values[row]), 9_007_199_254_740_992)?;
+                            }
+                        }
+                        out.intersect(validity.bits());
+                    } else {
+                        for row in live.live_rows() {
+                            check_integer_range(i64::from(values[row]), 9_007_199_254_740_992)?;
+                        }
                     }
-                    compare_values(values, constant, |v| i64::from(*v) as f64, op, live, out);
+                    compare_values(values, constant, |v| i64::from(*v) as f64, op, out);
                 }
                 _ => return Err(unsupported()),
             }
         }};
     }
-    match column {
+    match data {
         ColumnData::Int8(values) => integer!(values),
         ColumnData::Int16(values) => integer!(values),
         ColumnData::Int32(values) => integer!(values),
@@ -933,19 +1056,28 @@ fn compare_valid(
             let Scalar::Float(constant) = constant else {
                 return Err(unsupported());
             };
-            compare_values(values, constant, |v| f64::from(*v), op, live, out);
+            if let Some(validity) = validity {
+                out.intersect(validity.bits());
+            }
+            compare_values(values, constant, |v| f64::from(*v), op, out);
         }
         ColumnData::Double(values) => {
             let Scalar::Float(constant) = constant else {
                 return Err(unsupported());
             };
-            compare_values(values, constant, |v| *v, op, live, out);
+            if let Some(validity) = validity {
+                out.intersect(validity.bits());
+            }
+            compare_values(values, constant, |v| *v, op, out);
         }
         ColumnData::Bool(values) => {
             let Scalar::Bool(constant) = constant else {
                 return Err(unsupported());
             };
-            compare_values(values, constant, |v| *v, op, live, out);
+            if let Some(validity) = validity {
+                out.intersect(validity.bits());
+            }
+            compare_values(values, constant, |v| *v, op, out);
         }
         _ => return Err(unsupported()),
     }
@@ -966,21 +1098,16 @@ fn compare_values<'a, T, U: PartialOrd + Copy>(
     constant: U,
     convert: impl Fn(&'a T) -> U,
     op: Comparison,
-    live: &SourceBits,
     out: &mut SourceBits,
 ) {
     match op {
-        Comparison::Equal => out.intersect_matching(live, |row| convert(&values[row]) == constant),
-        Comparison::NotEqual => {
-            out.intersect_matching(live, |row| convert(&values[row]) != constant)
-        }
-        Comparison::Less => out.intersect_matching(live, |row| convert(&values[row]) < constant),
-        Comparison::LessEqual => {
-            out.intersect_matching(live, |row| convert(&values[row]) <= constant)
-        }
-        Comparison::Greater => out.intersect_matching(live, |row| convert(&values[row]) > constant),
+        Comparison::Equal => out.filter_live_in_place(|row| convert(&values[row]) == constant),
+        Comparison::NotEqual => out.filter_live_in_place(|row| convert(&values[row]) != constant),
+        Comparison::Less => out.filter_live_in_place(|row| convert(&values[row]) < constant),
+        Comparison::LessEqual => out.filter_live_in_place(|row| convert(&values[row]) <= constant),
+        Comparison::Greater => out.filter_live_in_place(|row| convert(&values[row]) > constant),
         Comparison::GreaterEqual => {
-            out.intersect_matching(live, |row| convert(&values[row]) >= constant)
+            out.filter_live_in_place(|row| convert(&values[row]) >= constant)
         }
     }
 }
@@ -1019,6 +1146,12 @@ mod tests {
             };
             for row in 0..live.len {
                 if !live.get(row) {
+                    continue;
+                }
+                if matches!(left, Operand::Column(i) if columns[*i].is_null(row))
+                    || matches!(right, Operand::Column(i) if columns[*i].is_null(row))
+                {
+                    out.set(row, false);
                     continue;
                 }
                 let a = a
@@ -1328,5 +1461,134 @@ mod tests {
                 assert_eq!(actual, expected, "{expr}, {active:?}");
             }
         }
+    }
+
+    #[test]
+    fn pk_in_keys_bitmap_edges_and_fallback_match_hashed_model() {
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![pk],
+            enable_dynamic_field: false,
+            properties: vec![],
+        };
+        let cases = [
+            ("id in []", Some("ints")),
+            ("id in [0, 65535]", Some("bits")),
+            ("id in [0, 65536]", Some("ints")),
+            (
+                "id in [-9223372036854775808, -9223372036854710273]",
+                Some("bits"),
+            ),
+            (
+                "id in [9223372036854710272, 9223372036854775807]",
+                Some("bits"),
+            ),
+            (
+                "id in [-9223372036854775808, 9223372036854775807]",
+                Some("ints"),
+            ),
+            ("id in [9223372036854775808]", None),
+            ("id in [1, 2.0]", None),
+        ];
+        let values = ColumnData::Int64(vec![
+            i64::MIN,
+            i64::MIN + 65535,
+            i64::MIN + 65536,
+            -1,
+            0,
+            1,
+            2,
+            65535,
+            65536,
+            i64::MAX - 65535,
+            i64::MAX,
+        ]);
+        let columns = [values];
+        for (expr, expected_kind) in cases {
+            let p = Predicate::compile(expr, &schema).unwrap();
+            let actual_kind = p.pk_in.as_ref().map(|(_, k)| match k {
+                PkInKeys::IntBits { .. } => "bits",
+                PkInKeys::Ints(_) => "ints",
+                PkInKeys::Strings(_) => "strings",
+            });
+            assert_eq!(actual_kind, expected_kind, "{expr}");
+            for live in [
+                SourceBits::all_ones(11),
+                SourceBits::from_live(&[
+                    true, false, true, false, true, false, true, false, true, false, true,
+                ]),
+                SourceBits::new(11),
+            ] {
+                let actual = p
+                    .evaluate(&columns, &live)
+                    .map(|b| b.live_rows().collect::<Vec<_>>())
+                    .map_err(|e| e.to_string());
+                let expected = in_model(&p, &columns, &live)
+                    .map(|b| b.live_rows().collect::<Vec<_>>())
+                    .map_err(|e| e.to_string());
+                assert_eq!(actual, expected, "{expr} live={}", live.count_live());
+            }
+        }
+        // VarChar 主键预构 Strings 变体（含空列表与非空列表）。
+        let mut str_pk = FieldSchema::new("id", DataType::VarChar);
+        str_pk.is_primary = true;
+        let str_schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![str_pk],
+            enable_dynamic_field: false,
+            properties: vec![],
+        };
+        let str_cols = [ColumnData::VarChar(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+        ])];
+        for expr in ["id in []", "id in ['c', 'a', 'a']"] {
+            let p = Predicate::compile(expr, &str_schema).unwrap();
+            assert!(matches!(p.pk_in, Some((0, PkInKeys::Strings(_)))), "{expr}");
+            let live = SourceBits::all_ones(3);
+            assert_eq!(
+                p.evaluate(&str_cols, &live).unwrap(),
+                in_model(&p, &str_cols, &live).unwrap(),
+                "{expr}"
+            );
+        }
+        // 可空 Int64 配浮点字面量：NULL 行底层越界载荷不报错，非空越界行即使被前序 and 滤掉仍报错。
+        let mut nx = FieldSchema::new("x", DataType::Int64);
+        nx.nullable = true;
+        let nullable_schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![nx],
+            enable_dynamic_field: false,
+            properties: vec![],
+        };
+        let null_payload_col = [ColumnData::Nullable {
+            values: Box::new(ColumnData::Int64(vec![1, i64::MAX, 2])),
+            validity: crate::data::Validity::from_bools(&[true, false, true]),
+        }];
+        let p = Predicate::compile("x < 0 and x > 1.0", &nullable_schema).unwrap();
+        let live = SourceBits::all_ones(3);
+        assert_eq!(
+            p.evaluate(&null_payload_col, &live).unwrap(),
+            SourceBits::new(3)
+        );
+        assert_eq!(
+            p.evaluate(&null_payload_col, &live).unwrap(),
+            scalar_model(&p, &null_payload_col, &live).unwrap()
+        );
+        let live_bad_col = [ColumnData::Nullable {
+            values: Box::new(ColumnData::Int64(vec![1, i64::MAX, 9_007_199_254_740_993])),
+            validity: crate::data::Validity::from_bools(&[true, false, true]),
+        }];
+        let err = p.evaluate(&live_bad_col, &live).unwrap_err().to_string();
+        assert!(err.contains("9007199254740993"), "{err}");
+        assert_eq!(
+            err,
+            scalar_model(&p, &live_bad_col, &live)
+                .unwrap_err()
+                .to_string(),
+        );
     }
 }

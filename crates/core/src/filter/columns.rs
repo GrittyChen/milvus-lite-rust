@@ -29,31 +29,35 @@ enum Temporal {
     Timestamp,
     Interval,
 }
-/// 一列的值：原列或算出的列，或整源路线借用的字符串列（[`Texts`]）。
+/// 一列的值：原列或算出的列、整源路线借用的字符串列（[`Texts`]），或位打包布尔列（[`SourceBits`]）。
 #[derive(Clone)]
 enum Data<'a> {
     Column(Cow<'a, ColumnData>),
     Text(&'a Texts<'a>),
+    Bits(SourceBits),
 }
-/// 借用字符串列的类型：空的 VARCHAR。
+/// 借用字符串列与位打包布尔列的类型哨兵（只用于类型判断，绝不索引元素）。
 static TEXT_TYPE: ColumnData = ColumnData::VarChar(Vec::new());
+static BOOL_TYPE: ColumnData = ColumnData::Bool(Vec::new());
 impl Data<'_> {
-    /// 判断类型用的原列；借用的字符串列给出空的 VARCHAR（[`TEXT_TYPE`]），只表示类型，它的值经
-    /// [`ColumnRef::strings`] 读。
+    /// 判断类型用的原列；借用字符串列给出 [`TEXT_TYPE`]、位打包布尔列给出 [`BOOL_TYPE`]，
+    /// 值分别经 [`ColumnRef::strings`] / [`ColumnRef::bits`] 读。
     fn column(&self) -> &ColumnData {
         match self {
             Self::Column(data) => data,
             Self::Text(_) => &TEXT_TYPE,
+            Self::Bits(_) => &BOOL_TYPE,
         }
     }
     fn get(&self) -> ColumnRef<'_> {
         match self {
             Self::Column(data) => ColumnRef::Data(data),
             Self::Text(texts) => ColumnRef::Text(texts),
+            Self::Bits(bits) => ColumnRef::Bits(bits),
         }
     }
 }
-/// 借用一列：原列去掉可空包装（有效位另取），字符串列原样借用。
+/// 借用一列：原列去掉可空包装（有效位另取），字符串列与位打包布尔列原样借用。
 fn borrowed(column: ColumnRef<'_>) -> (Data<'_>, Shape) {
     match column {
         ColumnRef::Data(data) => (
@@ -61,6 +65,7 @@ fn borrowed(column: ColumnRef<'_>) -> (Data<'_>, Shape) {
             shape(data.values()),
         ),
         ColumnRef::Text(texts) => (Data::Text(texts), Shape::String),
+        ColumnRef::Bits(bits) => (Data::Bits(bits.clone()), Shape::Bool),
     }
 }
 /// 物化好的动态键：值、有效位与推断出的形状；求值时节点列借用它。
@@ -86,18 +91,26 @@ impl Column<'_> {
     }
     #[cfg(test)]
     fn boolean(&self, row: usize) -> ColumnResult<bool> {
-        if let ColumnData::Bool(values) = self.data.column() {
-            Ok(values[self.index(row)])
-        } else {
-            Err(Failure::Fatal(EngineError::Storage(
+        match &self.data {
+            Data::Bits(bits) => Ok(bits.get(self.index(row))),
+            Data::Column(data) => {
+                if let ColumnData::Bool(values) = data.values() {
+                    Ok(values[self.index(row)])
+                } else {
+                    Err(Failure::Fatal(EngineError::Storage(
+                        "column boolean node lost type".into(),
+                    )))
+                }
+            }
+            Data::Text(_) => Err(Failure::Fatal(EngineError::Storage(
                 "column boolean node lost type".into(),
-            )))
+            ))),
         }
     }
 }
-fn booleans(values: Vec<bool>, valid: SourceBits) -> Column<'static> {
+fn bits_column(values: SourceBits, valid: SourceBits) -> Column<'static> {
     Column {
-        data: Data::Column(Cow::Owned(ColumnData::Bool(values))),
+        data: Data::Bits(values),
         valid,
         shape: Shape::Bool,
         scalar: false,
@@ -105,7 +118,7 @@ fn booleans(values: Vec<bool>, valid: SourceBits) -> Column<'static> {
     }
 }
 fn all(n: usize) -> SourceBits {
-    SourceBits::from_live(&vec![true; n])
+    SourceBits::all_ones(n)
 }
 struct Pair<'a>(ColumnRef<'a>, ColumnRef<'a>);
 impl ColumnSet for Pair<'_> {
@@ -270,19 +283,18 @@ fn compare(
         }
     }
     let valid = both_valid(a, b, n);
-    if let Some(mut values) = typed_compare(a, b, op, precision, n) {
-        mask(&mut values, &valid);
-        return Ok(booleans(values, valid));
+    if let Some(values) = typed_compare(a, b, op, precision, n, &valid) {
+        return Ok(bits_column(values, valid));
     }
-    let mut values = vec![false; n];
-    for (row, value) in values.iter_mut().enumerate() {
-        if valid.get(row) {
-            let a = eval::value(&left, &pair, a.index(row), precision).map_err(Failure::Kernel)?;
-            let b = eval::value(&right, &pair, b.index(row), precision).map_err(Failure::Kernel)?;
-            *value = scalar_compare(a, b, op)?;
+    let mut words = vec![0_u64; n.div_ceil(64)];
+    for row in valid.live_rows() {
+        let a = eval::value(&left, &pair, a.index(row), precision).map_err(Failure::Kernel)?;
+        let b = eval::value(&right, &pair, b.index(row), precision).map_err(Failure::Kernel)?;
+        if scalar_compare(a, b, op)? {
+            words[row / 64] |= 1_u64 << (row % 64);
         }
     }
-    Ok(booleans(values, valid))
+    Ok(bits_column(SourceBits::from_words(n, words), valid))
 }
 
 /// 一侧的有效位按 `n` 行展开成字：标量广播（填充位由 [`SourceBits::from_words`] 清掉）。
@@ -298,45 +310,81 @@ fn both_valid(a: &Column<'_>, b: &Column<'_>, n: usize) -> SourceBits {
     let (x, y) = (valid_words(a, n), valid_words(b, n));
     SourceBits::from_words(n, x.iter().zip(y.iter()).map(|(x, y)| x & y).collect())
 }
-/// 无效行的值清成 false，与逐行写入的结果逐位相同。
-fn mask(values: &mut [bool], valid: &SourceBits) {
-    for (chunk, word) in values.chunks_mut(64).zip(valid.words()) {
-        for (bit, value) in chunk.iter_mut().enumerate() {
-            *value &= word >> bit & 1 == 1;
+/// 布尔列的值按字打包；位打包布尔列零拷贝借用；不是布尔列时返回 None，由调用方决定是否报错。
+fn bool_words<'a>(column: &'a Column<'_>, n: usize) -> Option<Cow<'a, [u64]>> {
+    match &column.data {
+        Data::Bits(bits) => Some(if column.scalar {
+            let word = if bits.get(0) { u64::MAX } else { 0 };
+            Cow::Owned(vec![word; n.div_ceil(64)])
+        } else {
+            Cow::Borrowed(bits.words())
+        }),
+        Data::Column(data) => {
+            let ColumnData::Bool(values) = data.values() else {
+                return None;
+            };
+            Some(if column.scalar {
+                let word = if values[0] { u64::MAX } else { 0 };
+                Cow::Owned(vec![word; n.div_ceil(64)])
+            } else {
+                Cow::Owned(
+                    values[..n]
+                        .chunks(64)
+                        .map(|chunk| {
+                            chunk
+                                .iter()
+                                .enumerate()
+                                .fold(0_u64, |acc, (bit, &v)| acc | (u64::from(v) << bit))
+                        })
+                        .collect(),
+                )
+            })
         }
+        Data::Text(_) => None,
     }
-}
-fn unpack(words: &[u64], n: usize) -> Vec<bool> {
-    (0..n)
-        .map(|row| words[row / 64] >> (row % 64) & 1 == 1)
-        .collect()
-}
-/// 布尔列的值按字打包；不是布尔列时返回 None，由调用方决定是否报错。
-fn bool_words(column: &Column<'_>, n: usize) -> Option<Vec<u64>> {
-    let ColumnData::Bool(values) = column.data.column() else {
-        return None;
-    };
-    Some(if column.scalar {
-        let word = if values[0] { u64::MAX } else { 0 };
-        vec![word; n.div_ceil(64)]
-    } else {
-        SourceBits::from_live(&values[..n]).words().to_vec()
-    })
 }
 fn lost_boolean() -> Failure {
     Failure::Fatal(EngineError::Storage("column boolean node lost type".into()))
 }
 
-/// 逐行比较两侧的值，不看有效位（调用方再按有效位清零）。
+/// 仅在 `valid` 置位行上按 64 位字直写谓词结果；无效行与尾部填充位恒为 0。
+fn pack_masked(n: usize, valid: &SourceBits, mut pred: impl FnMut(usize) -> bool) -> SourceBits {
+    let mut words = Vec::with_capacity(n.div_ceil(64));
+    for (index, &vword) in valid.words().iter().enumerate() {
+        if vword == 0 {
+            words.push(0);
+            continue;
+        }
+        let base = index * 64;
+        let mut word = 0_u64;
+        if vword == u64::MAX {
+            for bit in 0..64 {
+                word |= u64::from(pred(base + bit)) << bit;
+            }
+        } else {
+            let mut rem = vword;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                word |= u64::from(pred(base + bit)) << bit;
+                rem &= rem - 1;
+            }
+        }
+        words.push(word);
+    }
+    SourceBits::from_words(n, words)
+}
+
+/// 逐行比较两侧的值并按 `valid` 掩码直写 64 位字（无效行恒为 0）。
 fn rows<T: PartialOrd>(
     n: usize,
+    valid: &SourceBits,
     a: impl Fn(usize) -> T,
     b: impl Fn(usize) -> T,
     op: Comparison,
-) -> Vec<bool> {
+) -> SourceBits {
     macro_rules! run {
         ($cmp:tt) => {
-            (0..n).map(|row| a(row) $cmp b(row)).collect()
+            pack_masked(n, valid, |row| a(row) $cmp b(row))
         };
     }
     match op {
@@ -356,7 +404,8 @@ fn typed_compare(
     op: Comparison,
     precision: u8,
     n: usize,
-) -> Option<Vec<bool>> {
+    valid: &SourceBits,
+) -> Option<SourceBits> {
     // 列放在左侧；`a < b` 与 `b > a` 对浮点（含 NaN）同样成立。
     let (column, other, op) = if a.scalar {
         (b, a, op.reversed())
@@ -378,9 +427,9 @@ fn typed_compare(
             let right = $right;
             if other.scalar {
                 let constant = right(0);
-                rows(n, $left, |_| constant, op)
+                rows(n, valid, $left, |_| constant, op)
             } else {
-                rows(n, $left, right, op)
+                rows(n, valid, $left, right, op)
             }
         }};
     }
@@ -393,12 +442,26 @@ fn typed_compare(
             Some(against!(|row| x.get(row), |row: usize| y.get(row)))
         }
         (Shape::Bool, Shape::Bool) => {
-            let (ColumnData::Bool(x), ColumnData::Bool(y)) =
-                (column.data.column().values(), other.data.column().values())
-            else {
+            let (Some(x), Some(y)) = (bool_words(column, n), bool_words(other, n)) else {
                 return None;
             };
-            Some(against!(|row| x[row], |row: usize| y[row]))
+            let words: Vec<u64> = x
+                .iter()
+                .zip(y.iter())
+                .zip(valid.words().iter())
+                .map(|((&x, &y), &v)| {
+                    let cmp = match op {
+                        Comparison::Equal => !(x ^ y),
+                        Comparison::NotEqual => x ^ y,
+                        Comparison::Less => !x & y,
+                        Comparison::LessEqual => !x | y,
+                        Comparison::Greater => x & !y,
+                        Comparison::GreaterEqual => x | !y,
+                    };
+                    cmp & v
+                })
+                .collect();
+            Some(SourceBits::from_words(n, words))
         }
         (Shape::Int | Shape::Float, Shape::Int | Shape::Float) => {
             numeric(column)?;
@@ -778,7 +841,7 @@ fn logic<'a, 'b: 'a>(
         for (((x, vx), y), vy) in data
             .iter_mut()
             .zip(valid.iter_mut())
-            .zip(&values)
+            .zip(values.iter())
             .zip(child_valid.iter())
         {
             let decisive = if and {
@@ -790,48 +853,59 @@ fn logic<'a, 'b: 'a>(
             *x = if and { !decisive } else { decisive };
         }
     }
-    Ok(booleans(unpack(&data, n), SourceBits::from_words(n, valid)))
+    Ok(bits_column(
+        SourceBits::from_words(n, data),
+        SourceBits::from_words(n, valid),
+    ))
 }
 fn negation(child: &Column<'_>, n: usize) -> ColumnResult<Column<'static>> {
     if n == 0 {
-        return Ok(booleans(Vec::new(), SourceBits::new(0)));
+        return Ok(bits_column(SourceBits::new(0), SourceBits::new(0)));
     }
-    let ColumnData::Bool(values) = child.data.column() else {
-        return Err(lost_boolean());
+    let values = bool_words(child, n).ok_or_else(lost_boolean)?;
+    let data: Vec<u64> = values.iter().map(|&word| !word).collect();
+    let valid = if child.scalar {
+        SourceBits::from_words(n, valid_words(child, n).into_owned())
+    } else {
+        child.valid.clone()
     };
-    let data = (0..n).map(|row| !values[child.index(row)]).collect();
-    Ok(booleans(
-        data,
-        SourceBits::from_words(n, valid_words(child, n).into_owned()),
-    ))
+    Ok(bits_column(SourceBits::from_words(n, data), valid))
 }
 fn is_null(value: &Column<'_>, negate: bool, live: &SourceBits, n: usize) -> Column<'static> {
-    let words = valid_words(value, n);
-    let data = if negate {
-        unpack(&words, n)
+    let data = if !value.scalar && negate {
+        value.valid.clone()
     } else {
-        unpack(&words.iter().map(|word| !word).collect::<Vec<_>>(), n)
+        let words = valid_words(value, n);
+        if negate {
+            SourceBits::from_words(n, words.into_owned())
+        } else {
+            SourceBits::from_words(n, words.iter().map(|&word| !word).collect())
+        }
     };
-    booleans(data, live.clone())
+    bits_column(data, live.clone())
 }
 fn like(
     value: &Column<'_>,
     pattern: &super::python::LikePattern,
     n: usize,
 ) -> ColumnResult<Column<'static>> {
-    let valid = SourceBits::from_words(n, valid_words(value, n).into_owned());
+    let valid = if value.scalar {
+        SourceBits::from_words(n, valid_words(value, n).into_owned())
+    } else {
+        value.valid.clone()
+    };
     let Some(strings) = value.data.get().strings() else {
         // 只在有有效行时才需要读值，也才报错。
         if valid.any_live() {
             return Err(kernel("no matching LIKE kernel"));
         }
-        return Ok(booleans(vec![false; n], valid));
+        return Ok(bits_column(SourceBits::new(n), valid));
     };
     let mut matcher = pattern.arrow_matcher();
-    let data = (0..n)
-        .map(|row| valid.get(row) && matcher.matches(strings.get(value.index(row))))
-        .collect();
-    Ok(booleans(data, valid))
+    let data = pack_masked(n, &valid, |row| {
+        matcher.matches(strings.get(value.index(row)))
+    });
+    Ok(bits_column(data, valid))
 }
 /// 根节点为真且有效的行；只在有效行读值，没有有效行时不要求是布尔列。
 fn matching(root: &Column<'_>, n: usize) -> ColumnResult<SourceBits> {
@@ -974,11 +1048,17 @@ fn in_list(
     n: usize,
 ) -> ColumnResult<Column<'static>> {
     if literals.is_empty() {
-        return Ok(booleans(vec![negate; n], all(n)));
+        return Ok(bits_column(
+            if negate { all(n) } else { SourceBits::new(n) },
+            all(n),
+        ));
     }
     let converted = in_converted(column, literals)?;
     if column.shape == Shape::Null {
-        return Ok(booleans(vec![negate; n], all(n)));
+        return Ok(bits_column(
+            if negate { all(n) } else { SourceBits::new(n) },
+            all(n),
+        ));
     }
     let (set, cast_column) = in_set(column, literals, &converted)?;
     if cast_column.is_none()
@@ -994,10 +1074,10 @@ fn in_list(
         64
     };
     let set: std::collections::HashSet<_> = set.into_iter().map(|value| value.key()).collect();
-    let mut values = vec![false; n];
+    let mut words = vec![0_u64; n.div_ceil(64)];
     let pair = Pair(column.data.get(), column.data.get());
     let operand = Operand::Column(0);
-    for (row, value) in values.iter_mut().enumerate() {
+    for row in 0..n {
         let found = if !column.valid(row) {
             false
         } else {
@@ -1021,9 +1101,11 @@ fn in_list(
             }
             set.contains(&scalar.key())
         };
-        *value = found != negate;
+        if found != negate {
+            words[row / 64] |= 1_u64 << (row % 64);
+        }
     }
-    Ok(booleans(values, all(n)))
+    Ok(bits_column(SourceBits::from_words(n, words), all(n)))
 }
 
 /// `in` 节点的求值：槽位里的键与这一列相符时直接查找；否则取出字面量，槽位还空时准备一次，仍用不上时走
@@ -1198,73 +1280,91 @@ impl Membership {
         macro_rules! search {
             ($keys:expr, $values:expr, $key:expr) => {{
                 let (keys, values) = ($keys, $values);
-                (0..n)
-                    .map(|row| {
-                        (keys.binary_search(&$key(&values[row])).is_ok() && column.valid(row))
-                            != negate
-                    })
-                    .collect()
+                pack_masked(n, &column.valid, |row| {
+                    keys.binary_search(&$key(&values[row])).is_ok()
+                })
             }};
         }
         // 键的最大值 min + span - 1 不超过 i64::MAX，所以小于 min 的值回绕后也不会落进 [0, span)。
         macro_rules! bitmap {
             ($min:expr, $span:expr, $bits:expr, $values:expr, $key:expr) => {{
                 let (min, span, bits, values) = ($min, $span, $bits, $values);
-                (0..n)
-                    .map(|row| {
-                        let offset = ($key(&values[row]) as i64).wrapping_sub(min) as u64;
-                        let hit = offset < span
-                            && (bits[(offset >> 6) as usize] >> (offset & 63)) & 1 == 1;
-                        (hit && column.valid(row)) != negate
-                    })
-                    .collect()
+                pack_masked(n, &column.valid, |row| {
+                    let offset = ($key(&values[row]) as i64).wrapping_sub(min) as u64;
+                    offset < span && (bits[(offset >> 6) as usize] >> (offset & 63)) & 1 == 1
+                })
             }};
         }
-        let values: Vec<bool> = match (&self.keys, column.data.column().values()) {
-            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int8(v)) => {
-                bitmap!(*min, *span, bits, v, |v: &i8| i64::from(*v))
-            }
-            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int16(v)) => {
-                bitmap!(*min, *span, bits, v, |v: &i16| i64::from(*v))
-            }
-            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int32(v)) => {
-                bitmap!(*min, *span, bits, v, |v: &i32| i64::from(*v))
-            }
-            (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int64(v)) => {
-                bitmap!(*min, *span, bits, v, |v: &i64| *v)
-            }
-            (MembershipKeys::Ints(keys), ColumnData::Int8(v)) => {
-                search!(keys, v, |v: &i8| i64::from(*v))
-            }
-            (MembershipKeys::Ints(keys), ColumnData::Int16(v)) => {
-                search!(keys, v, |v: &i16| i64::from(*v))
-            }
-            (MembershipKeys::Ints(keys), ColumnData::Int32(v)) => {
-                search!(keys, v, |v: &i32| i64::from(*v))
-            }
-            (MembershipKeys::Ints(keys), ColumnData::Int64(v)) => search!(keys, v, |v: &i64| *v),
-            (MembershipKeys::Floats(keys), ColumnData::Float(v)) => {
-                search!(keys, v, |v: &f32| f64::from(*v).to_bits())
-            }
-            (MembershipKeys::Floats(keys), ColumnData::Double(v)) => {
-                search!(keys, v, |v: &f64| v.to_bits())
-            }
-            (MembershipKeys::Strings(keys), ColumnData::VarChar(_)) => {
-                let values = column.data.get().strings()?;
-                (0..n)
-                    .map(|row| {
-                        (keys
-                            .binary_search_by(|key| key.as_str().cmp(values.get(row)))
-                            .is_ok()
-                            && column.valid(row))
-                            != negate
+        let found: SourceBits = match (&self.keys, &column.data) {
+            (MembershipKeys::Bools(keys), Data::Bits(bits)) => {
+                let has_false = keys.contains(&false);
+                let has_true = keys.contains(&true);
+                let words: Vec<u64> = bits
+                    .words()
+                    .iter()
+                    .zip(column.valid.words().iter())
+                    .map(|(&b, &v)| {
+                        let hit = match (has_false, has_true) {
+                            (false, false) => 0,
+                            (false, true) => b,
+                            (true, false) => !b,
+                            (true, true) => u64::MAX,
+                        };
+                        hit & v
                     })
-                    .collect()
+                    .collect();
+                SourceBits::from_words(n, words)
             }
-            (MembershipKeys::Bools(keys), ColumnData::Bool(v)) => search!(keys, v, |v: &bool| *v),
-            _ => return None,
+            (keys, _) => match (keys, column.data.column().values()) {
+                (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int8(v)) => {
+                    bitmap!(*min, *span, bits, v, |v: &i8| i64::from(*v))
+                }
+                (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int16(v)) => {
+                    bitmap!(*min, *span, bits, v, |v: &i16| i64::from(*v))
+                }
+                (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int32(v)) => {
+                    bitmap!(*min, *span, bits, v, |v: &i32| i64::from(*v))
+                }
+                (MembershipKeys::IntBits { min, span, bits }, ColumnData::Int64(v)) => {
+                    bitmap!(*min, *span, bits, v, |v: &i64| *v)
+                }
+                (MembershipKeys::Ints(keys), ColumnData::Int8(v)) => {
+                    search!(keys, v, |v: &i8| i64::from(*v))
+                }
+                (MembershipKeys::Ints(keys), ColumnData::Int16(v)) => {
+                    search!(keys, v, |v: &i16| i64::from(*v))
+                }
+                (MembershipKeys::Ints(keys), ColumnData::Int32(v)) => {
+                    search!(keys, v, |v: &i32| i64::from(*v))
+                }
+                (MembershipKeys::Ints(keys), ColumnData::Int64(v)) => {
+                    search!(keys, v, |v: &i64| *v)
+                }
+                (MembershipKeys::Floats(keys), ColumnData::Float(v)) => {
+                    search!(keys, v, |v: &f32| f64::from(*v).to_bits())
+                }
+                (MembershipKeys::Floats(keys), ColumnData::Double(v)) => {
+                    search!(keys, v, |v: &f64| v.to_bits())
+                }
+                (MembershipKeys::Strings(keys), ColumnData::VarChar(_)) => {
+                    let values = column.data.get().strings()?;
+                    pack_masked(n, &column.valid, |row| {
+                        keys.binary_search_by(|key| key.as_str().cmp(values.get(row)))
+                            .is_ok()
+                    })
+                }
+                (MembershipKeys::Bools(keys), ColumnData::Bool(v)) => {
+                    search!(keys, v, |v: &bool| *v)
+                }
+                _ => return None,
+            },
         };
-        Some(booleans(values, all(n)))
+        let values = if negate {
+            SourceBits::from_words(n, found.words().iter().map(|&w| !w).collect())
+        } else {
+            found
+        };
+        Some(bits_column(values, all(n)))
     }
 }
 

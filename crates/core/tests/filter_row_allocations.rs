@@ -448,6 +448,8 @@ const STANDALONE: &[&str] = &[
 /// Python 后端、含 text_match 的树、几何。
 const PARALLEL: &[&str] = &[
     r#"tag > 5 and s == "s3""#,
+    "id in [1, 2, 3, 4, 5]",
+    r#"(tag > 5 and tag < 50) or (s == "s3" and not (tag == 10))"#,
     r#"n > 50 and s like "s1%""#,
     r#"str == "d3" or j["c"] == "c3""#,
     r#"het == 3 and s == "s3""#,

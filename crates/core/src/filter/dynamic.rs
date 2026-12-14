@@ -44,24 +44,26 @@ pub(super) struct Texts<'a> {
     pub(super) validity: Option<crate::data::Validity>,
 }
 
-/// 列式路线读取的一列：原列，或借用的字符串列。
+/// 列式路线读取的一列：原列、借用的字符串列或位打包布尔列。
 #[derive(Clone, Copy)]
 pub(super) enum ColumnRef<'c> {
     Data(&'c ColumnData),
     Text(&'c Texts<'c>),
+    Bits(&'c SourceBits),
 }
 impl<'c> ColumnRef<'c> {
-    /// 去掉可空包装后的原列；字符串列给出 `None`，它的值经 [`Self::strings`] 读。
+    /// 去掉可空包装后的原列；借用字符串列与位打包布尔列给出 `None`，分别经 [`Self::strings`] / [`Self::bits`] 读。
     pub(super) fn data(self) -> Option<&'c ColumnData> {
         match self {
             Self::Data(data) => Some(data.values()),
-            Self::Text(_) => None,
+            Self::Text(_) | Self::Bits(_) => None,
         }
     }
     pub(super) fn validity(self) -> Option<&'c crate::data::Validity> {
         match self {
             Self::Data(data) => data.validity(),
             Self::Text(texts) => texts.validity.as_ref(),
+            Self::Bits(_) => None,
         }
     }
     pub(super) fn is_null(self, row: usize) -> bool {
@@ -75,6 +77,14 @@ impl<'c> ColumnRef<'c> {
                 _ => None,
             },
             Self::Text(texts) => Some(Strings::Borrowed(&texts.values)),
+            Self::Bits(_) => None,
+        }
+    }
+    /// 位打包布尔列的值；其余类型为 `None`。
+    pub(super) fn bits(self) -> Option<&'c SourceBits> {
+        match self {
+            Self::Bits(bits) => Some(bits),
+            Self::Data(_) | Self::Text(_) => None,
         }
     }
 }
@@ -127,7 +137,7 @@ pub(super) fn evaluate_rows(predicate: &Predicate, rows: &[DynamicRow<'_>]) -> R
         rows,
         &columns,
         &meta,
-        &SourceBits::from_live(&vec![true; rows.len()]),
+        &SourceBits::all_ones(rows.len()),
     )
 }
 
@@ -184,7 +194,7 @@ pub(super) fn evaluate_segment(
         .zip(values)
         .map(|(ty, values)| (values.as_slice(), ty.shape()))
         .collect();
-    let live = SourceBits::from_live(&vec![true; rows.len()]);
+    let live = SourceBits::all_ones(rows.len());
     match evaluate_bound(predicate, &columns, &keys, &bound, &live) {
         Ok(Some(mask)) => Staged::Matched(mask),
         Ok(None) => Staged::Python,
@@ -955,6 +965,7 @@ fn evaluate_bound<'a>(
             .map_or(live, |(_, valid)| valid);
         let one = Predicate {
             terms: vec![term],
+            pk_in: None,
             field_names: None,
             tree: None,
         };

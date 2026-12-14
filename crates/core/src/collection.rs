@@ -1222,18 +1222,50 @@ impl ReadSnapshot {
                 }
             }
         }
-        for range in &segments {
-            if let Some(i) = range.clone().find(|i| build_errors.contains_key(i)) {
-                return Err(build_errors.remove(&i).unwrap_or_else(|| {
-                    EngineError::Storage("sparse build error vanished".into())
-                }));
+        let contiguous_segments =
+            (build_errors.is_empty() && !req.negative_top_k && !segments.is_empty())
+                .then(|| {
+                    let start = segments[0].start;
+                    let mut end = start;
+                    for range in &segments {
+                        if range.start != end {
+                            return None;
+                        }
+                        end = range.end;
+                    }
+                    Some(start..end)
+                })
+                .flatten();
+        let mut segments_filtered = false;
+        if let (Some(predicate), Some(seg_range)) = (&predicate, &contiguous_segments) {
+            match filter_parallel(
+                &mut chunks[seg_range.clone()],
+                predicate,
+                compute,
+                filter_grain,
+            ) {
+                Batch::Adopted => segments_filtered = true,
+                Batch::NotTried => {}
+                Batch::Failed => {
+                    chunks[seg_range.clone()].clone_from_slice(&self.chunks[seg_range.clone()]);
+                }
             }
-            if let Some(predicate) = &predicate {
-                filter_source(&mut chunks[range.clone()], predicate)?;
-            }
-            // 3.x 只对还有有效行的 segment 调用打分，负的 top_k 在那里才报错。
-            if req.negative_top_k && chunks[range.clone()].iter().any(|c| c.live.any_live()) {
-                return Err(negative_top_k());
+        }
+        if !segments_filtered && !segments.is_empty() {
+            let _serial = predicate.as_ref().map(|_| compute.serial_filter());
+            for range in &segments {
+                if let Some(i) = range.clone().find(|i| build_errors.contains_key(i)) {
+                    return Err(build_errors.remove(&i).unwrap_or_else(|| {
+                        EngineError::Storage("sparse build error vanished".into())
+                    }));
+                }
+                if let Some(predicate) = &predicate {
+                    filter_source(&mut chunks[range.clone()], predicate)?;
+                }
+                // 3.x 只对还有有效行的 segment 调用打分，负的 top_k 在那里才报错。
+                if req.negative_top_k && chunks[range.clone()].iter().any(|c| c.live.any_live()) {
+                    return Err(negative_top_k());
+                }
             }
         }
 
@@ -3538,27 +3570,67 @@ fn plan_leaves(
     }
 }
 
-/// 并行过滤（0045）。可逐块求值的源（谓词为 `chunk_local`、存活行不少于一半）中有存活行的块跨源平铺、
-/// 打包成叶子，一次 `for_each`（第 1 步）；其余源走整源路线，能分相时跨源分相并行（第 2 步，见
-/// [`filter_staged`]），否则在调用线程上按源序串行。成功时结果与串行逐位相同，但报错的文案与先后取决于
-/// 串行的遍历顺序、按块失败后的整源回落与整源的类型推断，因此任何失败（含整源路线的源出错）都不返回
-/// 错误，由调用方整体回到串行路径重跑；整源判回退 Python 不是失败，分相时同样并行求值。并行前先取
-/// 并发准入的名额，取不到时不走批量入口。
+/// S1（`!requires_source_rows()`）按块分工：每块只访问存活行且无整源回落，不受 `live * 2 >= rows`
+/// 限制；总行数与叶子打包按 `live.count_live()` 统计，避免极稀疏表误触发并行调度（0050）。
+fn plan_s1_leaves(chunks: &[Chunk], grain: FilterGrain, threads: usize) -> FilterPlan {
+    let tasks: Vec<usize> = chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.live.any_live().then_some(i))
+        .collect();
+    let total: usize = tasks.iter().map(|&i| chunks[i].live.count_live()).sum();
+    let leaf_rows = grain.leaf_rows(total, threads);
+    let mut leaves = Vec::new();
+    let (mut start, mut rows) = (0, 0);
+    for (end, &i) in tasks.iter().enumerate() {
+        rows += chunks[i].live.count_live();
+        if rows >= leaf_rows {
+            leaves.push(start..end + 1);
+            (start, rows) = (end + 1, 0);
+        }
+    }
+    if start < tasks.len() {
+        leaves.push(start..tasks.len());
+    }
+    FilterPlan {
+        tasks,
+        whole: Vec::new(),
+        leaves,
+        total,
+    }
+}
+
+/// 并行过滤（0045、0050）。S1 非空简单谓词（`!requires_source_rows()`）所有有活行的块均按块并行；
+/// 可逐块求值的布尔树（`chunk_local`、存活行不少于一半）中有存活行的块跨源平铺、打包成叶子，一次
+/// `for_each_paced`（第 1 步）；其余源走整源路线，能分相时跨源分相并行（第 2 步，见 [`filter_staged`]），
+/// 否则在调用线程上按源序串行。成功时结果与串行逐位相同，但报错的文案与先后取决于串行的遍历顺序、按块
+/// 失败后的整源回落与整源的类型推断，因此任何失败（含整源路线的源出错）都不返回错误，由调用方整体回到
+/// 串行路径重跑；整源判回退 Python 不是失败，分相时同样并行求值。并行前先取并发准入的名额，取不到时
+/// 不走批量入口。
 fn filter_parallel(
     chunks: &mut [Chunk],
     predicate: &crate::filter::Predicate,
     compute: &Compute,
     grain: FilterGrain,
 ) -> Batch {
-    if !predicate.requires_source_rows() {
+    if predicate.is_empty() {
         return Batch::NotTried;
     }
+    let s1 = !predicate.requires_source_rows();
     let threads = compute.threads();
-    let plan = plan_leaves(chunks, predicate.chunk_local(), grain, threads);
+    let plan = if s1 {
+        plan_s1_leaves(chunks, grain, threads)
+    } else {
+        plan_leaves(chunks, predicate.chunk_local(), grain, threads)
+    };
     let chunked = plan.total >= grain.min_rows && plan.leaves.len() >= grain.min_leaves.max(1);
-    let staged = predicate
-        .staged_keys()
-        .and_then(|keys| Some((keys, plan_staged(chunks, &plan.whole, grain, threads)?)));
+    let staged = if s1 {
+        None
+    } else {
+        predicate
+            .staged_keys()
+            .and_then(|keys| Some((keys, plan_staged(chunks, &plan.whole, grain, threads)?)))
+    };
     if !chunked && staged.is_none() {
         return Batch::NotTried;
     }
@@ -3583,7 +3655,13 @@ fn filter_parallel(
             compute.for_each_paced(&mut leaves, |leaf| {
                 leaf.masks = tasks[leaf.tasks.clone()]
                     .iter()
-                    .map(|&i| predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live))
+                    .map(|&i| {
+                        if s1 {
+                            predicate.evaluate(&chunks[i].columns, &chunks[i].live).ok()
+                        } else {
+                            predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live)
+                        }
+                    })
                     .collect();
             });
         }
@@ -3597,7 +3675,12 @@ fn filter_parallel(
         }
     } else {
         for i in tasks {
-            let Some(mask) = predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live) else {
+            let mask = if s1 {
+                predicate.evaluate(&chunks[i].columns, &chunks[i].live).ok()
+            } else {
+                predicate.evaluate_chunk(&chunks[i].columns, &chunks[i].live)
+            };
+            let Some(mask) = mask else {
                 return Batch::Failed;
             };
             chunks[i].live = mask;
@@ -6205,7 +6288,7 @@ impl Collection {
                 sparse: SparseCache::default(),
                 graphs: GraphCache::default(),
             }),
-            live: SourceBits::from_live(&vec![true; n]),
+            live: SourceBits::all_ones(n),
             global_live: None,
             generation,
             source,

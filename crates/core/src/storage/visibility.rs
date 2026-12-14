@@ -37,6 +37,20 @@ impl SourceBits {
         }
     }
 
+    /// 构造全部 `len` 位均为 1 的位图（尾字有效位之外清零），避免先分配 `Vec<bool>` 再打包。
+    pub(crate) fn all_ones(len: usize) -> Self {
+        let mut words = vec![u64::MAX; len.div_ceil(64)];
+        if !len.is_multiple_of(64)
+            && let Some(last) = words.last_mut()
+        {
+            *last = (1_u64 << (len % 64)) - 1;
+        }
+        Self {
+            len,
+            bits: Arc::new(words),
+        }
+    }
+
     pub(crate) fn from_live(live: &[bool]) -> Self {
         // 按字组装：逐位 `set` 每次都要经 `Arc::make_mut`，百万行的结果位图会把它变成热点。
         let bits = live
@@ -122,7 +136,8 @@ impl SourceBits {
 
     /// 每个 and 操作数遍历原有效位，不能用累计掩码屏蔽后续操作数的转换错误。
     pub(crate) fn intersect_matching(&mut self, live: &Self, test: impl Fn(usize) -> bool) {
-        for (index, &word) in live.bits.iter().enumerate() {
+        let target = Arc::make_mut(&mut self.bits);
+        for (index, (&word, slot)) in live.bits.iter().zip(target.iter_mut()).enumerate() {
             let mut matches = 0_u64;
             if word == u64::MAX {
                 // 完整活字直接连续读列；稀疏字仍只访问活行，尾部填充位保持为零。
@@ -137,10 +152,36 @@ impl SourceBits {
                     remaining &= remaining - 1;
                 }
             }
-            let matches = matches & self.bits[index];
-            if matches != self.bits[index] {
-                Arc::make_mut(&mut self.bits)[index] = matches;
+            *slot &= matches;
+        }
+    }
+
+    /// 仅在当前仍置位的行上求值并原地收窄掩码（调用方须已确保 `test` 无逐行错误语义依赖）。
+    pub(crate) fn filter_live_in_place(&mut self, mut test: impl FnMut(usize) -> bool) {
+        if !self.any_live() {
+            return;
+        }
+        let target = Arc::make_mut(&mut self.bits);
+        for (index, slot) in target.iter_mut().enumerate() {
+            let word = *slot;
+            if word == 0 {
+                continue;
             }
+            let base = index * 64;
+            let mut matches = 0_u64;
+            if word == u64::MAX {
+                for bit in 0..64 {
+                    matches |= u64::from(test(base + bit)) << bit;
+                }
+            } else {
+                let mut remaining = word;
+                while remaining != 0 {
+                    let bit = remaining.trailing_zeros() as usize;
+                    matches |= u64::from(test(base + bit)) << bit;
+                    remaining &= remaining - 1;
+                }
+            }
+            *slot = matches;
         }
     }
 
@@ -1333,6 +1374,40 @@ mod tests {
                     "len={len} clearing bit {pos} must make all_live false"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn all_ones_and_filter_live_in_place_cover_word_boundaries_and_cow() {
+        for len in [0_usize, 1, 2, 63, 64, 65, 127, 128, 129, 257] {
+            let ones = SourceBits::all_ones(len);
+            assert_eq!(ones, SourceBits::from_live(&vec![true; len]));
+            assert!(ones.all_live());
+            assert_eq!(ones.count_live(), len);
+            if !len.is_multiple_of(64)
+                && let Some(&last) = ones.words().last()
+            {
+                assert_eq!(last & !((1_u64 << (len % 64)) - 1), 0);
+            }
+            // 原地过滤不改动共享副本，且只访问当前仍置位的行。
+            let snapshot = ones.clone();
+            let mut filtered = ones;
+            filtered.filter_live_in_place(|row| row % 3 == 0);
+            assert_eq!(snapshot.count_live(), len);
+            let mut visited = Vec::new();
+            filtered.filter_live_in_place(|row| {
+                visited.push(row);
+                row % 5 == 0
+            });
+            let expected_visited: Vec<usize> = (0..len).filter(|row| row % 3 == 0).collect();
+            assert_eq!(visited, expected_visited);
+            let expected_rows: Vec<usize> = (0..len)
+                .filter(|row| row % 3 == 0 && row % 5 == 0)
+                .collect();
+            assert_eq!(filtered.live_rows().collect::<Vec<_>>(), expected_rows);
+            // 空位图不调用谓词。
+            let mut empty = SourceBits::new(len);
+            empty.filter_live_in_place(|_| panic!("empty bitmap must not invoke predicate"));
         }
     }
 }

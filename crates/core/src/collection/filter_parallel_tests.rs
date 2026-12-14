@@ -178,10 +178,8 @@ fn parallel_filter_matches_serial_on_random_layouts() {
         );
         let mut scratch = chunks.clone();
         let batch = filter_parallel(&mut scratch, &predicate, compute, grain);
-        // 既不能逐块求值、整源路线也不能分相的谓词不走批量入口：进了必然失败，白算一遍再串行重跑。
-        if !(predicate.requires_source_rows()
-            && (predicate.chunk_local() || predicate.staged_keys().is_some()))
-        {
+        // 空过滤直接不走批量入口；非空 S1 与按块/分相树均进入批量入口，无法并行或出错时再回退。
+        if predicate.is_empty() {
             assert!(matches!(batch, Batch::NotTried), "round {round}: {expr}");
         }
         match batch {
@@ -2091,4 +2089,204 @@ fn text_match_trees_fail_when_columns_cannot_be_read() {
             assert_batch(&chunks, &p, grain, false, expr);
         }
     }
+}
+
+/// 0050 支柱 1：S1 非空简单谓词（含稀疏块与主键 `in`）纳入 `filter_parallel`，空过滤不进批量入口，
+/// 报错时返回 `Batch::Failed` 并由串行按源序/块序报出第一个错误。
+#[test]
+fn s1_parallel_adopts_sparse_chunks_pk_in_and_preserves_errors() {
+    let schema = random_schema();
+    // 存活不足一半的稀疏块同样可被 S1 并行采用，且 `plan_s1_leaves.total` 按存活行数统计。
+    let chunks = vec![
+        int64_source(0, &[(&[1, 2, 3, 4], &[true, false, false, false])]).remove(0),
+        int64_source(1, &[(&[5, 6, 7, 8], &[false, false, true, false])]).remove(0),
+    ];
+    let plan = plan_s1_leaves(&chunks, MIN, 2);
+    assert_eq!(plan.total, 2);
+    assert_eq!(plan.tasks, vec![0, 1]);
+
+    // 空过滤不进批量入口。
+    let empty = Predicate::from_parsed(&ParsedFilter::parse("").unwrap(), &schema).unwrap();
+    let mut scratch = chunks.clone();
+    assert!(matches!(
+        filter_parallel(&mut scratch, &empty, &compute(2), MIN),
+        Batch::NotTried
+    ));
+
+    // 普通 S1 范围比较、多 and 与主键 `in` 在并行下被采用且与串行逐位相同。
+    for expr in [
+        "d >= 1 and d <= 7",
+        "d == 7",
+        "id in [0, 1, 2, 3, 4]",
+        "s == \"a\"",
+    ] {
+        let p = Predicate::from_parsed(&ParsedFilter::parse(expr).unwrap(), &schema).unwrap();
+        assert!(!p.requires_source_rows(), "{expr}");
+        assert_batch(&chunks, &p, MIN, true, expr);
+    }
+
+    // 稀疏块存活行低于 min_rows 时不误触发并行调度。
+    let mut high_min = MIN;
+    high_min.min_rows = 3;
+    let p = Predicate::from_parsed(&ParsedFilter::parse("d > 0").unwrap(), &schema).unwrap();
+    let mut scratch = chunks.clone();
+    assert!(matches!(
+        filter_parallel(&mut scratch, &p, &compute(2), high_min),
+        Batch::NotTried
+    ));
+
+    // S1 越界错在任意叶子发生时回退串行，且跨源错误顺序与串行一致。
+    let err_chunks = vec![
+        int64_source(0, &[(&[1, BAD], &[true, true])]).remove(0),
+        int64_source(1, &[(&[BAD + 1], &[true])]).remove(0),
+    ];
+    let p_err = Predicate::from_parsed(&ParsedFilter::parse("d < 0 and d > 1.0").unwrap(), &schema)
+        .unwrap();
+    assert!(!p_err.requires_source_rows());
+    assert_batch(&err_chunks, &p_err, MIN, false, "s1 error order");
+}
+
+/// 0050 支柱 1.3：稀疏/BM25 检索在多个已提交段上并行过滤与串行一致，且保留 `negative_top_k`
+/// 与跨段报错先后，串行回退释放 `serial_filter` 计数。
+#[test]
+fn sparse_committed_segments_filter_in_parallel_and_preserve_error_order() {
+    use crate::schema::{CollectionSchema, DataType, FieldSchema};
+    use crate::{InputValues, InsertBatch, QueryVectors, SearchRequest};
+
+    let mut id = FieldSchema::new("id", DataType::Int64);
+    id.is_primary = true;
+    let schema = CollectionSchema {
+        functions: Vec::new(),
+        fields: vec![
+            id,
+            FieldSchema::new("tag", DataType::Int64),
+            FieldSchema::new("sp", DataType::SparseFloatVector),
+        ],
+        enable_dynamic_field: false,
+        properties: vec![],
+    };
+    let root = tempfile::tempdir().unwrap();
+    let dir = crate::DataDir::open(root.path()).unwrap();
+    let db = crate::Db::new(dir, compute(2)).unwrap();
+    db.create_collection("", "sp", schema).unwrap();
+    // 写入并刷出两段已提交 segment，使 `segments` 跨多段且连续。
+    for seg in 0..2_i64 {
+        let n = 64_usize;
+        let ids: Vec<i64> = (0..n as i64).map(|i| seg * 100 + i).collect();
+        let tags: Vec<i64> = (0..n as i64).map(|i| i % 8).collect();
+        let vecs: Vec<Vec<(u32, f32)>> = (0..n)
+            .map(|i| vec![(1, 1.0 + i as f32 * 0.1), (2, 0.5)])
+            .collect();
+        db.insert(
+            "",
+            "sp",
+            InsertBatch {
+                num_rows: n,
+                columns: vec![
+                    ("id".into(), InputValues::Int(ids)),
+                    ("tag".into(), InputValues::Int(tags)),
+                    ("sp".into(), InputValues::SparseFloatVector(vecs)),
+                ],
+            },
+        )
+        .unwrap();
+        db.flush_collection("", "sp").unwrap();
+    }
+    db.collection("", "sp").unwrap().write().load().unwrap();
+    let snapshot = db.collection("", "sp").unwrap().read().read_snapshot();
+    let pool = compute(2);
+    let make_req = |negative_top_k: bool| SearchRequest {
+        anns_field: Some("sp".into()),
+        vectors: QueryVectors::Sparse(vec![vec![(1, 1.0), (2, 1.0)]]),
+        metric_type: Some("IP".into()),
+        limit: 5,
+        offset: 0,
+        output_fields: vec!["tag".into()],
+        params: serde_json::Map::new(),
+        negative_top_k,
+    };
+    let unpack = |mut tops: Vec<TopK>| -> Vec<(usize, usize, u32)> {
+        tops.remove(0)
+            .finish()
+            .into_iter()
+            .map(|(score, row)| (row.at.chunk, row.at.row, score.to_bits()))
+            .collect()
+    };
+    for expr in ["tag < 3", "tag in [1, 3, 5]", "id in [1, 2, 101, 102]"] {
+        let req = make_req(false);
+        let tz = crate::timezone::TimezoneSource::none();
+        let parallel_grain = FilterGrain {
+            max_requests: 1,
+            ..MIN
+        };
+        ADMISSION_HELD_AT_END.with(|held| held.set(false));
+        let parallel = snapshot
+            .rank_sparse_inner(&req, &pool, 2, expr, &tz, 5, parallel_grain, false, false)
+            .unwrap();
+        assert!(
+            ADMISSION_HELD_AT_END.with(|held| held.get()),
+            "{expr}: expected parallel committed-segment filter adoption"
+        );
+        let serial = snapshot
+            .rank_sparse_inner(
+                &req,
+                &pool,
+                2,
+                expr,
+                &tz,
+                5,
+                FilterGrain {
+                    min_rows: usize::MAX,
+                    ..MIN
+                },
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(unpack(parallel), unpack(serial), "{expr}");
+        assert_eq!(pool.serial_filter_count(), 0);
+    }
+    // 过滤在多段中失败时触发 `Batch::Failed` 回退串行，并按段序报出第一段的越界错，且不泄漏 `serial_filter`。
+    let bad_req = make_req(false);
+    let tz = crate::timezone::TimezoneSource::none();
+    let bad_parallel = snapshot.rank_sparse_inner(
+        &bad_req,
+        &pool,
+        2,
+        "id == 9223372036854775808",
+        &tz,
+        5,
+        MIN,
+        false,
+        false,
+    );
+    let bad_serial = snapshot.rank_sparse_inner(
+        &bad_req,
+        &pool,
+        2,
+        "id == 9223372036854775808",
+        &tz,
+        5,
+        FilterGrain {
+            min_rows: usize::MAX,
+            ..MIN
+        },
+        false,
+        false,
+    );
+    assert_eq!(
+        bad_parallel.err().map(|e| e.to_string()),
+        bad_serial.err().map(|e| e.to_string())
+    );
+    assert_eq!(pool.serial_filter_count(), 0);
+    // `negative_top_k` 走原逐段检查并在有存活行时报错，且结束后不泄漏 `serial_filter`。
+    let neg_req = make_req(true);
+    let tz = crate::timezone::TimezoneSource::none();
+    assert!(
+        snapshot
+            .rank_sparse_inner(&neg_req, &pool, 2, "tag < 3", &tz, 5, MIN, false, false)
+            .is_err()
+    );
+    assert_eq!(pool.serial_filter_count(), 0);
+    db.close();
 }

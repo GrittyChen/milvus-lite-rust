@@ -19,7 +19,7 @@ impl Rng {
     }
 }
 
-const ROWS: [usize; 9] = [0, 1, 2, 63, 64, 65, 128, 129, 200];
+const ROWS: [usize; 11] = [0, 1, 2, 63, 64, 65, 127, 128, 129, 200, 257];
 const ALPHABET: [char; 7] = ['a', 'b', '%', '_', '\\', 'é', '\n'];
 
 fn text(rng: &mut Rng, max: usize) -> String {
@@ -81,11 +81,30 @@ fn random_column(rng: &mut Rng, n: usize, kind: usize, scalar: bool) -> Column<'
     let valid: Vec<bool> = (0..rows)
         .map(|_| kind != 8 && (mode == 0 || (mode == 1 && rng.below(2) == 0)))
         .collect();
+    let (data_val, col_shape) = if kind == 7 && rng.below(2) == 0 {
+        let ColumnData::Bool(bits) = data else {
+            unreachable!();
+        };
+        (Data::Bits(SourceBits::from_live(&bits)), Shape::Bool)
+    } else {
+        let col_shape = if kind == 8 { Shape::Null } else { shape(&data) };
+        (Data::Column(Cow::Owned(data)), col_shape)
+    };
     Column {
-        shape: if kind == 8 { Shape::Null } else { shape(&data) },
-        data: Data::Column(Cow::Owned(data)),
+        shape: col_shape,
+        data: data_val,
         valid: SourceBits::from_live(&valid),
         scalar,
+        temporal: Temporal::None,
+    }
+}
+
+fn booleans(values: Vec<bool>, valid: SourceBits) -> Column<'static> {
+    Column {
+        data: Data::Column(Cow::Owned(ColumnData::Bool(values))),
+        valid,
+        shape: Shape::Bool,
+        scalar: false,
         temporal: Temporal::None,
     }
 }
@@ -100,17 +119,41 @@ fn live(rng: &mut Rng, n: usize) -> SourceBits {
 }
 
 type Outcome = std::result::Result<(String, Vec<bool>, usize, bool, String), (bool, String)>;
+fn assert_clean_tail(bits: &SourceBits) {
+    if !bits.len.is_multiple_of(64)
+        && let Some(&last) = bits.words().last()
+    {
+        let mask = (1_u64 << (bits.len % 64)) - 1;
+        assert_eq!(
+            last & !mask,
+            0,
+            "dirty tail padding bits for len={}",
+            bits.len
+        );
+    }
+}
 fn outcome(result: ColumnResult<Column<'_>>) -> Outcome {
     match result {
-        Ok(column) => Ok((
-            format!("{:?}", column.data.column()),
-            (0..column.valid.len)
-                .map(|row| column.valid.get(row))
-                .collect(),
-            column.valid.count_live(),
-            column.scalar,
-            format!("{:?}", column.shape),
-        )),
+        Ok(column) => {
+            assert_clean_tail(&column.valid);
+            let data = match &column.data {
+                Data::Bits(bits) => {
+                    assert_clean_tail(bits);
+                    let unpacked: Vec<bool> = (0..bits.len).map(|row| bits.get(row)).collect();
+                    format!("{:?}", ColumnData::Bool(unpacked))
+                }
+                _ => format!("{:?}", column.data.column()),
+            };
+            Ok((
+                data,
+                (0..column.valid.len)
+                    .map(|row| column.valid.get(row))
+                    .collect(),
+                column.valid.count_live(),
+                column.scalar,
+                format!("{:?}", column.shape),
+            ))
+        }
         Err(Failure::Kernel(error)) => Err((true, error.to_string())),
         Err(Failure::Fatal(error)) => Err((false, error.to_string())),
     }
