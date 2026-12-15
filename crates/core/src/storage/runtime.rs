@@ -1325,6 +1325,11 @@ pub fn flush_one(
         |_id, path| write_data_streamed(&generation.table, schema, &plan.partition.entries, path),
         |_id, path| write_delta_streamed(schema, &plan.partition.tombstones, path),
         || {
+            // 阶段 B1 的 SegmentWriter 已释放；大批 flush 先把 glibc arena 中的编码缓冲还给系统，
+            // 避免阶段 B2 通过 mmap 申请整源 SourceVectors 时与未归还堆叠加推高 VmHWM（0051）。
+            if plan.partition.entries.len() >= flush::FLUSH_WRITE_ROWS {
+                crate::allocator::release_free_memory();
+            }
             generation
                 .table
                 .build_pieces(schema, &plan.partition.entries)
@@ -1462,6 +1467,15 @@ fn flush_one_partitioned(
             write_delta_streamed(schema, &part.tombstones, path)
         },
         || {
+            // 与非分区路径对称：按跨分区合计数据行数判定，在全部分区 B1 写盘释放后、B2 构造块前统一交还（0051）。
+            let total_rows: usize = plan
+                .partitions
+                .values()
+                .map(|part| part.entries.len())
+                .sum();
+            if total_rows >= flush::FLUSH_WRITE_ROWS {
+                crate::allocator::release_free_memory();
+            }
             let mut data = Vec::new();
             for (&id, part) in &plan.partitions {
                 if !part.entries.is_empty() {
@@ -2312,5 +2326,120 @@ mod streamed_flush_tests {
             recovered.segments[0].batches[0].columns[1],
             ColumnData::Json(vec![expected_bytes])
         );
+    }
+
+    #[test]
+    fn streamed_flush_allocator_release_honors_threshold_for_default_and_partitioned_paths() {
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let mut vf = FieldSchema::new("v", DataType::FloatVector);
+        vf.dim = Some(2);
+        let schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![pk, vf],
+            enable_dynamic_field: false,
+            properties: Vec::new(),
+        };
+
+        // 1. 非分区路径：FLUSH_WRITE_ROWS - 1 不触发，FLUSH_WRITE_ROWS 精确触发 1 次。
+        for (n, expected_delta) in [
+            (flush::FLUSH_WRITE_ROWS - 1, 0_usize),
+            (flush::FLUSH_WRITE_ROWS, 1_usize),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = setup_collection_dir(root.path(), &schema);
+            let mut p = PersistentCollection::new(dir.clone()).unwrap();
+            let ids: Vec<i64> = (1..=n as i64).collect();
+            let seqs: Vec<u64> = (1..=n as u64).collect();
+            p.append(
+                &schema,
+                &seqs,
+                &[
+                    ColumnData::Int64(ids),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0; n * 2].into(),
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+            p.freeze_active(true).unwrap();
+            let frozen_gen = p.front().unwrap();
+            let before = crate::allocator::thread_releases();
+            let outcome = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false).unwrap();
+            let delta = crate::allocator::thread_releases() - before;
+            assert!(outcome.post_commit_error.is_none());
+            assert_eq!(
+                delta, expected_delta,
+                "non-partitioned n={n} expected {expected_delta} allocator releases"
+            );
+        }
+
+        // 2. 分区路径：两个分区单桶均低于阈值，按合计行数判定（合计 FLUSH_WRITE_ROWS - 1 不触发，合计 FLUSH_WRITE_ROWS 触发 1 次）。
+        let half = flush::FLUSH_WRITE_ROWS / 2;
+        for (p0_rows, p1_rows, expected_delta) in [(half, half - 1, 0_usize), (half, half, 1_usize)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let dir = setup_collection_dir(root.path(), &schema);
+            let mut p = PersistentCollection::new(dir.clone()).unwrap();
+            p.visibility = crate::storage::visibility::Visibility::new_partitioned();
+            p.visibility.add_source(p.active.source, 0).unwrap();
+            let mut candidate = p.manifest.clone();
+            candidate.version += 1;
+            candidate.partitions.insert("p1".into(), Default::default());
+            candidate.partition_order.push("p1".into());
+            let mut reg = p.partitions.clone();
+            let p1_id = reg.add("p1").unwrap();
+            let committed = fs_commit::commit_manifest(&dir, &candidate);
+            p.publish_partition_manifest(candidate, reg, committed)
+                .unwrap();
+
+            let seqs0: Vec<u64> = (1..=p0_rows as u64).collect();
+            p.append_partition(
+                &schema,
+                &seqs0,
+                &[
+                    ColumnData::Int64((1..=p0_rows as i64).collect()),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0; p0_rows * 2].into(),
+                    },
+                ],
+                None,
+                0,
+            )
+            .unwrap();
+            let seqs1: Vec<u64> = ((p0_rows as u64 + 1)..=(p0_rows + p1_rows) as u64).collect();
+            p.append_partition(
+                &schema,
+                &seqs1,
+                &[
+                    ColumnData::Int64(
+                        ((p0_rows as i64 + 1)..=(p0_rows + p1_rows) as i64).collect(),
+                    ),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![2.0; p1_rows * 2].into(),
+                    },
+                ],
+                None,
+                p1_id,
+            )
+            .unwrap();
+            p.freeze_active(true).unwrap();
+            let frozen_gen = p.front().unwrap();
+            assert!(frozen_gen.partitioned);
+            let before = crate::allocator::thread_releases();
+            let outcome = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false).unwrap();
+            let delta = crate::allocator::thread_releases() - before;
+            assert!(outcome.post_commit_error.is_none());
+            assert_eq!(
+                delta,
+                expected_delta,
+                "partitioned total={} expected {expected_delta} allocator releases",
+                p0_rows + p1_rows
+            );
+        }
     }
 }
