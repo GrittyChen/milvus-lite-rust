@@ -87,6 +87,7 @@
 | 1.0.0 | [说明](releases/1.0.0.md) | [方案](releases/1.0.0rc1-candidate-plan.md#之后的-100)（沿用 1.0.0rc1） | [验收](testing/1.0.0-acceptance.md) |
 | 1.0.1 | [说明](releases/1.0.1.md) | [方案](releases/1.0.1-candidate-plan.md) | [验收](testing/1.0.1-acceptance.md) |
 | 1.1.0 | [说明](releases/1.1.0.md) | 发行说明即方案（[0044](decisions/0044-release-and-iteration-process.md)） | Release 正文与候选结果（[0044](decisions/0044-release-and-iteration-process.md)）、[升级矩阵](testing/1.1.0-upgrade-matrix.md) |
+| 1.2.0 | [说明](releases/1.2.0.md) | 发行说明即方案（[0044](decisions/0044-release-and-iteration-process.md)） | Release 正文与候选结果（[0044](decisions/0044-release-and-iteration-process.md)） |
 
 发行流程的命令（以 [0044](decisions/0044-release-and-iteration-process.md) 为准：触发与前置检查见第 6 条，签发、发布与上传见第 9 条；构建与阶段见 [0021](decisions/0021-release-build-in-ci.md)）：
 
