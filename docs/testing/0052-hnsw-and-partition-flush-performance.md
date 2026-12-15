@@ -9,7 +9,7 @@
 | `1937f14` | 0052 设计决策文档与索引登记 |
 | `120c49c` | 支柱 1：消除分区发布路径的重复主键克隆与四大临时容器尖峰（扁平 `input_maps`、位图、`HashSet<&Pk>` 与仅保存 `old_ranks` 的流式 `publish_update`）、`Db::flush_handle_with` 释放冻结代后按阈值归还 glibc 空闲页、`compaction::prepare` B1 流式写 Parquet → `release_free_memory()` → B2 构建 `Vec<Piece>` 错峰与 `compact_transaction` 提前释放旧输入段 |
 | `2ed1ff8` | 支柱 2 与 3：`flat::score_candidates` 4 路非 FMA 批量打分、`Scratch` L2 常驻 `Vec<u8>` 访问表与工作缓冲复用、滚动预取、缓存 `relinked` 已有邻居距离、零 `unsafe` fork 安全段内常驻作用域线程池、`GraphBuilder` 单段满预算调度（`count = 1`）与建图后堆回收、构建态 `BuilderGraph` 与紧凑不可变 CSR `Graph`（`.hnsw.mlrs` 格式版本 2）分离与全量 7 规则 `is_well_formed` 校验 |
-| 文档与单测补强提交 | 变异检查单测加固（32 MiB 多行组 compaction 逐字节对照、`Scratch` 异查询绕回、`upper_nodes` 无遮蔽严格升序变异）与本验收记录及兼容性/使用文档同步（不改变任何生产代码） |
+| `4fe17d3` | 变异检查单测加固（32 MiB 不可压缩变长多行组 compaction 逐字节对照、`Scratch` 异查询绕回、`upper_nodes` 无遮蔽严格升序变异）与本验收记录及兼容性/使用文档同步（不改变任何生产代码） |
 
 ## 结论
 
@@ -47,7 +47,7 @@
   - 所有多轮结果报告「中位数 `(最小–最大)`」，耗时单位为秒（s），延迟单位为毫秒（ms），内存与文件体积单位为 MiB。
 - **证据范围**（按[证据的存放与复核范围](README.md)）：
   - **仓库内可重跑**：支柱 1–3 全部 Rust 单元、逐字节 Parquet、逐位 `score_candidates`、3 条 `BuilderGraph` 固定摘要、CSR v2 24 项畸形文件（全部 7 条规则均有无遮蔽用例）与故障注入测试，以及 [benchmarks/hnsw/bench.py](../../benchmarks/hnsw/bench.py)；
-  - **CI 运行记录**：本提交合入前待推送 `perf/0052-hnsw-and-partition-flush` 触发远端全平台 `CI` 与 `Compare`（覆盖 Linux x86_64、Linux ARM64 与 macOS ARM64，复核双架构跨平台图摘要与 `score_candidates` 逐位等价，通过后补录提交号与运行链接）；
+  - **CI 运行记录**：推送至 `perf/0052-hnsw-and-partition-flush` 的 `4fe17d3` 远端全平台 `CI` 与 `Compare`（覆盖 Linux x86_64、Linux ARM64 与 macOS ARM64，跨架构图摘要与 `score_candidates` 逐位等价均已全绿通过，链接见文末「正确性与验证」）；
   - **由负责人本地留存**：5 关口原始 JSONL 与文本输出、逐子阶段诊断记录及未发布对照构建；本记录中的服务器多轮性能与内存数字仅由本地留存证据支撑。
 
 ## 验收结果
@@ -153,7 +153,7 @@ Schema：`id (INT64, PK)`、`vec (FLOAT_VECTOR, dim=128)`、`cycle (INT64)`，�
 
 ## 正确性与验证
 
-- **编译与全量 Rust / 故障注入测试**（当前已在原生 Linux x86_64 服务器完成验证；Linux ARM64 与 macOS ARM64 待推送 `perf/0052-hnsw-and-partition-flush` 后由远端 CI / Compare 三平台复核）：
+- **编译与全量 Rust / 故障注入测试**（原生 Linux x86_64 服务器验证并经远端 CI / Compare 三平台全绿复核）：
   - `cargo fmt --all -- --check` 通过；
   - 默认特性与双特性 `--features milvus-lite-core/fault-injection,milvus-lite-core/filter-parallel-test` 的 `cargo clippy --workspace --all-targets -- -D warnings` 均零告警通过；
   - 默认与 `--features fault-injection` 全量 `cargo test --workspace`，以及 `--features filter-parallel-test` 下的 `storage::visibility::partitions`、`storage::compaction`、`hnsw` 与 `flat` 单测全部通过；
@@ -171,3 +171,6 @@ Schema：`id (INT64, PK)`、`vec (FLOAT_VECTOR, dim=128)`、`cycle (INT64)`，�
   5. `hnsw.rs::Graph::is_well_formed` 去掉上层边目标 `lvl >= layer` 检查 → `structurally_invalid_files_with_valid_checksums_are_rejected` 失败；
   6. `hnsw.rs::relinked` 破坏缓存态 `cands.len() < cap` 尾部追加分支 → `large_graph_is_identical_across_platforms` 固定摘要失败；
   7. `hnsw.rs::relinked` 破坏 `news` 顺序重选（逆序）→ `large_graph_is_identical_across_platforms` 固定摘要失败。
+- **远端 GitHub Actions（`4fe17d3`）**：
+  - `CI`（[49620256532](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/49620256532)）：12/12 `success`（Linux x86_64/ARM64、macOS-15、MSRV/Windows、`python-2.6.19` / `python-3.0.5`，3 条 HNSW 固定摘要与 `score_candidates` 逐位等价在 x86_64 与 ARM64 双架构全部通过）；
+  - `Compare`（[49620256644](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/49620256644)）：12/12 `success`（全平台 `diff-2.6`、`diff-3.0`、`interop` Arrow 15/25/26 与 `jieba`）。
