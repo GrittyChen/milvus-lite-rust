@@ -18,6 +18,9 @@ for pattern in "$@"; do
     echo "collected $item"
   done
 done
+# pytest 在 basetemp 建的 `*current` 符号链接指向原 $RUNNER_TEMP 中的目录；不先删去它，
+# upload-artifact 会顺着链接回到未清理的原目录，重新踩到被下面剔除的含 `:` 文件名。
+find "$dest" -mindepth 1 -type l -delete
 # upload-artifact 拒绝名字含 " : < > | * ? 与回车、换行的文件（为兼容 NTFS），只要有一个就使整份记录上传失败；
 # 差分用例会建名为 a:b 的数据库目录。这类条目逐个列出后剔除，其余记录照常上传。
 cr=$'\r'

@@ -2,8 +2,8 @@
 //! type_params 是原始字符串）。合法输入的结果与 Python 完全一致；失败信息覆盖常见情形
 //! （非数字字符串、null、列表、对象），NaN、Infinity、非 ASCII 数字与超出 int64 的值见 0004「决策」。
 
-use milvus_lite_core::error::{py_json_repr, py_repr};
-use milvus_lite_core::rerank::pyval::{float_str, strip_number};
+use milvus_lite_core::error::py_repr;
+use milvus_lite_core::rerank::pyval::{PyVal, float_str, strip_number};
 use serde_json::Value;
 
 /// Python 异常的种类与信息。3.x 按种类决定错误码，例如 topk 的 TypeError / ValueError 报 code 6，
@@ -226,11 +226,53 @@ pub(crate) fn is_python_json_nonfinite(text: &str) -> bool {
     )
 }
 
-/// 把 `json.loads` 的结果转为 Python `str(v)`：字符串原样，其余同 `repr`。
-pub(crate) fn py_str(v: &Value) -> String {
+/// Python `int(v)`，`v` 为按 Python `json.loads` 解出的 [`PyVal`]。超出 int64 时饱和，非有限浮点与
+/// `int(float)` 一致报错。
+pub(crate) fn int_pyval(v: &PyVal) -> Result<i64, PyError> {
     match v {
-        Value::String(s) => s.clone(),
-        other => py_json_repr(other),
+        PyVal::Bool(b) => Ok(i64::from(*b)),
+        PyVal::Int(i) => Ok(*i),
+        PyVal::BigInt(text) => Ok(if text.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }),
+        PyVal::Float(f) => float_to_int(*f),
+        PyVal::Str(s) => int_str(s).ok_or_else(|| {
+            PyError::Value(format!(
+                "invalid literal for int() with base 10: {}",
+                py_repr(s)
+            ))
+        }),
+        other => Err(PyError::Type(format!(
+            "int() argument must be a string, a bytes-like object or a real number, not {}",
+            py_repr(other.type_name())
+        ))),
+    }
+}
+
+/// Python `float(v)`，`v` 为按 Python `json.loads` 解出的 [`PyVal`]。
+pub(crate) fn float_pyval(v: &PyVal) -> Result<f64, PyError> {
+    match v {
+        PyVal::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        PyVal::Int(i) => Ok(*i as f64),
+        PyVal::BigInt(text) => {
+            let parsed = text.parse::<f64>().unwrap_or(f64::INFINITY);
+            if !parsed.is_finite() {
+                return Err(PyError::Overflow(
+                    "int too large to convert to float".into(),
+                ));
+            }
+            Ok(parsed)
+        }
+        PyVal::Float(f) => Ok(*f),
+        PyVal::Str(s) => float_str(s).ok_or_else(|| {
+            PyError::Value(format!("could not convert string to float: {}", py_repr(s)))
+        }),
+        other => Err(PyError::Type(format!(
+            "float() argument must be a string or a real number, not {}",
+            py_repr(other.type_name())
+        ))),
     }
 }
 
@@ -338,10 +380,40 @@ mod tests {
     }
 
     #[test]
-    fn str_matches_python() {
-        assert_eq!(py_str(&json!("L2")), "L2");
-        assert_eq!(py_str(&json!(123)), "123");
-        assert_eq!(py_str(&json!(true)), "True");
-        assert_eq!(py_str(&json!(["a"])), "['a']");
+    fn pyval_int_and_float_handle_nonfinite_and_bigint() {
+        assert_eq!(int_pyval(&PyVal::Int(5)), Ok(5));
+        assert_eq!(int_pyval(&PyVal::Bool(true)), Ok(1));
+        assert_eq!(
+            int_pyval(&PyVal::BigInt("18446744073709551616".into())),
+            Ok(i64::MAX)
+        );
+        assert_eq!(
+            int_pyval(&PyVal::BigInt("-18446744073709551616".into())),
+            Ok(i64::MIN)
+        );
+        assert_eq!(
+            int_pyval(&PyVal::Float(f64::NAN)),
+            Err(PyError::Value("cannot convert float NaN to integer".into()))
+        );
+        assert_eq!(
+            int_pyval(&PyVal::Float(f64::INFINITY)),
+            Err(PyError::Overflow(
+                "cannot convert float infinity to integer".into()
+            ))
+        );
+        assert!(float_pyval(&PyVal::Float(f64::NAN)).is_ok_and(f64::is_nan));
+        assert_eq!(float_pyval(&PyVal::Float(f64::INFINITY)), Ok(f64::INFINITY));
+        assert_eq!(
+            float_pyval(&PyVal::BigInt(format!("1{}", "0".repeat(400)))),
+            Err(PyError::Overflow(
+                "int too large to convert to float".into()
+            ))
+        );
+        assert_eq!(
+            float_pyval(&PyVal::None),
+            Err(PyError::Type(
+                "float() argument must be a string or a real number, not 'NoneType'".into()
+            ))
+        );
     }
 }

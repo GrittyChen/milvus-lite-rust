@@ -7,13 +7,13 @@ use std::collections::HashMap;
 
 use milvus_lite_core::rerank::boost::BoostSpec;
 use milvus_lite_core::rerank::chain::{L2Function, Tail};
+use milvus_lite_core::rerank::pyval::PyVal;
 use milvus_lite_core::rerank::window;
 use milvus_lite_core::timezone::TimezoneSource;
 use milvus_lite_core::{
     CollectionHandle, Compute, EngineError, HybridMerge, ReadSnapshot, RouteFilter, RouteRanking,
     SearchRequest, hybrid_merge,
 };
-use serde_json::{Map, Value};
 
 use crate::output::TimeFields;
 use crate::pb::common::KeyValuePair;
@@ -23,8 +23,8 @@ use crate::{function_score, pyint, search};
 
 /// 3.x `parse_rank_params` 的结果，另加 `timezone` / `time_fields`（3.x `_extract_timezone`）。
 struct RankParams {
-    strategy: Value,
-    params: Value,
+    strategy: PyVal,
+    params: PyVal,
     limit: i64,
     offset: i64,
     group_by_field: Option<String>,
@@ -33,23 +33,24 @@ struct RankParams {
     time_fields: Option<String>,
 }
 
-fn decode_value(text: &str) -> Value {
-    milvus_lite_core::json_text::value_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+fn decode_value(text: &str) -> PyVal {
+    PyVal::parse_python_json(text).unwrap_or_else(|| PyVal::Str(text.to_owned()))
 }
 
 /// `int()` 依次作用在 `limit`、`offset`、`group_size` 上（3.x 字典字面量的求值顺序），失败都是 code 1。
 /// `round_decimal`、`strict_group_size`、`rank_group_scorer` 不解析（3.x 忽略）。
 fn parse_rank_params(pairs: &[KeyValuePair]) -> Result<RankParams, EngineError> {
-    let raw: HashMap<&str, Value> = pairs
+    let raw: HashMap<&str, PyVal> = pairs
         .iter()
         .map(|kv| (kv.key.as_str(), decode_value(&kv.value)))
         .collect();
-    let int =
-        |v: &Value| pyint::int(v).map_err(|e| EngineError::InvalidArgument(e.message().to_owned()));
+    let int = |v: &PyVal| {
+        pyint::int_pyval(v).map_err(|e| EngineError::InvalidArgument(e.message().to_owned()))
+    };
     let limit = raw.get("limit").map_or(Ok(10), int)?;
     let offset = raw.get("offset").map_or(Ok(0), int)?;
     let group_size = match raw.get("group_size") {
-        None | Some(Value::Null) => None,
+        None | Some(PyVal::None) => None,
         Some(v) => Some(int(v)?),
     };
     // 3.x 取第一个同名键（与 search_params 的“后者为准”不同）。
@@ -58,7 +59,7 @@ fn parse_rank_params(pairs: &[KeyValuePair]) -> Result<RankParams, EngineError> 
             .iter()
             .find(|kv| kv.key == key)
             .and_then(|kv| match decode_value(&kv.value) {
-                Value::String(s) if !s.is_empty() => Some(s),
+                PyVal::Str(s) if !s.is_empty() => Some(s),
                 _ => None,
             })
     };
@@ -66,15 +67,15 @@ fn parse_rank_params(pairs: &[KeyValuePair]) -> Result<RankParams, EngineError> 
         strategy: raw
             .get("strategy")
             .cloned()
-            .unwrap_or_else(|| Value::String("rrf".to_owned())),
+            .unwrap_or_else(|| PyVal::Str("rrf".to_owned())),
         params: raw
             .get("params")
             .cloned()
-            .unwrap_or_else(|| Value::Object(Map::new())),
+            .unwrap_or_else(|| PyVal::Dict(Vec::new())),
         limit,
         offset,
         group_by_field: match raw.get("group_by_field") {
-            Some(Value::String(field)) if !field.is_empty() => Some(field.clone()),
+            Some(PyVal::Str(field)) if !field.is_empty() => Some(field.clone()),
             _ => None,
         },
         group_size,
@@ -220,4 +221,60 @@ pub(crate) fn hybrid_search(
         rank.group_by_field.as_deref(),
         time_fields.as_ref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kv(key: &str, value: &str) -> KeyValuePair {
+        KeyValuePair {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn parse_rank_params_accepts_python_nonfinite_json() {
+        let parsed = parse_rank_params(&[
+            kv("strategy", "rrf"),
+            kv("params", "{\"k\":Infinity}"),
+            kv("limit", "5"),
+        ])
+        .unwrap();
+        assert_eq!(parsed.strategy, PyVal::Str("rrf".into()));
+        assert_eq!(
+            parsed.params,
+            PyVal::Dict(vec![("k".into(), PyVal::Float(f64::INFINITY))])
+        );
+        assert_eq!(parsed.limit, 5);
+
+        let weighted = parse_rank_params(&[
+            kv("strategy", "weighted"),
+            kv("params", "{\"weights\":[Infinity,1]}"),
+        ])
+        .unwrap();
+        assert_eq!(
+            weighted.params,
+            PyVal::Dict(vec![(
+                "weights".into(),
+                PyVal::List(vec![PyVal::Float(f64::INFINITY), PyVal::Int(1)])
+            )])
+        );
+
+        assert_eq!(
+            parse_rank_params(&[kv("limit", "NaN")])
+                .err()
+                .map(|e| e.to_string()),
+            Some("cannot convert float NaN to integer".into())
+        );
+        assert_eq!(
+            parse_rank_params(&[kv("limit", "Infinity")])
+                .err()
+                .map(|e| e.to_string()),
+            Some("cannot convert float infinity to integer".into())
+        );
+        let non_str_group = parse_rank_params(&[kv("group_by_field", "NaN")]).unwrap();
+        assert_eq!(non_str_group.group_by_field, None);
+    }
 }

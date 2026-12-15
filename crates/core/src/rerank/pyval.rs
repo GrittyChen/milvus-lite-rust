@@ -104,6 +104,34 @@ impl PyVal {
         }
     }
 
+    /// 按 Python `json.loads` 语义解析文本：严格 JSON 走 `json_text::value_str` 快路径，
+    /// 失败且含 `NaN` / `Infinity` 时再走接受三个非有限浮点常量的迭代解析器（pymilvus 2.6.19 /
+    /// 3.0.5 改用标准库 `json.dumps` 后，rank_params / function_score 的 JSON 参数会携带它们）。
+    pub fn parse_python_json(text: &str) -> Option<Self> {
+        if let Ok(value) = crate::json_text::value_str(text) {
+            return Some(Self::from_json(&value));
+        }
+        if !text.contains("NaN") && !text.contains("Infinity") {
+            return None;
+        }
+        parse_python_json_nonfinite(text)
+    }
+
+    /// Python 的真值。
+    pub fn truthy(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Bool(b) => *b,
+            Self::Int(i) => *i != 0,
+            Self::BigInt(_) | Self::DateTime(_) => true,
+            Self::Bytes(bytes) => !bytes.is_empty(),
+            Self::Float(f) => *f != 0.0,
+            Self::Str(s) => !s.is_empty(),
+            Self::List(items) => !items.is_empty(),
+            Self::Dict(items) => !items.is_empty(),
+        }
+    }
+
     /// Python `str(v)`；响应编码把盖掉 `$id` 的值写进 VARCHAR 主键时用。
     pub fn py_str(&self) -> String {
         match self {
@@ -487,6 +515,244 @@ pub(crate) fn python_sum(values: impl IntoIterator<Item = f64>) -> f64 {
     }
 }
 
+/// 迭代解析 RFC 8259 JSON 加 Python `json.loads` 的三个非有限常量（`NaN`、`Infinity`、`-Infinity`）。
+/// 字符串转义委托给 `json_text::value_str`，重复对象键保留首次位置、取最后的值，嵌套上限同 serde_json（128）。
+fn parse_python_json_nonfinite(text: &str) -> Option<PyVal> {
+    const MAX_DEPTH: usize = 128;
+
+    enum Frame {
+        Array(Vec<PyVal>),
+        Object {
+            pairs: Vec<(String, PyVal)>,
+            key: String,
+        },
+    }
+
+    fn skip_ws(bytes: &[u8], pos: &mut usize) {
+        while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            *pos += 1;
+        }
+    }
+
+    fn parse_string(text: &str, pos: &mut usize) -> Option<String> {
+        let bytes = text.as_bytes();
+        let start = *pos;
+        if bytes.get(start) != Some(&b'"') {
+            return None;
+        }
+        let mut i = start + 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let raw = &text[start..=i];
+                *pos = i + 1;
+                return match crate::json_text::value_str(raw).ok()? {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                };
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn parse_number(text: &str, pos: &mut usize) -> Option<PyVal> {
+        let bytes = text.as_bytes();
+        let start = *pos;
+        let mut i = start;
+        let negative = bytes.get(i) == Some(&b'-');
+        if negative {
+            i += 1;
+        }
+        match bytes.get(i)? {
+            b'0' => i += 1,
+            b'1'..=b'9' => {
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            _ => return None,
+        }
+        let mut is_float = false;
+        if bytes.get(i) == Some(&b'.') {
+            is_float = true;
+            i += 1;
+            if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            is_float = true;
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        let slice = &text[start..i];
+        *pos = i;
+        if is_float {
+            let fallback = if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            Some(PyVal::Float(slice.parse().unwrap_or(fallback)))
+        } else {
+            Some(
+                slice
+                    .parse::<i64>()
+                    .map_or_else(|_| PyVal::BigInt(slice.to_owned()), PyVal::Int),
+            )
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut stack: Vec<Frame> = Vec::new();
+    loop {
+        skip_ws(bytes, &mut pos);
+        let rest = text.get(pos..)?;
+        let mut value = match bytes.get(pos)? {
+            b'[' => {
+                if stack.len() >= MAX_DEPTH {
+                    return None;
+                }
+                pos += 1;
+                skip_ws(bytes, &mut pos);
+                if bytes.get(pos) == Some(&b']') {
+                    pos += 1;
+                    PyVal::List(Vec::new())
+                } else {
+                    stack.push(Frame::Array(Vec::new()));
+                    continue;
+                }
+            }
+            b'{' => {
+                if stack.len() >= MAX_DEPTH {
+                    return None;
+                }
+                pos += 1;
+                skip_ws(bytes, &mut pos);
+                if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                    PyVal::Dict(Vec::new())
+                } else {
+                    let key = parse_string(text, &mut pos)?;
+                    skip_ws(bytes, &mut pos);
+                    if bytes.get(pos) != Some(&b':') {
+                        return None;
+                    }
+                    pos += 1;
+                    stack.push(Frame::Object {
+                        pairs: Vec::new(),
+                        key,
+                    });
+                    continue;
+                }
+            }
+            b'"' => PyVal::Str(parse_string(text, &mut pos)?),
+            b't' if rest.starts_with("true") => {
+                pos += 4;
+                PyVal::Bool(true)
+            }
+            b'f' if rest.starts_with("false") => {
+                pos += 5;
+                PyVal::Bool(false)
+            }
+            b'n' if rest.starts_with("null") => {
+                pos += 4;
+                PyVal::None
+            }
+            b'N' if rest.starts_with("NaN") => {
+                pos += 3;
+                PyVal::Float(f64::NAN)
+            }
+            b'I' if rest.starts_with("Infinity") => {
+                pos += 8;
+                PyVal::Float(f64::INFINITY)
+            }
+            b'-' if rest.starts_with("-Infinity") => {
+                pos += 9;
+                PyVal::Float(f64::NEG_INFINITY)
+            }
+            b'-' | b'0'..=b'9' => parse_number(text, &mut pos)?,
+            _ => return None,
+        };
+
+        loop {
+            let Some(frame) = stack.last_mut() else {
+                skip_ws(bytes, &mut pos);
+                return (pos == bytes.len()).then_some(value);
+            };
+            match frame {
+                Frame::Array(items) => {
+                    items.push(value);
+                    skip_ws(bytes, &mut pos);
+                    match bytes.get(pos)? {
+                        b',' => {
+                            pos += 1;
+                            break;
+                        }
+                        b']' => {
+                            pos += 1;
+                            let Some(Frame::Array(items)) = stack.pop() else {
+                                return None;
+                            };
+                            value = PyVal::List(items);
+                        }
+                        _ => return None,
+                    }
+                }
+                Frame::Object { pairs, key } => {
+                    let entry_key = std::mem::take(key);
+                    if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == &entry_key) {
+                        *slot = value;
+                    } else {
+                        pairs.push((entry_key, value));
+                    }
+                    skip_ws(bytes, &mut pos);
+                    match bytes.get(pos)? {
+                        b',' => {
+                            pos += 1;
+                            skip_ws(bytes, &mut pos);
+                            *key = parse_string(text, &mut pos)?;
+                            skip_ws(bytes, &mut pos);
+                            if bytes.get(pos) != Some(&b':') {
+                                return None;
+                            }
+                            pos += 1;
+                            break;
+                        }
+                        b'}' => {
+                            pos += 1;
+                            let Some(Frame::Object { pairs, .. }) = stack.pop() else {
+                                return None;
+                            };
+                            value = PyVal::Dict(pairs);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,5 +1007,93 @@ mod tests {
             PyVal::from_json(&big),
             PyVal::BigInt("18446744073709551616".into())
         );
+    }
+
+    #[test]
+    fn parse_python_json_handles_nonfinite_and_rejects_invalid() {
+        assert_eq!(
+            PyVal::parse_python_json("{\"k\":Infinity}"),
+            Some(PyVal::Dict(vec![("k".into(), PyVal::Float(f64::INFINITY))]))
+        );
+        assert_eq!(
+            PyVal::parse_python_json("{\"weights\":[Infinity,1,-Infinity]}"),
+            Some(PyVal::Dict(vec![(
+                "weights".into(),
+                PyVal::List(vec![
+                    PyVal::Float(f64::INFINITY),
+                    PyVal::Int(1),
+                    PyVal::Float(f64::NEG_INFINITY),
+                ])
+            )]))
+        );
+        match PyVal::parse_python_json("{\"a\":NaN,\"b\":-Infinity}") {
+            Some(PyVal::Dict(pairs)) => {
+                assert_eq!(pairs.len(), 2);
+                assert_eq!(pairs[0].0, "a");
+                assert!(matches!(pairs[0].1, PyVal::Float(f) if f.is_nan()));
+                assert_eq!(pairs[1], ("b".into(), PyVal::Float(f64::NEG_INFINITY)));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(matches!(
+            PyVal::parse_python_json(" NaN \n"),
+            Some(PyVal::Float(f)) if f.is_nan()
+        ));
+        // 重复键保留首次位置、取最后的值，同 Python dict 与 serde_json Map。
+        assert_eq!(
+            PyVal::parse_python_json("{\"a\":1,\"b\":2,\"a\":Infinity}"),
+            Some(PyVal::Dict(vec![
+                ("a".into(), PyVal::Float(f64::INFINITY)),
+                ("b".into(), PyVal::Int(2)),
+            ]))
+        );
+        // 私有数字键不能被误认成数字；代理对与宽整数与严格路径一致。
+        assert_eq!(
+            PyVal::parse_python_json(
+                "{\"$serde_json::private::Number\":\"1\",\"emoji\":\"\\uD83D\\uDE00\",\"big\":18446744073709551616,\"x\":Infinity}"
+            ),
+            Some(PyVal::Dict(vec![
+                (
+                    "$serde_json::private::Number".into(),
+                    PyVal::Str("1".into()),
+                ),
+                ("emoji".into(), PyVal::Str("😀".into())),
+                ("big".into(), PyVal::BigInt("18446744073709551616".into())),
+                ("x".into(), PyVal::Float(f64::INFINITY)),
+            ]))
+        );
+        // 慢路径直接解析严格 JSON 也与 from_json 一致。
+        for strict in [
+            "{\"a\":[1,-0,-0.0,1.5,true,false,null,{},[]],\"s\":\"a\\\"b\\\\c\"}",
+            "-1e400",
+            "1e400",
+        ] {
+            let expected = PyVal::from_json(&crate::json_text::value_str(strict).unwrap());
+            assert_eq!(
+                parse_python_json_nonfinite(strict),
+                Some(expected),
+                "{strict}"
+            );
+        }
+        // 非法字面量、尾随逗号、尾随垃圾、孤立代理、超深嵌套均拒绝。
+        for bad in [
+            "nan",
+            "inf",
+            "+Infinity",
+            "-NaN",
+            "Infinity1",
+            "-Infinity1",
+            "\x0bNaN",
+            "{\"s\":\"a\nb\",\"x\":NaN}",
+            "{\"k\":Infinity,}",
+            "[Infinity,]",
+            "{\"k\":Infinity} extra",
+            "{\"s\":\"\\uD800\",\"x\":NaN}",
+            "{\"k\":01,\"x\":NaN}",
+            &format!("{}NaN{}", "[".repeat(129), "]".repeat(129)),
+            &format!("[NaN,{}[]{}]", "[".repeat(127), "]".repeat(127)),
+        ] {
+            assert_eq!(PyVal::parse_python_json(bad), None, "{bad:?}");
+        }
     }
 }

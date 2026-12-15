@@ -215,8 +215,8 @@ pub struct RouteFilter<'a> {
 pub enum HybridMerge<'a> {
     /// `strategy` 与 `params` 是 `json.loads` 的原值（缺省分别为 `"rrf"` 与 `{}`）。
     RankParams {
-        strategy: &'a Value,
-        params: &'a Value,
+        strategy: &'a PyVal,
+        params: &'a PyVal,
     },
     Function(&'a crate::rerank::chain::L2Function),
 }
@@ -239,12 +239,9 @@ pub fn hybrid_merge(
         .collect();
     let group = tail.group.as_ref().map(|(field, _)| field.clone());
     let chain = match merge {
-        HybridMerge::RankParams { strategy, params } => Chain::rank_params(
-            &PyVal::from_json(strategy),
-            &PyVal::from_json(params),
-            &metrics,
-            tail,
-        )?,
+        HybridMerge::RankParams { strategy, params } => {
+            Chain::rank_params(strategy, params, &metrics, tail)?
+        }
         HybridMerge::Function(function) => Chain::build(function, schema, &metrics, tail)?,
     };
     let routes: Vec<(&ReadSnapshot, &Ranking)> = routes.iter().map(|(s, r)| (*s, &r.0)).collect();

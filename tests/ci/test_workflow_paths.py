@@ -95,6 +95,7 @@ def test_collect_records_drops_names_upload_artifact_rejects(tmp_path):
         (run / "dbs" / bad / "f.json").write_text("x")
     (run / "dbs" / "ok").mkdir()
     (run / "dbs" / "ok" / "f.json").write_text("x")
+    (run / "dbs" / "bad-link").symlink_to(run / "dbs" / "a:b")
     (run / "summary.json").write_text("x")
     (run / "x:y.txt").write_text("x")
     (temp / "smoke-3.14").mkdir()
@@ -104,6 +105,7 @@ def test_collect_records_drops_names_upload_artifact_rejects(tmp_path):
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     dest = temp / "failure-records"
+    assert not any(p.is_symlink() for p in dest.rglob("*"))
     kept = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
     assert kept == ["diff-3.0.3-run/dbs/ok/f.json", "diff-3.0.3-run/summary.json", "smoke-3.14/sdk-install.log"]
     assert result.stdout.count("skipped (name not uploadable)") == 9

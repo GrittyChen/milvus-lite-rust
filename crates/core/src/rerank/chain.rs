@@ -8,8 +8,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
-
 use super::boost::ID_FIELD;
 use super::pyval::PyVal;
 use super::try_sort_by;
@@ -28,14 +26,14 @@ pub enum L2Function {
     Rrf { k: f64 },
     /// `weights` 的元素已经过 `float()`，没写与空数组都是空；`normalize` 已规整为布尔，缺省为假。
     Weighted { weights: Vec<f64>, normalize: bool },
-    /// decay 的参数在解码期不规整，原样保留（JSON 能解析按 JSON，否则是字符串）。
+    /// decay 的参数在解码期不规整，原样保留（按 Python `json.loads` 解析，否则是字符串）。
     Decay {
         inputs: Vec<String>,
-        params: Map<String, Value>,
+        params: HashMap<String, PyVal>,
     },
     Model {
         inputs: Vec<String>,
-        params: Map<String, Value>,
+        params: HashMap<String, PyVal>,
     },
 }
 
@@ -266,27 +264,12 @@ fn is_nan(value: &PyVal) -> bool {
     matches!(value, PyVal::Float(f) if f.is_nan())
 }
 
-/// Python 的真值。
-fn truthy(value: &PyVal) -> bool {
-    match value {
-        PyVal::None => false,
-        PyVal::Bool(b) => *b,
-        PyVal::Int(i) => *i != 0,
-        PyVal::BigInt(_) | PyVal::DateTime(_) => true,
-        PyVal::Bytes(bytes) => !bytes.is_empty(),
-        PyVal::Float(f) => *f != 0.0,
-        PyVal::Str(s) => !s.is_empty(),
-        PyVal::List(items) => !items.is_empty(),
-        PyVal::Dict(items) => !items.is_empty(),
-    }
-}
-
-fn param(params: &Map<String, Value>, key: &str) -> Option<PyVal> {
-    params.get(key).map(PyVal::from_json)
+fn param(params: &HashMap<String, PyVal>, key: &str) -> Option<PyVal> {
+    params.get(key).cloned()
 }
 
 /// 3.x `DecayReranker.__init__`：先校验 function、scale、offset、decay，再把 origin 等转成浮点。
-fn curve(params: &Map<String, Value>) -> Result<Curve> {
+fn curve(params: &HashMap<String, PyVal>) -> Result<Curve> {
     let required = |key: &str| param(params, key).ok_or_else(|| invalid(py_repr(key)));
     let function = required("function")?;
     let origin = required("origin")?;
@@ -360,7 +343,7 @@ fn model_unsupported() -> EngineError {
 }
 
 /// 3.x `rerank/factory.py` 的 provider 校验；合法的 provider（cohere）在这之后才会调用外部服务。
-fn check_provider(params: &Map<String, Value>) -> Result<()> {
+fn check_provider(params: &HashMap<String, PyVal>) -> Result<()> {
     let supported = "'cohere'";
     let provider = match param(params, "provider") {
         Some(PyVal::Str(s)) if !s.is_empty() => s,
@@ -453,7 +436,7 @@ impl Chain {
                         field.data_type.name()
                     )));
                 }
-                let normalize = param(params, "norm_score").is_some_and(|v| truthy(&v));
+                let normalize = param(params, "norm_score").is_some_and(|v| v.truthy());
                 let curve = curve(params)?;
                 (
                     Merge::Simple(mode),
@@ -527,7 +510,7 @@ impl Chain {
             ),
             PyVal::Str(s) if s == "weighted" => {
                 let weights = get("weights")?.unwrap_or(PyVal::List(Vec::new()));
-                let normalize = get("norm_score")?.is_some_and(|v| truthy(&v));
+                let normalize = get("norm_score")?.is_some_and(|v| v.truthy());
                 let (descending, norms) = resolve(normalize, false, metrics);
                 (Merge::Weighted(weights), descending, norms)
             }
@@ -1492,17 +1475,17 @@ mod tests {
 
     #[test]
     fn decay_curve_matches_python() {
-        let params = |pairs: &[(&str, Value)]| -> Map<String, Value> {
+        let params = |pairs: &[(&str, PyVal)]| -> HashMap<String, PyVal> {
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect()
         };
-        let base = |extra: &[(&str, Value)]| {
+        let base = |extra: &[(&str, PyVal)]| {
             let mut p = params(&[
-                ("function", Value::from("gauss")),
-                ("origin", Value::from(0)),
-                ("scale", Value::from(8)),
+                ("function", PyVal::Str("gauss".into())),
+                ("origin", PyVal::Int(0)),
+                ("scale", PyVal::Int(8)),
             ]);
             p.extend(params(extra));
             p
@@ -1511,25 +1494,29 @@ mod tests {
         assert_eq!(c.factor(0.0).unwrap(), 1.0);
         assert!((c.factor(8.0).unwrap() - 0.5).abs() < 1e-12);
         assert_eq!(c.factor(f64::NAN).unwrap(), 1.0);
-        let err = |extra: &[(&str, Value)]| curve(&base(extra)).unwrap_err().to_string();
+        let err = |extra: &[(&str, PyVal)]| curve(&base(extra)).unwrap_err().to_string();
         assert!(
-            err(&[("decay", Value::from(true))]).contains("decay must be 0 < decay < 1, got True")
+            err(&[("decay", PyVal::Bool(true))]).contains("decay must be 0 < decay < 1, got True")
         );
         assert!(
-            err(&[("decay", Value::from("0.5"))])
+            err(&[("decay", PyVal::Str("0.5".into()))])
                 .contains("'<' not supported between instances of 'int' and 'str'")
         );
         assert!(
-            err(&[("scale", Value::from("5"))])
+            err(&[("scale", PyVal::Str("5".into()))])
                 .contains("'<=' not supported between instances of 'str' and 'int'")
         );
-        assert!(err(&[("offset", Value::from(-1))]).contains("offset must be >= 0, got -1"));
-        assert!(err(&[("function", Value::from(5))]).contains("invalid function 5"));
-        assert!(err(&[("function", Value::from(vec![1]))]).contains("unhashable type: 'list'"));
+        assert!(err(&[("offset", PyVal::Int(-1))]).contains("offset must be >= 0, got -1"));
+        assert!(err(&[("function", PyVal::Int(5))]).contains("invalid function 5"));
         assert!(
-            err(&[("origin", Value::from("x"))]).contains("could not convert string to float: 'x'")
+            err(&[("function", PyVal::List(vec![PyVal::Int(1)]))])
+                .contains("unhashable type: 'list'")
         );
-        let tiny = curve(&base(&[("scale", Value::from(1e-200))])).unwrap();
+        assert!(
+            err(&[("origin", PyVal::Str("x".into()))])
+                .contains("could not convert string to float: 'x'")
+        );
+        let tiny = curve(&base(&[("scale", PyVal::Float(1e-200))])).unwrap();
         assert!(
             tiny.factor(1.0)
                 .unwrap_err()
@@ -1601,15 +1588,17 @@ mod tests {
     #[test]
     fn decay_norm_score_uses_python_truthiness() {
         for (value, expected) in [
-            (Value::from(false), false),
-            (Value::from(0), false),
-            (Value::from(""), false),
-            (Value::Null, false),
-            (Value::from("False"), true),
-            (Value::from(vec![0]), true),
-            (Value::from(0.5), true),
+            (PyVal::Bool(false), false),
+            (PyVal::Int(0), false),
+            (PyVal::Str(String::new()), false),
+            (PyVal::None, false),
+            (PyVal::Str("False".into()), true),
+            (PyVal::List(vec![PyVal::Int(0)]), true),
+            (PyVal::Float(0.5), true),
+            (PyVal::Float(f64::NAN), true),
+            (PyVal::Float(f64::INFINITY), true),
         ] {
-            assert_eq!(truthy(&PyVal::from_json(&value)), expected, "{value}");
+            assert_eq!(value.truthy(), expected, "{value:?}");
         }
     }
 

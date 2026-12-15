@@ -8,12 +8,11 @@ use milvus_lite_core::EngineError;
 use milvus_lite_core::error::py_repr;
 use milvus_lite_core::rerank::boost::{BoostFunction, BoostSpec, Mode};
 use milvus_lite_core::rerank::chain::L2Function;
-use serde_json::{Map, Value};
+use milvus_lite_core::rerank::pyval::PyVal;
 
 use crate::pb::common::KeyValuePair;
 use crate::pb::schema as pb;
 use crate::pyint::{self, PyError};
-use crate::schema::truthy;
 
 pub(crate) struct Decoded {
     pub(crate) boost: Option<BoostSpec>,
@@ -25,23 +24,23 @@ fn schema_error(message: String) -> EngineError {
     EngineError::SchemaValidation(message)
 }
 
-/// 3.x `decode_kv_pairs`：能按 JSON 解析就按 JSON，否则保留字符串；同名 key 以后者为准。
-fn decode_kv_pairs(pairs: &[KeyValuePair]) -> HashMap<&str, Value> {
+/// 3.x `decode_kv_pairs`：能按 Python `json.loads` 解析就解析，否则保留字符串；同名 key 以后者为准。
+fn decode_kv_pairs(pairs: &[KeyValuePair]) -> HashMap<&str, PyVal> {
     pairs
         .iter()
         .map(|kv| {
-            let value = milvus_lite_core::json_text::value_str(&kv.value)
-                .unwrap_or_else(|_| Value::String(kv.value.clone()));
+            let value =
+                PyVal::parse_python_json(&kv.value).unwrap_or_else(|| PyVal::Str(kv.value.clone()));
             (kv.key.as_str(), value)
         })
         .collect()
 }
 
 /// 3.x 的 `str(params.get(key, default)).lower()`，只有小写后是这两个字符串才合法。
-fn mode(params: &HashMap<&str, Value>, key: &str) -> Result<Mode, EngineError> {
+fn mode(params: &HashMap<&str, PyVal>, key: &str) -> Result<Mode, EngineError> {
     let value = params
         .get(key)
-        .map_or_else(|| "multiply".to_owned(), pyint::py_str);
+        .map_or_else(|| "multiply".to_owned(), PyVal::py_str);
     match value.to_lowercase().as_str() {
         "multiply" => Ok(Mode::Multiply),
         "sum" => Ok(Mode::Sum),
@@ -52,13 +51,13 @@ fn mode(params: &HashMap<&str, Value>, key: &str) -> Result<Mode, EngineError> {
 }
 
 /// 没写进 3.x 校验的 `float()` 异常原样上抛（code 1）。
-fn py_float(value: &Value) -> Result<f64, EngineError> {
-    pyint::float(value).map_err(|e| EngineError::InvalidArgument(e.message().to_owned()))
+fn py_float(value: &PyVal) -> Result<f64, EngineError> {
+    pyint::float_pyval(value).map_err(|e| EngineError::InvalidArgument(e.message().to_owned()))
 }
 
 fn boost_function(
     function: &pb::FunctionSchema,
-    params: &HashMap<&str, Value>,
+    params: &HashMap<&str, PyVal>,
 ) -> Result<BoostFunction, EngineError> {
     let name = py_repr(&function.name);
     if !function.input_field_names.is_empty() {
@@ -71,7 +70,7 @@ fn boost_function(
             "Boost Ranker function {name} requires params.weight"
         )));
     };
-    let weight = match pyint::float(weight) {
+    let weight = match pyint::float_pyval(weight) {
         Ok(weight) => weight,
         // 3.x 只捕获 TypeError 与 ValueError；整数转浮点溢出是 OverflowError。
         Err(PyError::Overflow(message)) => return Err(EngineError::InvalidArgument(message)),
@@ -82,8 +81,8 @@ fn boost_function(
         }
     };
     let filter = match params.get("filter") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(filter)) => Some(filter.clone()).filter(|f| !f.is_empty()),
+        None | Some(PyVal::None) => None,
+        Some(PyVal::Str(filter)) => Some(filter.clone()).filter(|f| !f.is_empty()),
         Some(_) => {
             return Err(schema_error(format!(
                 "Boost Ranker function {name} params.filter must be a string"
@@ -96,10 +95,10 @@ fn boost_function(
         ))
     };
     let random_score = match params.get("random_score") {
-        None | Some(Value::Null) => false,
-        Some(Value::Object(_)) => true,
-        Some(Value::String(text)) => match milvus_lite_core::json_text::value_str(text) {
-            Ok(Value::Object(_)) => true,
+        None | Some(PyVal::None) => false,
+        Some(PyVal::Dict(_)) => true,
+        Some(PyVal::Str(text)) => match PyVal::parse_python_json(text) {
+            Some(PyVal::Dict(_)) => true,
             _ => return Err(not_object()),
         },
         Some(_) => return Err(not_object()),
@@ -116,9 +115,9 @@ fn boost_function(
 fn l2_function(
     reranker: &str,
     function: &pb::FunctionSchema,
-    params: &HashMap<&str, Value>,
+    params: &HashMap<&str, PyVal>,
 ) -> Result<L2Function, EngineError> {
-    let owned = || -> Map<String, Value> {
+    let owned = || -> HashMap<String, PyVal> {
         params
             .iter()
             .map(|(k, v)| ((*k).to_owned(), v.clone()))
@@ -135,14 +134,13 @@ fn l2_function(
                     || schema_error("Weighted reranker params.weights must be an array".to_owned());
                 let parsed;
                 let value = match value {
-                    Value::String(text) => {
-                        parsed = milvus_lite_core::json_text::value_str(text)
-                            .map_err(|_| not_array())?;
+                    PyVal::Str(text) => {
+                        parsed = PyVal::parse_python_json(text).ok_or_else(not_array)?;
                         &parsed
                     }
                     other => other,
                 };
-                let Value::Array(items) = value else {
+                let PyVal::List(items) = value else {
                     return Err(not_array());
                 };
                 for item in items {
@@ -151,9 +149,9 @@ fn l2_function(
             }
             let normalize = match params.get("norm_score") {
                 None => false,
-                Some(Value::Bool(b)) => *b,
-                Some(Value::String(text)) if text.eq_ignore_ascii_case("true") => true,
-                Some(Value::String(text)) if text.eq_ignore_ascii_case("false") => false,
+                Some(PyVal::Bool(b)) => *b,
+                Some(PyVal::Str(text)) if text.eq_ignore_ascii_case("true") => true,
+                Some(PyVal::Str(text)) if text.eq_ignore_ascii_case("false") => false,
                 Some(_) => {
                     return Err(schema_error(
                         "Weighted reranker params.norm_score must be bool".to_owned(),
@@ -164,7 +162,7 @@ fn l2_function(
         }
         "decay" => {
             // 3.x 的规整不看类型：带 `provider` 的 decay 也要先通过 `queries` 的校验。
-            if params.get("provider").is_some_and(truthy) {
+            if params.get("provider").is_some_and(PyVal::truthy) {
                 check_model_queries(params)?;
             }
             L2Function::Decay {
@@ -183,7 +181,7 @@ fn l2_function(
     })
 }
 
-fn check_model_queries(params: &HashMap<&str, Value>) -> Result<(), EngineError> {
+fn check_model_queries(params: &HashMap<&str, PyVal>) -> Result<(), EngineError> {
     let Some(queries) = params.get("queries") else {
         return Err(schema_error(
             "Model reranker requires params.queries".to_owned(),
@@ -191,8 +189,8 @@ fn check_model_queries(params: &HashMap<&str, Value>) -> Result<(), EngineError>
     };
     let parsed;
     let queries = match queries {
-        Value::String(text) => {
-            parsed = milvus_lite_core::json_text::value_str(text).map_err(|_| {
+        PyVal::Str(text) => {
+            parsed = PyVal::parse_python_json(text).ok_or_else(|| {
                 schema_error("Model reranker params.queries must be a JSON array".to_owned())
             })?;
             &parsed
@@ -200,14 +198,14 @@ fn check_model_queries(params: &HashMap<&str, Value>) -> Result<(), EngineError>
         other => other,
     };
     let items = match queries {
-        Value::Array(items) if !items.is_empty() => items,
+        PyVal::List(items) if !items.is_empty() => items,
         _ => {
             return Err(schema_error(
                 "Model reranker params.queries must be a non-empty array".to_owned(),
             ));
         }
     };
-    if !items.iter().all(Value::is_string) {
+    if !items.iter().all(|item| matches!(item, PyVal::Str(_))) {
         return Err(schema_error(
             "Model reranker params.queries must contain only strings".to_owned(),
         ));
@@ -230,7 +228,7 @@ pub(crate) fn decode(function_score: Option<&pb::FunctionScore>) -> Result<Decod
         let params = decode_kv_pairs(&function.params);
         let reranker = params
             .get("reranker")
-            .map_or_else(String::new, pyint::py_str)
+            .map_or_else(String::new, PyVal::py_str)
             .to_lowercase();
         if reranker == "boost" {
             boost.push(boost_function(function, &params)?);
@@ -242,7 +240,7 @@ pub(crate) fn decode(function_score: Option<&pb::FunctionScore>) -> Result<Decod
             ));
         }
         if !matches!(reranker.as_str(), "rrf" | "weighted" | "decay" | "model")
-            && !params.get("provider").is_some_and(truthy)
+            && !params.get("provider").is_some_and(PyVal::truthy)
         {
             return Err(schema_error(format!(
                 "Unsupported Hybrid FunctionScore reranker {}",
@@ -462,7 +460,7 @@ mod tests {
         );
         assert!(matches!(
             l2(&[("reranker", "decay"), ("scale", "x")]).unwrap().l2,
-            Some(L2Function::Decay { params, .. }) if params["scale"] == "x"
+            Some(L2Function::Decay { params, .. }) if params.get("scale") == Some(&PyVal::Str("x".into()))
         ));
         assert_eq!(
             error(
@@ -568,6 +566,40 @@ mod tests {
             .unwrap()
             .l2
             .is_some()
+        );
+        // Python 标准库 json.dumps 写出的 Infinity / NaN 与 3.x json.loads 对齐。
+        let l2 = |params: &[(&str, &str)]| decode(Some(&score(vec![function(params)], &[])));
+        assert_eq!(
+            l2(&[("reranker", "weighted"), ("weights", "[Infinity, 1]")])
+                .unwrap()
+                .l2,
+            Some(L2Function::Weighted {
+                weights: vec![f64::INFINITY, 1.0],
+                normalize: false
+            })
+        );
+        assert!(matches!(
+            decode(Some(&score(
+                vec![function(&[
+                    ("reranker", "boost"),
+                    ("weight", "2"),
+                    ("random_score", "{\"seed\": NaN}")
+                ])],
+                &[]
+            )))
+            .unwrap()
+            .boost,
+            Some(BoostSpec { functions, .. }) if functions[0].random_score
+        ));
+        assert_eq!(
+            error(
+                vec![function(&[("reranker", "model"), ("queries", "[NaN]")])],
+                &[]
+            ),
+            (
+                6,
+                "Model reranker params.queries must contain only strings".into()
+            )
         );
     }
 }
