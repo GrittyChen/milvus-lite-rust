@@ -16,9 +16,12 @@ pub(crate) fn thread_releases() -> usize {
 
 /// 交还 glibc arena 中的空闲页，调用点包括：
 /// - 后台维护每轮结束且队列已空时（不持有任何引擎锁）；
-/// - 大批（≥ `FLUSH_WRITE_ROWS` 行）流式 flush 释放 `ArrowWriter` 后、构造提交块前：常规
-///   `Db::flush_handle_with` 已释放 `Collection` 状态读写锁（持 `flush_lock` 及外层数据库级许可），
-///   `truncate_collection` 下的 `Db::flush_locked` 复用同一路径并同时持 `write_gate` 与 `Collection` 状态写锁。
+/// - 大批（≥ `FLUSH_WRITE_ROWS` 行）流式 flush 释放 `ArrowWriter` 后、构造提交块前，以及发布释放
+///   冻结代 `work` 之后、调度后台维护之前：常规 `Db::flush_handle_with` 已释放 `Collection` 状态读写锁
+///   （持 `flush_lock` 及外层数据库级许可），`truncate_collection` 下的 `Db::flush_locked` 复用 B1→B2
+///   路径并同时持 `write_gate` 与 `Collection` 状态写锁；
+/// - 大批（≥ `FLUSH_WRITE_ROWS` 行）compaction 阶段 B1 写盘释放 `ArrowWriter` 后、阶段 B2 构造
+///   提交块前（位于 `Db::compact_transaction` 无锁区段内）。
 ///
 /// flush、合并与恢复释放的大块临时内存会留在 glibc 的 arena 里，不交还时百万行服务的 RSS 多出约三分之一，
 /// 且 flush 阶段 B1 释放的编码缓冲会与阶段 B2 的 `mmap` 向量缓冲叠加推高 `VmHWM`

@@ -234,11 +234,27 @@ impl PartitionVisibility {
     }
 
     fn winners(&self, rows: &[PartitionRow]) -> Vec<Winner> {
+        self.winners_with_rank(rows, |id| self.sources[&id].rank)
+    }
+
+    fn winners_with_ranks(
+        &self,
+        rows: &[PartitionRow],
+        ranks: &HashMap<SourceId, usize>,
+    ) -> Vec<Winner> {
+        self.winners_with_rank(rows, |id| ranks[&id])
+    }
+
+    fn winners_with_rank(
+        &self,
+        rows: &[PartitionRow],
+        rank_of: impl Fn(SourceId) -> usize,
+    ) -> Vec<Winner> {
         let mut result = BTreeMap::<PartitionId, Winner>::new();
         for &row in rows {
             let winner = Winner {
                 row,
-                rank: self.sources[&row.location.source].rank,
+                rank: rank_of(row.location.source),
             };
             if let Some(old) = result.get_mut(&row.partition) {
                 if winner.priority() > old.priority() {
@@ -611,26 +627,29 @@ impl PartitionVisibility {
         order: &[SourceId],
         removal: Removal,
     ) -> Result<()> {
-        let removed: HashSet<_> = inputs.iter().map(|input| input.source).collect();
-        if removed.len() != inputs.len() {
-            return Err(error("duplicate replacement source"));
+        let mut input_index = HashMap::with_capacity(inputs.len());
+        for (idx, input) in inputs.iter().enumerate() {
+            if input_index.insert(input.source, idx).is_some() {
+                return Err(error("duplicate replacement source"));
+            }
         }
-        let targets: BTreeMap<_, _> = outputs
-            .iter()
-            .map(|&(id, rows, kind)| (id, (rows, kind)))
-            .collect();
-        if targets.len() != outputs.len()
-            || targets.keys().any(|id| self.sources.contains_key(id))
-            || targets
-                .values()
-                .any(|(_, kind)| !matches!(kind, SourceKind::Immutable(_)))
-        {
-            return Err(error("invalid replacement target source"));
+        let mut targets = HashMap::with_capacity(outputs.len());
+        let mut total_outputs = 0usize;
+        for (out_idx, &(id, rows, kind)) in outputs.iter().enumerate() {
+            if targets.insert(id, (out_idx, rows, kind)).is_some()
+                || self.sources.contains_key(&id)
+                || !matches!(kind, SourceKind::Immutable(_))
+            {
+                return Err(error("invalid replacement target source"));
+            }
+            total_outputs = total_outputs
+                .checked_add(rows)
+                .ok_or_else(|| error("replacement target rows overflow"))?;
         }
         let expected: HashSet<_> = self
             .sources
             .keys()
-            .filter(|id| !removed.contains(id))
+            .filter(|id| !input_index.contains_key(*id))
             .chain(targets.keys())
             .copied()
             .collect();
@@ -643,7 +662,7 @@ impl PartitionVisibility {
             .global
             .source_order
             .iter()
-            .filter(|id| !removed.contains(id))
+            .filter(|id| !input_index.contains_key(*id))
             .collect();
         let new_remaining: Vec<_> = order
             .iter()
@@ -652,9 +671,15 @@ impl PartitionVisibility {
         if old_remaining != new_remaining {
             return Err(error("replacement reorders unchanged sources"));
         }
-        let mut mapping = BTreeMap::new();
-        let mut used = HashSet::new();
-        let mut affected = HashSet::new();
+        // 0052 支柱 1.1：用紧凑定长数组、位图与借用主键集合取代 BTreeMap / HashSet<(SourceId, usize)> /
+        // HashSet<Pk> / before 整批快照，将校验与更新的临时内存峰值降百 MiB 以上；校验全置变更之前保持原子性。
+        let mut input_maps: Vec<Vec<Option<RowLocation>>> = Vec::with_capacity(inputs.len());
+        let mut used_bits: Vec<Vec<u64>> = outputs
+            .iter()
+            .map(|&(_, rows, _)| vec![0u64; rows.div_ceil(64)])
+            .collect();
+        let mut used_count = 0usize;
+        let mut affected: HashSet<&Pk> = HashSet::new();
         for input in inputs {
             let meta = self
                 .sources
@@ -671,18 +696,34 @@ impl PartitionVisibility {
             if input.rows.len() != len {
                 return Err(error("incomplete physical mapping"));
             }
+            let mut mapped = vec![None; len];
+            let mut seen = vec![0u64; len.div_ceil(64)];
             let mut candidates = 0;
             for (pk, row, target) in &input.rows {
-                if *row >= len || mapping.insert((input.source, *row), *target).is_some() {
+                if *row >= len {
                     return Err(error("duplicate or invalid input row"));
                 }
+                let word = *row / 64;
+                let bit = 1u64 << (*row % 64);
+                if seen[word] & bit != 0 {
+                    return Err(error("duplicate or invalid input row"));
+                }
+                seen[word] |= bit;
+                mapped[*row] = *target;
                 if let Some(target) = target {
-                    let (rows, _) = targets
+                    let &(out_idx, rows, _) = targets
                         .get(&target.source)
                         .ok_or_else(|| error("unknown mapped target"))?;
-                    if target.row >= *rows || !used.insert((target.source, target.row)) {
+                    if target.row >= rows {
                         return Err(error("invalid mapped target"));
                     }
+                    let tword = target.row / 64;
+                    let tbit = 1u64 << (target.row % 64);
+                    if used_bits[out_idx][tword] & tbit != 0 {
+                        return Err(error("invalid mapped target"));
+                    }
+                    used_bits[out_idx][tword] |= tbit;
+                    used_count += 1;
                 }
                 if let Some(candidate) = self
                     .locations(pk)
@@ -693,10 +734,10 @@ impl PartitionVisibility {
                         partition: self.row_partition(candidate),
                     };
                     candidates += 1;
-                    affected.insert(pk.clone());
+                    affected.insert(pk);
                     if let Some(target) = target {
                         if target.seq != candidate.location.seq
-                            || targets[&target.source].1
+                            || targets[&target.source].2
                                 != SourceKind::Immutable(candidate.partition)
                         {
                             return Err(error("replacement changes row identity"));
@@ -718,18 +759,18 @@ impl PartitionVisibility {
             if candidates != meta.candidates {
                 return Err(error("replacement misses candidate primary keys"));
             }
+            input_maps.push(mapped);
         }
-        if used.len() != outputs.iter().map(|(_, n, _)| *n).sum::<usize>() {
+        drop(used_bits);
+        if used_count != total_outputs {
             return Err(error("replacement target rows are incomplete"));
         }
-        let before: Vec<_> = affected
-            .into_iter()
-            .map(|pk| {
-                let rows = self.data_rows(&pk);
-                let winners = self.winners(&rows);
-                let delete = self.deleted(&pk);
-                (pk, rows, winners, delete)
-            })
+        // register_source 与更新 rank 不修改 data / extra / deletes / row_partitions，且 publish_update 对
+        // 不同主键独立；仅快照旧 rank 即可逐主键流式计算 old_winners 并更新，与旧 before 整批物化等价。
+        let old_ranks: HashMap<SourceId, usize> = self
+            .sources
+            .iter()
+            .map(|(&id, source)| (id, source.rank))
             .collect();
         for &(id, rows, kind) in outputs {
             self.register_source(id, rows, kind)?;
@@ -740,15 +781,14 @@ impl PartitionVisibility {
                 .ok_or_else(|| error("replacement source missing"))?
                 .rank = rank;
         }
-        for (pk, old, winners, delete) in before {
-            let mut new = Vec::new();
+        for pk in affected {
+            let old = self.data_rows(pk);
+            let winners = self.winners_with_ranks(&old, &old_ranks);
+            let delete = self.deleted(pk);
+            let mut new = Vec::with_capacity(old.len());
             for candidate in &old {
-                if removed.contains(&candidate.location.source) {
-                    if let Some(location) = mapping
-                        .get(&(candidate.location.source, candidate.location.row))
-                        .copied()
-                        .flatten()
-                    {
+                if let Some(&idx) = input_index.get(&candidate.location.source) {
+                    if let Some(location) = input_maps[idx][candidate.location.row] {
                         new.push(PartitionRow {
                             location,
                             partition: candidate.partition,
@@ -758,9 +798,9 @@ impl PartitionVisibility {
                     new.push(*candidate);
                 }
             }
-            self.publish_update(&pk, old, new, winners, delete)?;
+            self.publish_update(pk, old, new, winners, delete)?;
         }
-        for id in removed {
+        for id in input_index.keys().copied() {
             self.global.sources.remove(&id);
             self.sources.remove(&id);
             self.local.retain(|(source, _), _| *source != id);
@@ -919,4 +959,320 @@ impl PartitionVisibility {
 
 fn error(message: &str) -> PartitionVisibilityError {
     PartitionVisibilityError(message.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(source: SourceId, row: usize, seq: u64, partition: PartitionId) -> PartitionRow {
+        PartitionRow {
+            partition,
+            location: RowLocation { source, row, seq },
+        }
+    }
+
+    /// 0052 支柱 1.1（变异检查 1）：跨源同 `_seq` 平局依赖旧 rank 决定 old_winners；
+    /// 替换后未改动源的 rank 前移导致胜负翻转时，必须按 old_ranks 清理旧全局位与 shadow 关系。
+    #[test]
+    fn replace_sources_uses_old_ranks_for_duplicate_seq_ties() {
+        let mut vis = PartitionVisibility::default();
+        let s0 = SourceId(1);
+        let s1 = SourceId(2);
+        let s2 = SourceId(3);
+        vis.register_source(s0, 2, SourceKind::Immutable(1))
+            .unwrap();
+        vis.register_source(s1, 2, SourceKind::Immutable(2))
+            .unwrap();
+        let pk = Pk::Int64(42);
+        // s0 (rank 0, row 1) 与 s1 (rank 1, row 0) 同 seq=10：旧 rank 下 s0 胜出。
+        // 若误用更新后的 rank（s1 变为 rank 0）计算 old_winners，会因 row 0 < row 1 误判 s1 原先就是
+        // 全局赢家，导致 s1 的全局位永不置 1 且 shadow 残留。
+        vis.insert(pk.clone(), row(s0, 1, 10, 1)).unwrap();
+        vis.insert(pk.clone(), row(s1, 0, 10, 2)).unwrap();
+
+        let snap_before = vis.snapshot(None);
+        assert_eq!(snap_before.live_count, 1);
+        assert!(snap_before.sources[&s0].get(1));
+        assert!(!snap_before.sources[&s1].get(0));
+        let both_before = vis.snapshot(Some(&[1, 2]));
+        assert_eq!(both_before.live_count, 1);
+        assert!(both_before.sources[&s0].get(1));
+        assert!(!both_before.sources[&s1].get(0));
+
+        // 用 s2 替换 s0，并把 s2 排在 s1 之后：新 rank 为 s1=0, s2=1，胜负翻转为 s1 胜出。
+        vis.replace_sources(
+            &[SourceReplacement {
+                source: s0,
+                rows: vec![
+                    (Pk::Int64(999), 0, None),
+                    (
+                        pk.clone(),
+                        1,
+                        Some(RowLocation {
+                            source: s2,
+                            row: 0,
+                            seq: 10,
+                        }),
+                    ),
+                ],
+            }],
+            &[(s2, 1, SourceKind::Immutable(1))],
+            &[s1, s2],
+            Removal::Replace,
+        )
+        .unwrap();
+
+        let snap_after = vis.snapshot(None);
+        assert_eq!(snap_after.live_count, 1);
+        assert!(!snap_after.sources.contains_key(&s0));
+        assert!(snap_after.sources[&s1].get(0));
+        assert!(!snap_after.sources[&s2].get(0));
+        assert_eq!(
+            vis.visible_data(&pk, None),
+            Some(RowLocation {
+                source: s1,
+                row: 0,
+                seq: 10,
+            })
+        );
+        // 单分区 1 选择集仍可见 s2[0]；跨分区 [1, 2] 选择集仅见 s1[0]，s2[0] 被阴影屏蔽。
+        let only_p1 = vis.snapshot(Some(&[1]));
+        assert_eq!(only_p1.live_count, 1);
+        assert!(only_p1.sources[&s2].get(0));
+        let both_after = vis.snapshot(Some(&[1, 2]));
+        assert_eq!(both_after.live_count, 1);
+        assert!(both_after.sources[&s1].get(0));
+        assert!(!both_after.sources[&s2].get(0));
+    }
+
+    /// 0052 支柱 1.1：各类非法输入均在变更前拒绝，PartitionVisibility 状态一字未改。
+    #[test]
+    fn replace_sources_rejects_invalid_inputs_atomically() {
+        let mut vis = PartitionVisibility::default();
+        let s0 = SourceId(1);
+        let s1 = SourceId(2);
+        let out = SourceId(3);
+        vis.register_source(s0, 2, SourceKind::Immutable(1))
+            .unwrap();
+        vis.register_source(s1, 1, SourceKind::Immutable(2))
+            .unwrap();
+        let pk_a = Pk::VarChar("a".into());
+        let pk_b = Pk::VarChar("b".into());
+        vis.insert(pk_a.clone(), row(s0, 0, 1, 1)).unwrap();
+        vis.insert(pk_b.clone(), row(s0, 1, 2, 1)).unwrap();
+        vis.insert(pk_a.clone(), row(s1, 0, 3, 2)).unwrap();
+
+        type SnapState = (
+            usize,
+            Vec<SourceId>,
+            BTreeMap<SourceId, (usize, Vec<u64>)>,
+            BTreeMap<SourceId, usize>,
+        );
+        fn snap_state(s: VisibilitySnapshot) -> SnapState {
+            let bits = s
+                .sources
+                .into_iter()
+                .map(|(id, b)| (id, (b.len, (*b.bits).clone())))
+                .collect();
+            (s.live_count, s.source_order, bits, s.empty_sources)
+        }
+
+        let before_global = snap_state(vis.snapshot(None));
+        let before_p1 = snap_state(vis.snapshot(Some(&[1])));
+        let before_p2 = snap_state(vis.snapshot(Some(&[2])));
+        let before_stats = vis.stats();
+
+        type Case = (
+            Vec<SourceReplacement>,
+            Vec<(SourceId, usize, SourceKind)>,
+            Vec<SourceId>,
+        );
+        let cases: Vec<Case> = vec![
+            // 重复输入行
+            (
+                vec![SourceReplacement {
+                    source: s0,
+                    rows: vec![
+                        (
+                            pk_a.clone(),
+                            0,
+                            Some(RowLocation {
+                                source: out,
+                                row: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (
+                            pk_b.clone(),
+                            0,
+                            Some(RowLocation {
+                                source: out,
+                                row: 1,
+                                seq: 2,
+                            }),
+                        ),
+                    ],
+                }],
+                vec![(out, 2, SourceKind::Immutable(1))],
+                vec![out, s1],
+            ),
+            // 重复目标行
+            (
+                vec![SourceReplacement {
+                    source: s0,
+                    rows: vec![
+                        (
+                            pk_a.clone(),
+                            0,
+                            Some(RowLocation {
+                                source: out,
+                                row: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (
+                            pk_b.clone(),
+                            1,
+                            Some(RowLocation {
+                                source: out,
+                                row: 0,
+                                seq: 2,
+                            }),
+                        ),
+                    ],
+                }],
+                vec![(out, 2, SourceKind::Immutable(1))],
+                vec![out, s1],
+            ),
+            // 目标行未覆盖全量输出行
+            (
+                vec![SourceReplacement {
+                    source: s0,
+                    rows: vec![
+                        (
+                            pk_a.clone(),
+                            0,
+                            Some(RowLocation {
+                                source: out,
+                                row: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (
+                            pk_b.clone(),
+                            1,
+                            Some(RowLocation {
+                                source: out,
+                                row: 1,
+                                seq: 2,
+                            }),
+                        ),
+                    ],
+                }],
+                vec![(out, 3, SourceKind::Immutable(1))],
+                vec![out, s1],
+            ),
+            // 遗漏未删除的分区赢家
+            (
+                vec![SourceReplacement {
+                    source: s0,
+                    rows: vec![
+                        (
+                            pk_a.clone(),
+                            0,
+                            Some(RowLocation {
+                                source: out,
+                                row: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (pk_b.clone(), 1, None),
+                    ],
+                }],
+                vec![(out, 1, SourceKind::Immutable(1))],
+                vec![out, s1],
+            ),
+            // 改变行身份（seq 不符）
+            (
+                vec![SourceReplacement {
+                    source: s0,
+                    rows: vec![
+                        (
+                            pk_a.clone(),
+                            0,
+                            Some(RowLocation {
+                                source: out,
+                                row: 0,
+                                seq: 99,
+                            }),
+                        ),
+                        (
+                            pk_b.clone(),
+                            1,
+                            Some(RowLocation {
+                                source: out,
+                                row: 1,
+                                seq: 2,
+                            }),
+                        ),
+                    ],
+                }],
+                vec![(out, 2, SourceKind::Immutable(1))],
+                vec![out, s1],
+            ),
+            // 漏报候选主键
+            (
+                vec![SourceReplacement {
+                    source: s0,
+                    rows: vec![
+                        (
+                            Pk::VarChar("wrong".into()),
+                            0,
+                            Some(RowLocation {
+                                source: out,
+                                row: 0,
+                                seq: 1,
+                            }),
+                        ),
+                        (
+                            pk_b.clone(),
+                            1,
+                            Some(RowLocation {
+                                source: out,
+                                row: 1,
+                                seq: 2,
+                            }),
+                        ),
+                    ],
+                }],
+                vec![(out, 2, SourceKind::Immutable(1))],
+                vec![out, s1],
+            ),
+        ];
+
+        for (i, (inputs, outputs, order)) in cases.iter().enumerate() {
+            assert!(
+                vis.replace_sources(inputs, outputs, order, Removal::Replace)
+                    .is_err(),
+                "case {i} must fail"
+            );
+            assert_eq!(
+                snap_state(vis.snapshot(None)),
+                before_global,
+                "case {i} mutated global"
+            );
+            assert_eq!(
+                snap_state(vis.snapshot(Some(&[1]))),
+                before_p1,
+                "case {i} mutated p1"
+            );
+            assert_eq!(
+                snap_state(vis.snapshot(Some(&[2]))),
+                before_p2,
+                "case {i} mutated p2"
+            );
+            assert_eq!(vis.stats(), before_stats, "case {i} mutated stats");
+        }
+    }
 }

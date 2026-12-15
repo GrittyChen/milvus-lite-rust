@@ -3296,7 +3296,7 @@ fn piece_of(row: usize) -> (usize, usize) {
 }
 
 /// 由块片建一个已提交块；`orders` 与 `live` 为片内各行的。
-fn committed_chunk(
+pub(crate) fn committed_chunk(
     piece: Piece,
     orders: Vec<u64>,
     live: SourceBits,
@@ -5333,7 +5333,6 @@ impl Collection {
             }
             let mut seen: Vec<_> = sizes.iter().map(|&n| vec![false; n]).collect();
             let mut orders: Vec<_> = sizes.iter().map(|&n| vec![0; n]).collect();
-            let mut rows = Vec::with_capacity(publication.mapping.len());
             let mut offset = 0;
             for &id in &ids {
                 let chunk = &self.chunks[&id];
@@ -5345,7 +5344,6 @@ impl Collection {
                 for row in 0..chunk.live.len {
                     let physical = offset + row;
                     let pk = pk_at(&chunk.columns[self.pk_pos], row);
-                    rows.push((pk.clone(), physical, chunk.seqs[row]));
                     let target = publication.mapping.get(physical).ok_or_else(|| {
                         EngineError::Storage("frozen partition mapping missing".into())
                     })?;
@@ -5405,9 +5403,9 @@ impl Collection {
             pieces
                 .and_then(|pieces| self.next_chunk.checked_add(pieces))
                 .ok_or_else(|| EngineError::Storage("read chunk ID space exhausted".into()))?;
-            Ok((rows, orders))
+            Ok(orders)
         })();
-        let (rows, orders) = match prepared {
+        let orders = match prepared {
             Ok(value) => value,
             Err(error) => {
                 if let Some(p) = self.persistent.as_mut() {
@@ -5416,12 +5414,20 @@ impl Collection {
                 return Err(error);
             }
         };
+        let source_chunks: Vec<&Chunk> = ids.iter().map(|id| &self.chunks[id]).collect();
+        let pk_pos = self.pk_pos;
         let p = self
             .persistent
             .as_mut()
             .ok_or_else(|| EngineError::Storage("persistent state missing".into()))?;
-        let targets = match p.publish_partitioned(generation, manifest, &publication, &rows, retry)
-        {
+        let targets = match p.publish_partitioned(
+            generation,
+            manifest,
+            &publication,
+            &source_chunks,
+            pk_pos,
+            retry,
+        ) {
             Ok(value) => value,
             Err(error) => {
                 p.poison();

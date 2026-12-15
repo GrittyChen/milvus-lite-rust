@@ -280,7 +280,7 @@ pub(crate) fn prepare(
             .map(|input| vec![None; input.rows()])
             .collect(),
         inputs,
-        outputs: Vec::new(),
+        outputs: Vec::with_capacity(retained.len().div_ceil(OUTPUT_ROWS)),
         input_rows,
     };
     let vectors = schema.vector_count();
@@ -296,12 +296,54 @@ pub(crate) fn prepare(
             })
         })
         .collect();
+
+    // 阶段 B1（0052 支柱 1.2）：先规划映射并按固定 FLUSH_WRITE_ROWS 流式落盘全部输出 Parquet，
+    // 写完立即释放 ArrowWriter，不与阶段 B2 的 Vec<Piece> 同时存活。
     for (output, rows) in retained.chunks(OUTPUT_ROWS).enumerate() {
         if cancelled() {
             return Err(EngineError::Closed);
         }
-        // 拼的时候就按块切开：整个输出不再以一份数据加一份 Arrow 批同时存在。向量与范数不经
-        // push_row，直接从输入块追加到该输出的连续缓冲区，各块持有其中一段（0047「同源向量连续存放」）。
+        for (target_row, &(_, i, _, _, physical)) in rows.iter().enumerate() {
+            prepared.mapping[i][physical] = Some(Target {
+                output,
+                row: target_row,
+            });
+        }
+        let temp = dir
+            .join("partitions")
+            .join(&partition)
+            .join("data")
+            .join(format!(
+                ".compaction-{}-{}.tmp",
+                std::process::id(),
+                TEMP_NUMBER.fetch_add(1, Ordering::Relaxed)
+            ));
+        // 先登记再创建文件：中途失败或取消时由 Prepared 的 Drop 清理临时名。
+        prepared.outputs.push(Output {
+            pieces: Vec::new(),
+            temp,
+            relative: None,
+        });
+        write_output_streamed(
+            schema,
+            &prepared.inputs,
+            &slots,
+            rows,
+            &prepared.outputs[output].temp,
+            &cancelled,
+        )?;
+    }
+
+    if retained.len() >= crate::storage::flush::FLUSH_WRITE_ROWS {
+        crate::allocator::release_free_memory();
+    }
+
+    // 阶段 B2（0052 支柱 1.2）：ArrowWriter 全部释放后按 CHUNK_ROWS 构造各输出 Vec<Piece>，
+    // 保持同源连续向量布局（0047 第 1b 步）与精确容量预留。
+    for (output, rows) in retained.chunks(OUTPUT_ROWS).enumerate() {
+        if cancelled() {
+            return Err(EngineError::Closed);
+        }
         let mut sink = arrow_data::SourceVectors::reserve(schema, rows.len()).map_err(storage)?;
         let mut norms = Vec::new();
         norms
@@ -312,16 +354,23 @@ pub(crate) fn prepare(
             )
             .map_err(storage)?;
         let mut parts = Vec::with_capacity(rows.len().div_ceil(CHUNK_ROWS));
-        for (piece, rows) in rows.chunks(CHUNK_ROWS).enumerate() {
+        for chunk_rows in rows.chunks(CHUNK_ROWS) {
+            if cancelled() {
+                return Err(EngineError::Closed);
+            }
             let mut data = DecodedData {
-                columns: schema.fields.iter().map(ColumnData::empty).collect(),
-                seqs: Vec::with_capacity(rows.len()),
+                columns: schema
+                    .fields
+                    .iter()
+                    .map(|field| ColumnData::with_capacity(field, chunk_rows.len()))
+                    .collect(),
+                seqs: Vec::with_capacity(chunk_rows.len()),
                 meta: schema
                     .enable_dynamic_field
-                    .then(|| Vec::with_capacity(rows.len())),
+                    .then(|| Vec::with_capacity(chunk_rows.len())),
             };
-            let mut valid = vec![Vec::with_capacity(rows.len()); vectors];
-            for (offset, &(seq, i, block, row, physical)) in rows.iter().enumerate() {
+            let mut valid = vec![Vec::with_capacity(chunk_rows.len()); vectors];
+            for &(seq, i, block, row, _) in chunk_rows {
                 let chunk = &prepared.inputs[i].chunks[block];
                 for ((dst, src), slot) in data.columns.iter_mut().zip(&chunk.columns).zip(&slots) {
                     let Some(k) = *slot else {
@@ -355,10 +404,6 @@ pub(crate) fn prepare(
                             .clone(),
                     );
                 }
-                prepared.mapping[i][physical] = Some(Target {
-                    output,
-                    row: piece * CHUNK_ROWS + offset,
-                });
             }
             // 与逐行 push_row 相同：片内确有空行才带有效位（0038）。
             for ((column, field), slot) in data.columns.iter_mut().zip(&schema.fields).zip(&slots) {
@@ -371,27 +416,11 @@ pub(crate) fn prepare(
         let norms = sink
             .freeze(Some(norms), parts.iter_mut())
             .map_err(storage)?;
-        let pieces: Vec<Piece> = parts
+        prepared.outputs[output].pieces = parts
             .into_iter()
             .zip(norms)
             .map(|(data, norms)| Piece { data, norms })
             .collect();
-        let temp = dir
-            .join("partitions")
-            .join(&partition)
-            .join("data")
-            .join(format!(
-                ".compaction-{}-{}.tmp",
-                std::process::id(),
-                TEMP_NUMBER.fetch_add(1, Ordering::Relaxed)
-            ));
-        // 先登记再创建文件：中途失败时由 Prepared 的 Drop 清理临时名。
-        prepared.outputs.push(Output {
-            pieces,
-            temp,
-            relative: None,
-        });
-        write_output(schema, &prepared.outputs[output])?;
         if cancelled() {
             return Err(EngineError::Closed);
         }
@@ -399,31 +428,72 @@ pub(crate) fn prepare(
     Ok(prepared)
 }
 
-/// 逐块转成 Arrow 依次写入同一个文件；块长是写入分片的整数倍，文件与整批写入逐字节相同（0047）。
-/// 返回前完成 Parquet 收尾和文件 fsync；提交锁只负责目录与 manifest。
-fn write_output(schema: &CollectionSchema, output: &Output) -> Result<()> {
-    let mut writer = None;
-    for piece in &output.pieces {
-        let batch = arrow_data::data_batch(
-            schema,
-            &piece.data.seqs,
-            &piece.data.columns,
-            piece.data.meta.as_deref(),
-        )
-        .map_err(storage)?;
-        let writer = match &mut writer {
-            Some(writer) => writer,
-            None => writer.insert(
-                parquet_file::SegmentWriter::create(&output.temp, batch.schema())
-                    .map_err(storage)?,
-            ),
-        };
+/// 按固定 `FLUSH_WRITE_ROWS`（8192，即 `2 * WRITE_SLICE_ROWS`）直接从输入块流式编码写出单个输出
+/// Parquet 文件；与 `CHUNK_ROWS` 解耦，在所有构建（含 `--features filter-parallel-test`）下与整批
+/// `parquet_file::write_new` 逐字节一致，返回前完成 Parquet 收尾与文件 fsync 并释放 `ArrowWriter`。
+fn write_output_streamed(
+    schema: &CollectionSchema,
+    inputs: &[Input],
+    slots: &[Option<usize>],
+    rows: &[(u64, usize, usize, usize, usize)],
+    temp: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let arrow_schema = std::sync::Arc::new(arrow_data::data_schema(schema).map_err(storage)?);
+    let mut writer = parquet_file::SegmentWriter::create(temp, arrow_schema).map_err(storage)?;
+    for slice in rows.chunks(crate::storage::flush::FLUSH_WRITE_ROWS) {
+        if cancelled() {
+            return Err(EngineError::Closed);
+        }
+        let mut columns: Vec<ColumnData> = schema
+            .fields
+            .iter()
+            .map(|field| {
+                if field.data_type == crate::schema::DataType::FloatVector {
+                    let dim = field.dim.and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
+                    ColumnData::FloatVector {
+                        dim,
+                        values: Vec::with_capacity(dim.saturating_mul(slice.len())).into(),
+                    }
+                } else {
+                    ColumnData::with_capacity(field, slice.len())
+                }
+            })
+            .collect();
+        let mut seqs = Vec::with_capacity(slice.len());
+        let mut meta = schema
+            .enable_dynamic_field
+            .then(|| Vec::with_capacity(slice.len()));
+        for &(seq, i, block, row, _) in slice {
+            let chunk = &inputs[i].chunks[block];
+            for ((dst, src), slot) in columns.iter_mut().zip(&chunk.columns).zip(slots) {
+                if slot.is_some() {
+                    let ColumnData::FloatVector { dim, values } = src.values() else {
+                        return Err(storage("compaction input vector column has another type"));
+                    };
+                    if values.get(row * dim..(row + 1) * dim).is_none() {
+                        return Err(storage("compaction vector value missing"));
+                    }
+                }
+                dst.push_row(src, row);
+            }
+            seqs.push(seq);
+            if let Some(meta) = &mut meta {
+                meta.push(
+                    chunk
+                        .meta
+                        .as_ref()
+                        .and_then(|v| v.get(row))
+                        .ok_or_else(|| storage("compaction meta missing"))?
+                        .clone(),
+                );
+            }
+        }
+        let batch =
+            arrow_data::data_batch(schema, &seqs, &columns, meta.as_deref()).map_err(storage)?;
         writer.write(&batch).map_err(storage)?;
     }
-    writer
-        .ok_or_else(|| storage("compaction output is empty"))?
-        .finish()
-        .map_err(storage)
+    writer.finish().map_err(storage)
 }
 
 pub(crate) fn sequence_range(relative: &str) -> Result<(u64, u64)> {
@@ -769,5 +839,299 @@ mod tests {
         );
         assert!(sequence_range("data/data_7_3.parquet").is_err());
         assert!(sequence_range("delta/delta_1_2_extra.parquet").is_err());
+    }
+
+    fn rich_compaction_schema() -> CollectionSchema {
+        use crate::schema::{DataType, FieldSchema};
+        let mut id = FieldSchema::new("id", DataType::Int64);
+        id.is_primary = true;
+        let mut s = FieldSchema::new("s", DataType::VarChar);
+        s.max_length = Some(64);
+        s.nullable = true;
+        let mut b = FieldSchema::new("b", DataType::Bool);
+        b.nullable = true;
+        let mut j = FieldSchema::new("j", DataType::Json);
+        j.nullable = true;
+        let mut arr = FieldSchema::new("arr", DataType::Array);
+        arr.element_type = Some(DataType::VarChar);
+        arr.max_capacity = Some(8);
+        arr.max_length = Some(16);
+        arr.nullable = true;
+        let mut vec = FieldSchema::new("vec", DataType::FloatVector);
+        vec.dim = Some(16);
+        vec.nullable = true;
+        let mut sp = FieldSchema::new("sp", DataType::SparseFloatVector);
+        sp.nullable = true;
+        CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![id, s, b, j, arr, vec, sp],
+            enable_dynamic_field: true,
+            properties: Vec::new(),
+        }
+    }
+
+    fn make_rich_input(
+        schema: &CollectionSchema,
+        source: SourceId,
+        rank: usize,
+        ids: &[i64],
+        seqs: &[u64],
+    ) -> Input {
+        use crate::data::{ArrayData, SparseData, sparse};
+        use crate::schema::DataType;
+        use crate::storage::visibility::SourceBits;
+        let n = ids.len();
+        let dim = 16;
+        let mut s_vals = Vec::with_capacity(n);
+        let mut s_valid = Vec::with_capacity(n);
+        let mut b_vals = Vec::with_capacity(n);
+        let mut b_valid = Vec::with_capacity(n);
+        let mut j_vals = Vec::with_capacity(n);
+        let mut j_valid = Vec::with_capacity(n);
+        let mut arr_offsets = Vec::with_capacity(n + 1);
+        arr_offsets.push(0usize);
+        let mut arr_items = Vec::new();
+        let mut arr_valid = Vec::with_capacity(n);
+        let mut vec_vals = Vec::with_capacity(n * dim);
+        let mut vec_valid = Vec::with_capacity(n);
+        let mut sp_data = SparseData::default();
+        let mut sp_valid = Vec::with_capacity(n);
+        let mut meta = Vec::with_capacity(n);
+
+        for (idx, (&id, &seq)) in ids.iter().zip(seqs).enumerate() {
+            let is_null = idx % 17 == 3;
+            s_vals.push(if is_null {
+                String::new()
+            } else {
+                format!("tag-{id}-{seq}")
+            });
+            s_valid.push(!is_null);
+
+            b_vals.push(idx % 2 == 0);
+            b_valid.push(idx % 11 != 0);
+
+            j_vals.push(if idx % 13 == 0 {
+                b"null".to_vec()
+            } else {
+                format!(r#"{{"k":{id},"s":{seq}}}"#).into_bytes()
+            });
+            j_valid.push(idx % 13 != 0);
+
+            if idx % 19 == 0 {
+                arr_offsets.push(arr_items.len());
+                arr_valid.push(false);
+            } else {
+                arr_items.push(format!("e{idx}"));
+                if idx % 3 == 0 {
+                    arr_items.push(format!("f{id}"));
+                }
+                arr_offsets.push(arr_items.len());
+                arr_valid.push(true);
+            }
+
+            if idx % 23 == 5 {
+                vec_vals.extend(std::iter::repeat_n(0.0f32, dim));
+                vec_valid.push(false);
+            } else {
+                for d in 0..dim {
+                    vec_vals.push(((id as f32) * 0.01) + (d as f32) * 0.1);
+                }
+                vec_valid.push(true);
+            }
+
+            if idx % 7 == 0 {
+                sp_data.push(&[]);
+                sp_valid.push(false);
+            } else {
+                let packed = sparse::encode(&[(idx as u32 % 100, 1.5f32)]);
+                sp_data.push(&packed);
+                sp_valid.push(true);
+            }
+
+            let mut m = serde_json::Map::new();
+            m.insert("dyn".into(), serde_json::Value::from(id));
+            meta.push(m);
+        }
+
+        let columns = vec![
+            ColumnData::Int64(ids.to_vec()),
+            ColumnData::VarChar(s_vals).with_validity(&s_valid),
+            ColumnData::Bool(b_vals).with_validity(&b_valid),
+            ColumnData::Json(j_vals).with_validity(&j_valid),
+            ColumnData::Array(ArrayData {
+                element_type: DataType::VarChar,
+                element_name: "element".into(),
+                offsets: arr_offsets,
+                values: Box::new(ColumnData::VarChar(arr_items)),
+            })
+            .with_validity(&arr_valid),
+            ColumnData::FloatVector {
+                dim,
+                values: vec_vals.into(),
+            }
+            .with_validity(&vec_valid),
+            ColumnData::SparseFloatVector(sp_data).with_validity(&sp_valid),
+        ];
+        let norms = crate::flat::row_norms(&columns);
+        let piece = Piece {
+            data: DecodedData {
+                columns,
+                seqs: seqs.to_vec(),
+                meta: Some(meta),
+            },
+            norms: norms.into(),
+        };
+        let chunk = crate::collection::committed_chunk(
+            piece,
+            (0..n as u64).collect(),
+            SourceBits::from_live(&vec![true; n]),
+            source,
+            0,
+        );
+        let _ = schema;
+        Input {
+            partition: "_default".into(),
+            relative: format!(
+                "data/data_{:06}_{:06}.parquet",
+                seqs.iter().copied().min().unwrap_or(0),
+                seqs.iter().copied().max().unwrap_or(0)
+            ),
+            source,
+            rank,
+            chunks: vec![chunk],
+        }
+    }
+
+    /// 0052 支柱 1.2（变异检查 2）：B1→trim→B2 错峰 compaction 在默认构建与
+    /// `--features filter-parallel-test` 下写出的 Parquet 与整批 `parquet_file::write_new`
+    /// 逐字节一致，且内存 Piece 布局、范数、同源向量连续性与阈值 trim 全部正确。
+    #[test]
+    fn prepare_streamed_parquet_matches_write_new_byte_for_byte_and_honors_trim_threshold() {
+        let schema = rich_compaction_schema();
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("partitions/_default/data")).unwrap();
+
+        // 1. 超过 FLUSH_WRITE_ROWS（8192）行：跨 2 片（8192 + 1308 = 9500 保留行），含覆盖主键与删除。
+        let ids0: Vec<i64> = (1..=6000).collect();
+        let seqs0: Vec<u64> = (1..=6000).collect();
+        // 输入 1 覆盖 5001..=6000 并追加 6001..=10000，其中 1..=500 被 deletes 删掉。
+        let ids1: Vec<i64> = (5001..=10000).collect();
+        let seqs1: Vec<u64> = (6001..=11000).collect();
+        let in0 = make_rich_input(&schema, SourceId(1), 0, &ids0, &seqs0);
+        let in1 = make_rich_input(&schema, SourceId(2), 1, &ids1, &seqs1);
+        let mut deletes = HashMap::new();
+        for id in 1..=500 {
+            deletes.insert(Pk::Int64(id), 20_000);
+        }
+
+        let before_trim = crate::allocator::thread_releases();
+        let prepared = prepare(root.path(), &schema, vec![in0, in1], &deletes, || false).unwrap();
+        let trim_delta = crate::allocator::thread_releases() - before_trim;
+        assert_eq!(trim_delta, 1, "retained >= FLUSH_WRITE_ROWS must trim once");
+        assert_eq!(prepared.outputs.len(), 1);
+        assert_eq!(prepared.outputs[0].rows(), 9500);
+        assert_eq!(
+            prepared.outputs[0].pieces.len(),
+            9500usize.div_ceil(CHUNK_ROWS)
+        );
+        // 核对同源向量连续存放（0047 第 1b 步）。
+        if prepared.outputs[0].pieces.len() >= 2 {
+            let ColumnData::FloatVector { values: v0, .. } =
+                prepared.outputs[0].pieces[0].data.columns[5].values()
+            else {
+                panic!("expected vector column");
+            };
+            let ColumnData::FloatVector { values: v1, .. } =
+                prepared.outputs[0].pieces[1].data.columns[5].values()
+            else {
+                panic!("expected vector column");
+            };
+            assert!(
+                v0.same_buffer(v1),
+                "output pieces must share contiguous SourceVectors"
+            );
+        }
+
+        // 用全部 output.pieces 拼成整批 RecordBatch 并经 parquet_file::write_new 写盘作逐字节对照。
+        let mut all_cols: Vec<ColumnData> = schema.fields.iter().map(ColumnData::empty).collect();
+        let mut all_seqs = Vec::with_capacity(9500);
+        let mut all_meta = Vec::with_capacity(9500);
+        for piece in &prepared.outputs[0].pieces {
+            for row in 0..piece.rows() {
+                all_seqs.push(piece.data.seqs[row]);
+                for (dst, src) in all_cols.iter_mut().zip(&piece.data.columns) {
+                    dst.push_row(src, row);
+                }
+                all_meta.push(piece.data.meta.as_ref().unwrap()[row].clone());
+            }
+        }
+        let whole_batch =
+            arrow_data::data_batch(&schema, &all_seqs, &all_cols, Some(&all_meta)).unwrap();
+        let ref_path = root.path().join("ref_write_new.parquet");
+        parquet_file::write_new(&ref_path, &whole_batch).unwrap();
+        let got_bytes = fs::read(&prepared.outputs[0].temp).unwrap();
+        let ref_bytes = fs::read(&ref_path).unwrap();
+        assert_eq!(
+            got_bytes, ref_bytes,
+            "streamed compaction Parquet must match parquet_file::write_new byte-for-byte"
+        );
+        drop(prepared);
+
+        // 2. 低于 FLUSH_WRITE_ROWS 行不触发 B1→B2 trim。
+        let small_ids: Vec<i64> = (1..=100).collect();
+        let small_seqs: Vec<u64> = (1..=100).collect();
+        let small_in = make_rich_input(&schema, SourceId(3), 0, &small_ids, &small_seqs);
+        let before_small = crate::allocator::thread_releases();
+        let small = prepare(
+            root.path(),
+            &schema,
+            vec![small_in],
+            &HashMap::new(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::allocator::thread_releases() - before_small,
+            0,
+            "retained < FLUSH_WRITE_ROWS must not trim"
+        );
+        assert_eq!(small.outputs[0].rows(), 100);
+    }
+
+    #[test]
+    fn prepare_cancellation_cleans_up_temporary_files() {
+        let schema = rich_compaction_schema();
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("partitions/_default/data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let ids: Vec<i64> = (1..=300).collect();
+        let seqs: Vec<u64> = (1..=300).collect();
+        let input = make_rich_input(&schema, SourceId(1), 0, &ids, &seqs);
+
+        // 触发 B1 创建临时文件后的取消（覆盖 B1 取消与 B2 取消）。
+        for cancel_at in [3_usize, 4_usize] {
+            let calls = std::cell::Cell::new(0usize);
+            let res = prepare(
+                root.path(),
+                &schema,
+                vec![input.clone()],
+                &HashMap::new(),
+                || {
+                    let c = calls.get() + 1;
+                    calls.set(c);
+                    c >= cancel_at
+                },
+            );
+            assert!(
+                matches!(res, Err(EngineError::Closed)),
+                "cancel_at={cancel_at}"
+            );
+            let leftover: Vec<_> = fs::read_dir(&data_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+        }
     }
 }

@@ -1012,7 +1012,8 @@ impl PersistentCollection {
         generation: &Arc<FrozenGeneration>,
         manifest: Manifest,
         publication: &PartitionFlushOutcome,
-        source_rows: &[(Pk, usize, u64)],
+        source_chunks: &[&crate::collection::Chunk],
+        pk_pos: usize,
         after_replace_error: bool,
     ) -> Result<Vec<(u32, SourceId)>, String> {
         if !self
@@ -1062,25 +1063,36 @@ impl PersistentCollection {
             ));
             names.push(((name.to_owned(), added[0].clone()), source));
         }
-        let mut mapping = Vec::with_capacity(source_rows.len());
-        for (pk, row, seq) in source_rows {
-            let target = match publication
-                .mapping
-                .get(*row)
-                .ok_or("partition source mapping missing")?
-            {
-                None => None,
-                Some((part, row)) => Some(crate::storage::visibility::RowLocation {
-                    source: targets
-                        .iter()
-                        .find(|(id, _)| id == part)
-                        .map(|(_, source)| *source)
-                        .ok_or("partition target source missing")?,
-                    row: *row,
-                    seq: *seq,
-                }),
-            };
-            mapping.push((pk.clone(), *row, target));
+        let total_rows: usize = source_chunks.iter().map(|chunk| chunk.seqs.len()).sum();
+        let mut mapping = Vec::with_capacity(total_rows);
+        let mut offset = 0usize;
+        for chunk in source_chunks {
+            if chunk.row_start != offset {
+                return Err("frozen partition blocks are not contiguous".into());
+            }
+            for row in 0..chunk.seqs.len() {
+                let physical = offset + row;
+                let pk = crate::storage::compaction::primary(chunk, pk_pos, row)
+                    .map_err(|error| error.to_string())?;
+                let target = match publication
+                    .mapping
+                    .get(physical)
+                    .ok_or("partition source mapping missing")?
+                {
+                    None => None,
+                    Some((part, target_row)) => Some(crate::storage::visibility::RowLocation {
+                        source: targets
+                            .iter()
+                            .find(|(id, _)| id == part)
+                            .map(|(_, source)| *source)
+                            .ok_or("partition target source missing")?,
+                        row: *target_row,
+                        seq: chunk.seqs[row],
+                    }),
+                };
+                mapping.push((pk, physical, target));
+            }
+            offset += chunk.seqs.len();
         }
         let mut order = Vec::new();
         for &source in self.visibility.source_order() {

@@ -2576,9 +2576,14 @@ impl Db {
                     let mut collection = handle.write();
                     let post_commit = publish_flushed(&mut collection, &work, outcome)?;
                     drop(collection);
-                    let flushed_rows = work.table.size() > 0;
-                    // 先放掉冻结代，维护轮次结束时交还空闲内存才包括它。
+                    let flushed_count = work.table.size();
+                    let flushed_rows = flushed_count > 0;
+                    // 先放掉冻结代并按阈值交还 glibc 空闲页（0052 支柱 1.2），避免维护线程紧随启动
+                    // compaction 时叠加在未归还的冻结代堆页之上。
                     drop(work);
+                    if flushed_count >= crate::storage::flush::FLUSH_WRITE_ROWS {
+                        crate::allocator::release_free_memory();
+                    }
                     if schedule && flushed_rows {
                         self.schedule_maintenance(handle);
                     }
@@ -2941,10 +2946,15 @@ impl Db {
             .extend(obsolete);
         let held = acquired.map(|start| start.elapsed());
         drop(collection);
+        let input_rows = prepared.input_rows;
+        // 同步释放 prepared 与 view（两者均持有旧输入段的 Arc<ChunkData>），让维护轮次末尾的
+        // allocator::release_free_memory() 立即回收旧段内存（0052 支柱 1.2）。
+        drop(prepared);
+        drop(view);
         if let (Some(requested), Some(acquired), Some(held)) = (requested, acquired, held) {
             eprintln!(
                 "compaction publication: input_rows={} wait_seconds={:.6} lock_seconds={:.6}",
-                prepared.input_rows,
+                input_rows,
                 acquired.duration_since(requested).as_secs_f64(),
                 held.as_secs_f64(),
             );
@@ -2960,7 +2970,7 @@ impl Db {
             panic!("injected compaction cleanup panic");
         }
         self.cleanup_compaction_files(handle)?;
-        Ok(prepared.input_rows)
+        Ok(input_rows)
     }
 
     fn prepare_maintenance_boundary(
