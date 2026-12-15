@@ -106,9 +106,9 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 ## 后台维护与内存
 
 - 后台维护（flush 后的合并与删除记录回收）按数据库串行执行，成功时默认不输出诊断；可在启动前设置 `MILVUS_LITE_COMPACTION_DIAGNOSTICS=1` 观察。删除状态有额外的内存成本；历史故障目录可能使维护延后或被拒绝。设计见 [0010](decisions/0010-compaction-and-tombstone-gc.md)。
-- **Linux（glibc）**：后台维护每轮结束后调用 `malloc_trim`，把 flush、合并与打开集合释放的空闲内存交还系统，作用于整个进程（[测量与代价](testing/allocator-retention.md)）。
+- **Linux（glibc）**：后台维护每轮结束后以及大批（≥ 8192 行）流式 flush 释放 Parquet 写入器后调用 `malloc_trim`，把 flush、合并与打开集合释放的空闲内存交还系统，作用于整个进程（[分配器保留内存](testing/allocator-retention.md)、[0051 验收](testing/0051-flush-peak-memory-performance.md)）。
 - **macOS**：系统分配器会把已释放的内存块留作缓存，实测 flush 后比重开后多约 300 MiB（10 万与 100 万行），本实现无法在进程内关闭。需要时可在启动 Python 之前设置环境变量 `MallocLargeCache=0`，它作用于整个进程，对其他代码的性能影响未测。
-- **写入峰值**：大批量写入时，进程内存的峰值出现在自动 flush 期间，百万行时约 1229–1309 MiB，高于 2.5.1 的约 940 MiB（[测量](testing/parquet-row-group-memory.md)）。
+- **写入峰值**：默认集合大批量写入时，进程内存的峰值出现在自动 flush 期间；经 [0051](decisions/0051-flush-peak-memory.md) 消除活跃代双份存储与整代物化后，Linux 上百万行自动 flush 峰值降至约 911 MiB（10 轮 910–914 MiB），已低于 2.5.1 的约 937 MiB，10 万行手动 flush 降至约 168 MiB（[0051 验收](testing/0051-flush-peak-memory-performance.md)，早期 1229–1309 MiB 基线见[Parquet 行组上限](testing/parquet-row-group-memory.md)）；多桶 partition key（如 16 桶百万行，约 1102 MiB）仍高于单分区集合。
 - **HNSW**：建了 HNSW 时，图常驻内存，百万行服务端内存比本实现 FLAT 多约 130 MB，按基准口径比 2.5.1 的 FLAT 高约 7%–18%（[已知限制](compatibility.md#已知限制)）。
 - 反复 upsert / delete 的负载下，被覆盖的旧版本行要等合并回收，内存随写删次数增长；同样负载下本实现的增长慢于 2.5.1 与 3.x（[测量](decisions/0040-reclaim-superseded-rows.md#搁置理由)）。
 - 性能结论只适用于各自记录中的测量场景，不保证任意负载都优于官方 2.5.1。
@@ -121,8 +121,8 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 | --- | --- | --- | --- | --- |
 | 百万行写删负载下的检索 p50（每个周期 upsert 5 万、删除 1 万并 flush） | 约 12 ms | 约 105 ms | 约 1.8 s（时间预算内只跑到第 17 个周期） | [0040 搁置理由](decisions/0040-reclaim-superseded-rows.md#搁置理由) |
 | 同一负载每个周期的耗时 p50 | 2.7 s | 41.7 s | 60 s | 同上 |
-| 百万行写入并 flush 后的服务端内存（Linux） | 约 742 MiB | 约 930 MiB | — | [分配器保留内存](testing/allocator-retention.md) |
-| 百万行写入期间的进程内存峰值 | 约 1229–1309 MiB | 约 940 MiB | — | [Parquet 行组上限](testing/parquet-row-group-memory.md) |
+| 百万行写入并 flush 后的服务端内存（Linux） | 约 746 MiB | 约 937 MiB | — | [0051 性能对照](testing/0051-flush-peak-memory-performance.md)（历史见[分配器保留内存](testing/allocator-retention.md)） |
+| 百万行写入期间的进程内存峰值（Linux，`VmHWM`） | 911.3 MiB | 936.8 MiB | — | [0051 性能对照](testing/0051-flush-peak-memory-performance.md)（历史见[Parquet 行组上限](testing/parquet-row-group-memory.md)） |
 | 百万行 nq1000、limit 1000 检索，不含客户端构造结果 / 全程 | 1.8–1.9 s / 4.4–4.5 s | 2.55 s / 5.35 s | 单次约 200 s，未完成测量 | [大 limit 检索](testing/large-limit-search-performance.md) |
 | 百万行过滤计数：`score > 10.5 and score <= 60.25` / `id in [1..5]` | 1.27 / 1.03 ms | 2.36 / 1.94 ms | 26.3 / 1.51 s | [0050 性能对照](testing/0050-filter-closure-performance.md) |
 | 百万行过滤计数：`like` 前缀 / 后缀 | 2.38 / 2.13 ms | 11.78 / 126.71 ms | 2.14 / 2.09 s | 同上 |
@@ -133,5 +133,5 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 | 30 万行未 flush BM25 带过滤检索：`nq1` / `nq32`（`n < 150000`） | 2.07 / 6.82 ms | 2.47 / 10.02 ms | 10 万行 `nq1` 已达 3.8 s | 同上 |
 | 50 万行已提交 BM25 检索：`nq1` / `nq32` / `nq64` | 1.31 / 6.48 / 11.00 ms | 3.13 / 15.02 / 26.53 ms | 1.38 / 33.8 / 67.4 s | [0049 性能对照](testing/0049-bm25-batch-search-performance.md) |
 
-写入期间的峰值仍高于 2.5.1，见上文「后台维护与内存」。批量检索的对照见[批量检索记录](testing/batch-search-performance.md)，只在原生 x86_64 上测得。
+批量检索的对照见[批量检索记录](testing/batch-search-performance.md)，只在原生 x86_64 上测得。
 

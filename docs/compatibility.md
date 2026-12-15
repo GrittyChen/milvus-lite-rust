@@ -101,7 +101,7 @@
 
 ## 已知限制
 
-- **写入峰值内存**：大批量写入时进程内存峰值高于 2.5.1，见[使用说明](usage.md#后台维护与内存)。
+- **写入峰值内存**：默认集合在 Linux 上的百万行写入峰值已降至约 911 MiB，低于 2.5.1 的约 937 MiB；多桶 partition key 写入（如 16 桶百万行约 1102 MiB）以及 macOS 默认系统分配器缓存下的内存占用仍较高，见[使用说明](usage.md#后台维护与内存)与 [0051 验收](testing/0051-flush-peak-memory-performance.md)。
 - **HNSW 的内存**：建了 HNSW 时，百万行服务端内存比 2.5.1 的 FLAT 高约 7%–18%（按 [0041 的基准口径](testing/0041-hnsw-performance.md)；另一测量口径下 2.5.1 自身的读数高约三分之一，两者的大小关系因此取决于口径，差异原因未查明）。
 - **JSON 写入优化**：收益限于 [0018 已审的同机工况](testing/0018-json-write-acceptance.md)，不外推为任意 JSON、并发吞吐或全部写入路径。
 - **稀疏与 BM25 检索**：50 万行已提交数据上，稀疏与 BM25 的 `nq1` 及无过滤批量检索（`nq4`–`nq64`）均已快于 2.5.1（BM25 `nq32` 为 6.48 对 15.02 ms，`nq32` `limit=1000` 为 122.15 对 122.06 ms、与 2.5.1 持平）；未 flush 数据上，10 万与 30 万行稀疏 `nq1`/`nq32`（0048）、10 万行 BM25 `nq1`（0048）、30 万行 BM25 `nq1`/`nq32`（0049，5.75 对 12.69 ms）以及满足列式等价条件的 30 万行未 flush BM25 带过滤检索（0050：`nq1` 带过滤 2.07 对 2.47 ms、`nq32` 带过滤 6.82 对 10.02 ms）均已快于 2.5.1（10 万行未 flush BM25 `nq32` 未在 0049/0050 重测，0048 实测为 10.81 对 10.18 ms、区间重叠；未 flush 下不满足列式白名单的 JSON / 动态字段 / 数组等复杂过滤仍回退 Python 逐行过滤）（[0048 性能对照](testing/0048-memtable-sparse-cache-performance.md)、[0049 性能对照](testing/0049-bm25-batch-search-performance.md)、[0050 性能对照](testing/0050-filter-closure-performance.md)）。

@@ -61,6 +61,8 @@
 
 改动后，百万行写入的峰值仍比 2.5.1 高约 300–370 MiB。按诊断数据，flush 时同一代数据同时有三份：memtable、Arrow 批、解码后的列数据，额外的两份约 260 MiB。去掉其中一份需要改变列数据的内部表示，没有在本改动中处理。
 
+> 后续进展：上述活跃代双份存储与整代 Arrow 编解码峰值已在 [0051](../decisions/0051-flush-peak-memory.md) 中消除，Linux 百万行自动 flush 峰值降至 911.3 MiB（低于同机 2.5.1 的 936.8 MiB），见 [0051 性能对照与验收](0051-flush-peak-memory-performance.md)。
+
 ## 正确性门
 
 - 单测 `row_group_limits_bound_each_group_and_round_trip`：行数上限与字节上限各自切分行组（字节上限用小值验证分片使它在第一个行组内生效）；`write_new` 以生产常量写 7 万窄行，行组为 65536 与 4464；读回的数据与原批逐段相同；空批不产生行组。

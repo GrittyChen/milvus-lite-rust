@@ -8,7 +8,7 @@
 
 - **pymilvus 代码不用改**：与官方相同的 `milvus_lite` 模块和 `milvus-lite` 命令，支持 pymilvus 2.6 与 3.0；对外行为以官方 3.x 为准，差异逐项登记。
 - **与官方 3.x 的数据目录双向互通**：沿用 3.x 的文件格式，两边可以交替打开同一个目录。
-- **更快**：服务端不受 GIL 与 Python 解释器开销限制；与 2.5.1、3.x 的同机对照（含内存，以及建 HNSW 与大批量写入时内存高于 2.5.1 的情形）见[性能](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/usage.md#性能)与[已知限制](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/compatibility.md#已知限制)。
+- **更快**：服务端不受 GIL 与 Python 解释器开销限制；与 2.5.1、3.x 的同机对照（含内存，以及建 HNSW 时内存高于 2.5.1 的情形）见[性能](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/usage.md#性能)与[已知限制](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/compatibility.md#已知限制)。
 - **只依赖 Rust**：不需要 FAISS、CMake 或系统 protoc。
 
 ## 安装

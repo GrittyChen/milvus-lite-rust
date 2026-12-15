@@ -1,6 +1,6 @@
 # 0051：消除活跃代双份存储与 Flush 整代物化峰值
 
-- 状态：设计中（参照实现 `dc96228`）。
+- 状态：已实现并完成同机 10 轮验收（参照实现 `dc96228`）；验收结果见 [0051 性能对照与验收](../testing/0051-flush-peak-memory-performance.md)。
 - 日期：2026-12-15。
 - 依据：[0001 重构基线选择](0001-refactor-baseline.md)、[0002 数据目录互通](0002-data-dir-compat.md)、[0007 M2 存储引擎](0007-m2-storage-engine.md)、[0017 分区](0017-partitions.md)、[0018 JSON 写入规范化](0018-json-write-normalization.md)、[0038 nullable 稠密向量](0038-nullable-dense-vectors.md)、[0047 块粒度统一与同源向量连续存放](0047-chunk-granularity.md)、[分配器保留内存](../testing/allocator-retention.md)、[Parquet 行组上限与写入峰值](../testing/parquet-row-group-memory.md)。
 
@@ -41,7 +41,7 @@
    - 严守 [0007](0007-m2-storage-engine.md) 锁序与提交点边界：所有确定性校验必须在第一个破坏性副作用（`sync_and_close_wal`、`prepare_flush`、`output_name` 删孤儿、`SegmentWriter::create`）之前完成；所有 Parquet 写盘与 `Vec<Piece>` 内存分配（包括 `SourceVectors::reserve` 的 OOM 检查）**必须在 `fs_commit::commit_manifest` 之前完成**，保证提交点前失败可完整重试、绝不在提交点后因分配失败 poison collection；`AfterReplace`（含目录同步失败、`AfterReplace` panic、`WalCleanup` 失败）必须完整保留并交回已构建的 `Vec<Piece>` 以完成内存发布；
    - 严守 [0047](0047-chunk-granularity.md) 第 1b 步不变量：已提交源仍按 `CHUNK_ROWS` 切块，同源向量与范数连续存放、块持 `FloatBuf` 视图，HNSW TLB 局部性不变；
    - 严守 [0015](0015-nullable-defaults-and-array.md) ARRAY 子字段名诊断语义（`element_name = "element"`）、[0038](0038-nullable-dense-vectors.md) 空向量语义、[0018](0018-json-write-normalization.md) JSON 写入规范化语义与 `$meta` 严格 JSON 校验/规范化语义：磁盘 Parquet 与内存 `Piece` 在空值占位、JSON 字节、`$meta` 与 `ArrayData` 行为上保持 100% 逐位等价；
-   - 不在请求路径引入额外的 `malloc_trim(0)` 锁竞争，维持[分配器保留内存](../testing/allocator-retention.md)既有的维护线程交还策略（先验证纯算法消峰是否已达目标）。
+   - 在大批（数据总行数 `≥ FLUSH_WRITE_ROWS` 即 8192 行）流式 flush 的阶段 B1 释放 `ArrowWriter` 之后、阶段 B2 申请 `SourceVectors` 之前，于 Linux glibc 上调用既有 `allocator::release_free_memory()` 交还编码阶段残留的空闲堆页（小 flush 跳过；常规路径位于 `Collection` 状态读写锁之外，清空路径 `Db::flush_locked` 复用同一路径），避免 B1 空闲堆与 B2 `mmap` 向量缓冲叠加。
 
 ---
 
@@ -73,7 +73,7 @@ pub(crate) struct ChunkData {
 
 - **单次构造 `DecodedData` 与受控规范化类型（严守 0018 边界 1–2）**：
   - 在 [`arrow_data.rs`](../../crates/core/src/storage/arrow_data.rs) 中提供仅能由 `normalize_data_json` 产出的 crate 私有所有权载体（如 `NormalizedDecoded`，消费 `NormalizedColumns` 与 `seqs`/`meta` 封装已规范化的 `DecodedData`），不接受外部任意布尔标志。
-  - 常规写入（[`collection.rs`](../../crates/core/src/collection.rs) `insert_columns`）：校验与 `normalize_data_json` 并写完 WAL 批、按本次新行判定 `warn_null_vectors` 之后，直接将 `columns`、`meta`、`seqs` 移入 `NormalizedDecoded` 交给 [`PersistentCollection::append_normalized_partition`](../../crates/core/src/storage/runtime.rs)（不再多克隆一份 `columns` / `meta` / `seqs`）。
+  - 常规写入（[`collection.rs`](../../crates/core/src/collection.rs) `insert_columns`）：校验与 `normalize_data_json`、按本次新行调用 `has_null_dense_vector` 判定之后，直接将 `columns`、`meta`、`seqs` 移入 `NormalizedDecoded` 交给 [`PersistentCollection::append_normalized_partition`](../../crates/core/src/storage/runtime.rs)（不再多克隆一份 `columns` / `meta` / `seqs`），写完 WAL 后在 `publish_insert_shared` 中按需触发 `emit_null_vector_warning`。
   - partition key 写入（[`partition_key.rs`](../../crates/core/src/collection/partition_key.rs)）：每个 `PreparedBucket` 只持有一份 `DecodedData`（持久化路径包装为 `NormalizedDecoded`），P3 校验直接读取该字段；持久化路径将其移入 `append_normalized_prepared_partition`，内存集合路径将其包装为 `Arc::new(decoded)` 交给 `publish_insert`。
   - 公开的 `PersistentCollection::append` / `append_partition` 保持原签名与非规范化语义，仍经 `apply_partition_data` 将 `MemTable.json_normalized` 粘性置为 `false`，绝不信任外部未规范化 JSON 文本。
 - **单次 `merge_tail` 并返回共享批**：
@@ -88,7 +88,7 @@ pub(crate) struct ChunkData {
   - `MemTable::merge_tail` 优化：只扫描右块对应区间 `a..merged.seqs.len()` 的主键（前 `0..a` 本就位于 `left`，无需重复提取和哈希查找），将 `entry.batch == right` 更新为 `(left, entry.row + a)`；合并过程中若提前失败，原 `self.batches` 与 `self.active` 不受破坏。
 - **`Collection::publish_insert_shared` 复用共享批**：
   - 内存集合（`self.persistent.is_none()`）仍沿用 `publish_insert` + `Collection::merge_tail()`。
-  - `warn_null_vectors` 仅对本次新写入的 `n` 行判定（在移交 `decoded` 之前或按 `base..base + n` 切片检查），不因与历史恢复 WAL 块合并而误触发。
+  - `has_null_dense_vector` / `emit_null_vector_warning` 仅对本次新写入的 `n` 行判定（在移交 `decoded` 之前检查），不因与历史恢复 WAL 块合并而误触发。
   - 持久化集合拿到 `AppliedBatch { batch, merged_tail }` 后：
     - 当 `merged_tail == 0`：用 `Arc::clone(&batch)` 构造新 `Chunk` 插入 `self.chunks`，**零数据复制**，不再调用 `Collection::merge_tail()`。
     - 当 `merged_tail > 0`：并发 flush 发布（`publish_generation` / `publish_partitioned_generation`）与后台 compaction（`publish_compaction`）均可能在 `self.chunks` 全局末尾追加 `generation == 0` 的已提交块，因此必须**按 `source` 过滤**取该活跃源末尾 `merged_tail` 个块：`self.chunks.iter().rev().filter(|(_, c)| c.source == source).take(merged_tail)`（反转回升序后校验 `generation`、首尾行号紧邻至本次 `row_start` 且总行数 + `n == batch.seqs.len()`）：
@@ -138,7 +138,7 @@ pub(crate) struct ChunkData {
 - **流式写 Data Parquet**：
   - 对每个有数据的分区经 `output_name` 分配文件名（清理同名未钉住孤儿，避让侧车与已引用名），打开 `parquet_file::SegmentWriter::create(&path, Arc::new(arrow_data::data_schema(schema)?))`；
   - 按 `entries.chunks(FLUSH_WRITE_ROWS)`（每片至多 8192 行，128 维仅约 4 MiB）：
-    - 直接从 `FrozenMemTable.batches` 抽取这 1 片（最多 8192 行），按精确容量构造局部列与 `meta`，调用 `arrow_data::data_batch_with_json_mode`（`json_normalized == true` 走 `JsonEncoding::Normalized`，否则走 `JsonEncoding::Canonicalize`）构造小 `RecordBatch`；
+    - 直接从 `FrozenMemTable.batches` 抽取这 1 片（最多 8192 行），按精确容量构造局部列与 `meta`，经 `FrozenMemTable::encode_data_slice` 调用 `arrow_data::data_batch_for_flush`（按 `json_normalized` 在内部选择 `JsonEncoding::Normalized` 或 `JsonEncoding::Canonicalize`）构造小 `RecordBatch`；
     - 喂给 `writer.write(&batch)`（内部每片切成 2 个 `4096` 行子片交给 `ArrowWriter`，与整批 `write_new` 的切片序列完全一致，**Parquet 文件逐字节相同**）；
     - 本次循环结束立即 `drop(batch)` 释放 4 MiB 临时内存；
   - 调用 `writer.finish()` 完成 Parquet 收尾并 `fsync`，**立即释放整个 `ArrowWriter` 与行组编码缓冲（约 45–65 MiB）**。
@@ -174,7 +174,7 @@ Parquet 写盘结束且 `ArrowWriter` 全部释放后、**在 `fs_commit::commit
 | 第 4 次 flush 结束 + 维护 trim（稳态） | 762.2 MiB | **~740–762 MiB**（不变或略低） |
 | **同机 `2.5.1` 基准参照** | `VmHWM` **945.7 MiB** | 预期 **低于 `2.5.1`（净降 ~300 MiB）** |
 
-> 若实测发现阶段 B1 结束后 glibc 堆未立即将释放的 45–65 MiB 复用到阶段 B2（导致实测峰值高出理论值并接近 945 MiB 关口），再在阶段 B1→B2 之间评估轻量处置或分析 `mallinfo` 数据；设计首版坚持不在请求路径额外调用 `malloc_trim`。
+> 实测（`7ac206f`）确认了上述预判：第 4 次 flush 阶段 B1 写完 Parquet 释放 `ArrowWriter` 后，Linux glibc 堆保留 163–204 MiB 空闲页未归还系统，紧接着阶段 B2 `mmap` 申请 118 MiB `SourceVectors` 使峰值在 918–948 MiB 波动。因此最终实现（`0b1afcc`）在 `flush_one` / `flush_one_partitioned` 的 `build_pieces` 闭包开头，仅当本次数据总行数 `≥ FLUSH_WRITE_ROWS`（8192）时调用一次既有 `allocator::release_free_memory()`（常规 `Db::flush_handle_with` 不持 `Collection` 状态读写锁，`Db::truncate_collection -> flush_locked` 复用同一路径），将 10 轮 `VmHWM` 收敛至 `910.2–914.3 MiB`（中位数 `911.3 MiB`，低于同机 `2.5.1` 的 `936.8 MiB`）。
 
 ---
 
