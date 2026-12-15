@@ -257,7 +257,7 @@ fn patch_chunk_sparse_row(
     let data = Arc::make_mut(&mut snap.chunks[chunk_idx].data);
     // 重置缓存，确保本次测试从篡改后的字节重建倒排。
     data.sparse = SparseCache::default();
-    let col = &mut data.columns[field_pos];
+    let col = &mut Arc::make_mut(&mut data.decoded).columns[field_pos];
     let ColumnData::SparseFloatVector(existing) = col.values() else {
         panic!("expected sparse vector column");
     };

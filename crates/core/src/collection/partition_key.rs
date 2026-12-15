@@ -38,15 +38,29 @@ struct MergedRow {
     meta: Map<String, Value>,
 }
 
+enum BucketPayload {
+    Memory(DecodedData),
+    Persistent {
+        wal: arrow_array::RecordBatch,
+        decoded: crate::storage::arrow_data::NormalizedDecoded,
+    },
+}
+
 struct PreparedBucket {
     rows: Vec<usize>,
-    seqs: Vec<u64>,
-    columns: Vec<ColumnData>,
-    meta: Option<Vec<Map<String, Value>>>,
     norms: crate::data::FloatBuf,
-    wal: Option<arrow_array::RecordBatch>,
-    decoded: Option<DecodedData>,
+    has_null_vector: bool,
+    payload: BucketPayload,
     partition: u32,
+}
+
+impl PreparedBucket {
+    fn decoded(&self) -> &DecodedData {
+        match &self.payload {
+            BucketPayload::Memory(decoded) => decoded,
+            BucketPayload::Persistent { decoded, .. } => decoded.as_decoded(),
+        }
+    }
 }
 
 impl Collection {
@@ -251,24 +265,6 @@ impl Collection {
                 };
                 columns.push(column);
             }
-            let mut normalized = None;
-            let column_values = if self.persistent.is_some() {
-                normalized
-                    .insert(
-                        crate::storage::arrow_data::normalize_data_json(&self.schema, &mut columns)
-                            .map_err(|error| {
-                                match error {
-                        crate::storage::arrow_data::ArrowDataError::NonFiniteJsonNumber {
-                            ..
-                        } => EngineError::InvalidArgument(error.to_string()),
-                        _ => EngineError::Storage(error.to_string()),
-                    }
-                            })?,
-                    )
-                    .columns()
-            } else {
-                &columns
-            };
             let meta = self.schema.enable_dynamic_field.then(|| {
                 rows.iter()
                     .map(|&row| {
@@ -280,41 +276,58 @@ impl Collection {
                     })
                     .collect::<Vec<_>>()
             });
-            let norms = flat::row_norms(column_values).into();
             let partition = self.resolve_write_partition(&name(bucket))?;
-            let (wal, decoded) = if let Some(normalized) = normalized {
+            let (norms, has_null_vector, payload) = if self.persistent.is_some() {
+                let normalized =
+                    crate::storage::arrow_data::normalize_data_json(&self.schema, columns)
+                        .map_err(|error| match error {
+                            crate::storage::arrow_data::ArrowDataError::NonFiniteJsonNumber {
+                                ..
+                            } => EngineError::InvalidArgument(error.to_string()),
+                            _ => EngineError::Storage(error.to_string()),
+                        })?;
+                let norms = flat::row_norms(normalized.columns()).into();
+                let has_null_vector = has_null_dense_vector(&self.schema, normalized.columns());
                 let wal = normalized
                     .wal_batch(&seqs, &name(bucket), meta.as_deref())
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
-                let decoded = DecodedData {
-                    seqs: seqs.clone(),
-                    columns: normalized.columns().to_vec(),
-                    meta: meta.clone(),
-                };
-                (Some(wal), Some(decoded))
+                let decoded = normalized.into_decoded(seqs, meta);
+                (
+                    norms,
+                    has_null_vector,
+                    BucketPayload::Persistent { wal, decoded },
+                )
             } else {
-                (None, None)
+                let norms = flat::row_norms(&columns).into();
+                let has_null_vector = has_null_dense_vector(&self.schema, &columns);
+                (
+                    norms,
+                    has_null_vector,
+                    BucketPayload::Memory(DecodedData {
+                        seqs,
+                        columns,
+                        meta,
+                    }),
+                )
             };
             prepared.push(PreparedBucket {
                 rows,
-                seqs,
-                columns,
-                meta,
                 norms,
-                wal,
-                decoded,
+                has_null_vector,
+                payload,
                 partition,
             });
         }
         // P3：按暂定 seq 递增检查真正自动生成的候选，不豁免同批的显式覆盖。
         for group in &prepared {
+            let decoded = group.decoded();
             for (i, &row) in group.rows.iter().enumerate() {
                 if generated[row] {
-                    let pk = pk_at(&group.columns[self.pk_pos], i);
+                    let pk = pk_at(&decoded.columns[self.pk_pos], i);
                     if self.pk_index.get(&pk).is_some() {
                         return Err(EngineError::Storage(format!(
                             "auto-generated primary key {} would overwrite an existing row",
-                            group.seqs[i]
+                            decoded.seqs[i]
                         )));
                     }
                 }
@@ -339,42 +352,57 @@ impl Collection {
                 },
                 |p| (p.active.source, p.active.physical_rows()),
             );
-            if let Some(p) = self.persistent.as_mut() {
-                let wal = group
-                    .wal
-                    .ok_or_else(|| EngineError::Storage("prepared WAL missing".into()))?;
-                let decoded = group
-                    .decoded
-                    .ok_or_else(|| EngineError::Storage("prepared data missing".into()))?;
-                p.append_prepared_partition(&self.schema, wal, decoded, group.partition)
-                    .map_err(EngineError::Storage)?;
-            }
-            if let Some(memory) = self.memory_key.as_mut() {
-                memory
-                    .visibility
-                    .extend_source(source, row_start + group.rows.len())
-                    .map_err(|e| EngineError::Storage(e.to_string()))?;
-                for i in 0..group.rows.len() {
-                    memory
-                        .visibility
-                        .apply_partition_row(
-                            pk_at(&group.columns[self.pk_pos], i),
-                            group.seqs[i],
-                            source,
-                            row_start + i,
+            let bucket_ids = match group.payload {
+                BucketPayload::Persistent { wal, decoded } => {
+                    let applied = self
+                        .persistent
+                        .as_mut()
+                        .ok_or_else(|| EngineError::Storage("persistent state missing".into()))?
+                        .append_normalized_prepared_partition(
+                            &self.schema,
+                            wal,
+                            decoded,
                             group.partition,
                         )
-                        .map_err(|e| EngineError::Storage(e.to_string()))?;
+                        .map_err(EngineError::Storage)?;
+                    self.publish_insert_shared(
+                        applied,
+                        group.norms,
+                        source,
+                        row_start,
+                        group.rows.len(),
+                        group.has_null_vector,
+                    )
                 }
-            }
-            let bucket_ids = self.publish_insert(
-                group.columns,
-                group.meta,
-                group.norms,
-                group.seqs,
-                source,
-                row_start,
-            );
+                BucketPayload::Memory(decoded) => {
+                    if let Some(memory) = self.memory_key.as_mut() {
+                        memory
+                            .visibility
+                            .extend_source(source, row_start + group.rows.len())
+                            .map_err(|e| EngineError::Storage(e.to_string()))?;
+                        for i in 0..group.rows.len() {
+                            memory
+                                .visibility
+                                .apply_partition_row(
+                                    pk_at(&decoded.columns[self.pk_pos], i),
+                                    decoded.seqs[i],
+                                    source,
+                                    row_start + i,
+                                    group.partition,
+                                )
+                                .map_err(|e| EngineError::Storage(e.to_string()))?;
+                        }
+                    }
+                    self.publish_insert(
+                        decoded.columns,
+                        decoded.meta,
+                        group.norms,
+                        decoded.seqs,
+                        source,
+                        row_start,
+                    )
+                }
+            };
             #[cfg(all(test, feature = "fault-injection"))]
             EXIT_AFTER_APPLIED_BUCKET.with(|v| match v.get() {
                 Some(0) => std::process::exit(88),

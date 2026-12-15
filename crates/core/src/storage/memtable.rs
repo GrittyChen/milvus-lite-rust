@@ -6,9 +6,9 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use serde_json::{Map, Value};
 
-use crate::data::{ColumnData, Pk};
+use crate::data::{ColumnData, Pk, PkMap};
 use crate::schema::{CollectionSchema, DataType};
-use crate::storage::arrow_data::{self, DecodedData};
+use crate::storage::arrow_data::{self, DecodedData, NormalizedDecoded};
 use crate::storage::visibility::{SourceId, Visibility, VisibilitySnapshot};
 
 #[derive(Debug, thiserror::Error)]
@@ -31,12 +31,20 @@ pub enum MemTableError {
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
-    partition: u32,
-    batch: usize,
-    row: usize,
-    global_row: usize,
     seq: u64,
     position: u64,
+    partition: u32,
+    batch: u32,
+    row: u32,
+    global_row: u32,
+}
+
+/// 写入并完成尾合并后的活跃批次，供 `Collection` 直接共享同一 `Arc<DecodedData>`（0051）。
+#[derive(Debug)]
+pub(crate) struct AppliedBatch {
+    pub(crate) batch: Arc<DecodedData>,
+    /// 本次尾合并吞并的「已有」尾块数量（0 表示未发生合并，k > 0 表示将原最后 k 个批与本批合为 `batch`）。
+    pub(crate) merged_tail: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -68,13 +76,15 @@ pub struct MemTable {
     pub source: SourceId,
     batches: Vec<Arc<DecodedData>>,
     physical_rows: usize,
-    active: HashMap<Pk, Entry>,
+    active: PkMap<Entry>,
     tombstones: HashMap<Pk, Tombstone>,
     next_position: u64,
     next_tombstone_position: u64,
     max_seq: u64,
     /// flush 预算的估算：保留批次（含已被覆盖的行）的 Arrow 缓冲区字节，加当前 tombstone 的估算。
     retained_bytes: u64,
+    /// 本代所有写入是否均来自 `NormalizedDecoded`；粘性标志，一旦经非规范化入口进入即永不翻回 `true`（0051）。
+    json_normalized: bool,
 }
 
 /// 3.x `_delete_entry_bytes` 按 CPython 对象大小估算一条 tombstone：二元组、`_seq` 整数与 `_all` 字符串。
@@ -128,6 +138,11 @@ impl FrozenMemTable {
         self.memtable.source
     }
 
+    #[cfg(test)]
+    pub(crate) fn json_normalized(&self) -> bool {
+        self.memtable.json_normalized
+    }
+
     pub fn materialize(&self, schema: &CollectionSchema) -> Result<Materialized, MemTableError> {
         self.memtable.materialize_with(schema, &self.live_at_freeze)
     }
@@ -153,13 +168,19 @@ impl MemTable {
             source,
             batches: Vec::new(),
             physical_rows: 0,
-            active: HashMap::new(),
+            active: PkMap::default(),
             tombstones: HashMap::new(),
             next_position: 0,
             next_tombstone_position: 0,
             max_seq: 0,
             retained_bytes: 0,
+            json_normalized: true,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn json_normalized(&self) -> bool {
+        self.json_normalized
     }
 
     pub fn size(&self) -> usize {
@@ -186,7 +207,7 @@ impl MemTable {
     pub(crate) fn position(&self, pk: &Pk, global_row: usize) -> Option<u64> {
         self.active
             .get(pk)
-            .filter(|entry| entry.global_row == global_row)
+            .filter(|entry| entry.global_row as usize == global_row)
             .map(|entry| entry.position)
     }
 
@@ -222,6 +243,35 @@ impl MemTable {
         visibility: &mut Visibility,
         partitions: &[u32],
     ) -> Result<(), MemTableError> {
+        self.apply_partition_data_inner(schema, decoded, visibility, partitions, false)?;
+        Ok(())
+    }
+
+    /// 仅接受已由 [`arrow_data::normalize_data_json`] 规范化的数据批，保持 `json_normalized` 粘性语义（0051）。
+    pub(crate) fn apply_normalized_partition_data(
+        &mut self,
+        schema: &CollectionSchema,
+        decoded: NormalizedDecoded,
+        visibility: &mut Visibility,
+        partitions: &[u32],
+    ) -> Result<AppliedBatch, MemTableError> {
+        self.apply_partition_data_inner(
+            schema,
+            decoded.into_decoded(),
+            visibility,
+            partitions,
+            true,
+        )
+    }
+
+    fn apply_partition_data_inner(
+        &mut self,
+        schema: &CollectionSchema,
+        decoded: DecodedData,
+        visibility: &mut Visibility,
+        partitions: &[u32],
+        normalized: bool,
+    ) -> Result<AppliedBatch, MemTableError> {
         let n = decoded.seqs.len();
         if partitions.len() != 1 && partitions.len() != n {
             return Err(MemTableError::Column("partition count".into()));
@@ -245,8 +295,13 @@ impl MemTable {
             .physical_rows
             .checked_add(n)
             .ok_or(MemTableError::PositionExhausted)?;
+        u32::try_from(new_len).map_err(|_| MemTableError::PositionExhausted)?;
+        let batch_index =
+            u32::try_from(self.batches.len()).map_err(|_| MemTableError::PositionExhausted)?;
         visibility.extend_source(self.source, new_len)?;
-        let batch_index = self.batches.len();
+        if !normalized {
+            self.json_normalized = false;
+        }
         for (row, pk) in pks.into_iter().enumerate() {
             let seq = decoded.seqs[row];
             let global_row = self.physical_rows + row;
@@ -282,23 +337,29 @@ impl MemTable {
             self.active.insert(
                 pk,
                 Entry {
-                    partition,
-                    batch: batch_index,
-                    row,
-                    global_row,
                     seq,
                     position,
+                    partition,
+                    batch: batch_index,
+                    row: row as u32,
+                    global_row: global_row as u32,
                 },
             );
         }
         self.physical_rows = new_len;
         self.batches.push(Arc::new(decoded));
-        self.merge_tail(schema)?;
-        Ok(())
+        let merged_tail = self.merge_tail(schema)?;
+        let batch = Arc::clone(
+            self.batches
+                .last()
+                .ok_or(MemTableError::PositionExhausted)?,
+        );
+        Ok(AppliedBatch { batch, merged_tail })
     }
 
-    fn merge_tail(&mut self, schema: &CollectionSchema) -> Result<(), MemTableError> {
+    fn merge_tail(&mut self, schema: &CollectionSchema) -> Result<usize, MemTableError> {
         let limit = crate::collection::tail_merge_limit(schema);
+        let mut merged_tail = 0_usize;
         while self.batches.len() >= 2 {
             let right = self.batches.len() - 1;
             let left = right - 1;
@@ -307,6 +368,8 @@ impl MemTable {
             if !mergeable(a, b, limit) {
                 break;
             }
+            let total = a.checked_add(b).ok_or(MemTableError::PositionExhausted)?;
+            u32::try_from(total).map_err(|_| MemTableError::PositionExhausted)?;
             let mut merged = (*self.batches[left]).clone();
             merged.seqs.extend_from_slice(&self.batches[right].seqs);
             for (dst, src) in merged.columns.iter_mut().zip(&self.batches[right].columns) {
@@ -315,22 +378,27 @@ impl MemTable {
             if let (Some(dst), Some(src)) = (&mut merged.meta, &self.batches[right].meta) {
                 dst.extend_from_slice(src);
             }
-            // 所有可能失败的主键提取先完成，随后才修改引用，避免留下半合并状态。
-            let pks = (0..merged.seqs.len())
+            // 所有可能失败的主键提取先完成，随后才修改引用，避免留下半合并状态；
+            // 仅扫描右块对应区间 `a..total`（左块引用本就位于 `left`，不需重映射）。
+            let pks = (a..merged.seqs.len())
                 .map(|row| primary_key(schema, &merged.columns, row))
                 .collect::<Result<Vec<_>, _>>()?;
+            let left_u32 = left as u32;
+            let right_u32 = right as u32;
+            let a_u32 = a as u32;
             for pk in pks {
                 if let Some(entry) = self.active.get_mut(&pk)
-                    && entry.batch == right
+                    && entry.batch == right_u32
                 {
-                    entry.batch = left;
-                    entry.row += a;
+                    entry.batch = left_u32;
+                    entry.row += a_u32;
                 }
             }
             self.batches.pop();
             self.batches[left] = Arc::new(merged);
+            merged_tail += 1;
         }
-        Ok(())
+        Ok(merged_tail)
     }
 
     pub fn apply_delete(
@@ -426,28 +494,30 @@ impl MemTable {
         let mut meta: Option<Vec<Map<String, Value>>> = schema.enable_dynamic_field.then(Vec::new);
         let mut mapping = vec![None; self.physical_rows];
         for entry in active {
-            match live_at_freeze.is_live(self.source, entry.global_row) {
+            let global_row = entry.global_row as usize;
+            match live_at_freeze.is_live(self.source, global_row) {
                 Some(false) => continue,
                 Some(true) => {}
                 None => {
                     return Err(MemTableError::MissingFrozenRow {
                         source_id: self.source,
-                        row: entry.global_row,
+                        row: global_row,
                     });
                 }
             }
-            let batch = &self.batches[entry.batch];
+            let batch = &self.batches[entry.batch as usize];
+            let row = entry.row as usize;
             let new_row = seqs.len();
             seqs.push(entry.seq);
-            mapping[entry.global_row] = Some(new_row);
+            mapping[global_row] = Some(new_row);
             for (dst, src) in columns.iter_mut().zip(&batch.columns) {
-                dst.push_row(src, entry.row);
+                dst.push_row(src, row);
             }
             if let Some(meta) = &mut meta {
                 let value = batch
                     .meta
                     .as_ref()
-                    .and_then(|all| all.get(entry.row))
+                    .and_then(|all| all.get(row))
                     .ok_or(MemTableError::Meta)?;
                 meta.push(value.clone());
             }
@@ -502,13 +572,14 @@ impl MemTable {
         }
         let mut groups = std::collections::BTreeMap::<u32, Vec<&Entry>>::new();
         for entry in self.active.values() {
-            match live.is_live(self.source, entry.global_row) {
+            let global_row = entry.global_row as usize;
+            match live.is_live(self.source, global_row) {
                 Some(true) => groups.entry(entry.partition).or_default().push(entry),
                 Some(false) => {}
                 None => {
                     return Err(MemTableError::MissingFrozenRow {
                         source_id: self.source,
-                        row: entry.global_row,
+                        row: global_row,
                     });
                 }
             }
@@ -524,19 +595,20 @@ impl MemTable {
             let mut seqs = Vec::with_capacity(entries.len());
             let mut metas = schema.enable_dynamic_field.then(Vec::new);
             for entry in entries {
-                let batch = &self.batches[entry.batch];
+                let batch = &self.batches[entry.batch as usize];
+                let row = entry.row as usize;
                 let target = seqs.len();
                 seqs.push(entry.seq);
-                mapping[entry.global_row] = Some((partition, target));
+                mapping[entry.global_row as usize] = Some((partition, target));
                 for (dst, src) in columns.iter_mut().zip(&batch.columns) {
-                    dst.push_row(src, entry.row);
+                    dst.push_row(src, row);
                 }
                 if let Some(metas) = &mut metas {
                     metas.push(
                         batch
                             .meta
                             .as_ref()
-                            .and_then(|values| values.get(entry.row))
+                            .and_then(|values| values.get(row))
                             .ok_or(MemTableError::Meta)?
                             .clone(),
                     );
@@ -722,8 +794,8 @@ mod tests {
         ));
         assert_eq!(
             (
-                mem.active[&Pk::Int64(2)].batch,
-                mem.active[&Pk::Int64(2)].row
+                mem.active.get(&Pk::Int64(2)).unwrap().batch,
+                mem.active.get(&Pk::Int64(2)).unwrap().row
             ),
             (1, 0)
         );
@@ -783,9 +855,12 @@ mod tests {
             1024
         );
         assert_eq!(mem.physical_rows(), 1024);
-        assert_eq!(mem.active[&Pk::Int64(1)].global_row, 1023);
-        let entry = mem.active[&Pk::Int64(1)];
-        assert_eq!(mem.batches[entry.batch].seqs[entry.row], 1024);
+        assert_eq!(mem.active.get(&Pk::Int64(1)).unwrap().global_row, 1023);
+        let entry = *mem.active.get(&Pk::Int64(1)).unwrap();
+        assert_eq!(
+            mem.batches[entry.batch as usize].seqs[entry.row as usize],
+            1024
+        );
         let materialized = mem.freeze(&vis).materialize(&schema).unwrap();
         assert_eq!(materialized.mapping.len(), 1024);
         assert!(materialized.mapping[..1023].iter().all(Option::is_none));
@@ -888,5 +963,88 @@ mod tests {
             .apply_data(&schema, data(&[1], &[7]), &mut visibility)
             .unwrap();
         assert_eq!(visibility.live_count(), 1);
+    }
+
+    #[test]
+    fn normalized_flag_is_sticky_false_after_unnormalized_write() {
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![pk, FieldSchema::new("j", DataType::Json)],
+            enable_dynamic_field: false,
+            properties: Vec::new(),
+        };
+        let mut vis = Visibility::default();
+        vis.add_source(SourceId(1), 0).unwrap();
+        let mut mem = MemTable::new(SourceId(1));
+        assert!(mem.json_normalized());
+
+        let cols = vec![
+            ColumnData::Int64(vec![1]),
+            ColumnData::Json(vec![br#"{"b": 1, "a": 2}"#.to_vec()]),
+        ];
+        let norm = arrow_data::normalize_data_json(&schema, cols)
+            .unwrap()
+            .into_decoded(vec![1], None);
+        let applied = mem
+            .apply_normalized_partition_data(&schema, norm, &mut vis, &[0])
+            .unwrap();
+        assert_eq!(applied.merged_tail, 0);
+        assert!(mem.json_normalized());
+
+        // 公开非规范化写入入口使标志粘性置 false。
+        mem.apply_data(
+            &schema,
+            DecodedData {
+                seqs: vec![2],
+                columns: vec![
+                    ColumnData::Int64(vec![2]),
+                    ColumnData::Json(vec![br#"{"c":   3}"#.to_vec()]),
+                ],
+                meta: None,
+            },
+            &mut vis,
+        )
+        .unwrap();
+        assert!(!mem.json_normalized());
+
+        // 后续再次经规范化入口写入，绝不能翻回 true。
+        let cols3 = vec![
+            ColumnData::Int64(vec![3]),
+            ColumnData::Json(vec![br#"{"d": 4}"#.to_vec()]),
+        ];
+        let norm3 = arrow_data::normalize_data_json(&schema, cols3)
+            .unwrap()
+            .into_decoded(vec![3], None);
+        mem.apply_normalized_partition_data(&schema, norm3, &mut vis, &[0])
+            .unwrap();
+        assert!(!mem.json_normalized());
+        let frozen = mem.freeze(&vis);
+        assert!(!frozen.json_normalized());
+    }
+
+    #[test]
+    fn merge_tail_remaps_only_right_entries_with_cross_and_in_batch_overwrites() {
+        let schema = schema();
+        let mut vis = Visibility::default();
+        vis.add_source(SourceId(1), 0).unwrap();
+        let mut mem = MemTable::new(SourceId(1));
+        mem.apply_data(&schema, data(&[1, 2], &[1, 2]), &mut vis)
+            .unwrap();
+        // 右块同时覆盖左块键 2、同批重复键 2 并追加新键 3，触发尾合并。
+        mem.apply_data(&schema, data(&[2, 3, 2], &[3, 4, 5]), &mut vis)
+            .unwrap();
+        assert_eq!(mem.batches.len(), 1);
+        let e1 = mem.active.get(&Pk::Int64(1)).unwrap();
+        let e2 = mem.active.get(&Pk::Int64(2)).unwrap();
+        let e3 = mem.active.get(&Pk::Int64(3)).unwrap();
+        assert_eq!((e1.batch, e1.row, e1.seq), (0, 0, 1));
+        assert_eq!((e2.batch, e2.row, e2.seq), (0, 4, 5));
+        assert_eq!((e3.batch, e3.row, e3.seq), (0, 3, 4));
+        let mat = mem.freeze(&vis).materialize(&schema).unwrap();
+        let decoded = arrow_data::decode_data_batch(&schema, mat.data.as_ref().unwrap()).unwrap();
+        assert_eq!(decoded.columns[0], ColumnData::Int64(vec![1, 2, 3]));
+        assert_eq!(decoded.seqs, [1, 5, 4]);
     }
 }

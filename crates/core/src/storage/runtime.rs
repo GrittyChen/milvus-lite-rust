@@ -14,12 +14,12 @@ use crate::data::ColumnData;
 use crate::data::Pk;
 use crate::flush_budget::FlushBudgets;
 use crate::schema::CollectionSchema;
-use crate::storage::arrow_data::{self, DecodedData};
+use crate::storage::arrow_data::{self, DecodedData, NormalizedDecoded};
 use crate::storage::flush::{self, FlushError};
 use crate::storage::fs_commit::{self, CommitPhase};
 use crate::storage::manifest::IndexSpec as StoredIndexSpec;
 use crate::storage::manifest::Manifest;
-use crate::storage::memtable::{FrozenMemTable, MemTable};
+use crate::storage::memtable::{AppliedBatch, FrozenMemTable, MemTable};
 use crate::storage::recovery::RecoveredCollection;
 use crate::storage::visibility::{SourceId, Visibility};
 use crate::storage::wal::{WalKind, WalWriter};
@@ -500,19 +500,77 @@ impl PersistentCollection {
 
     pub(crate) fn append_normalized_partition(
         &mut self,
-        seqs: &[u64],
+        seqs: Vec<u64>,
         columns: arrow_data::NormalizedColumns<'_>,
-        meta: Option<&[Map<String, Value>]>,
+        meta: Option<Vec<Map<String, Value>>>,
         partition: u32,
-    ) -> Result<(), String> {
+    ) -> Result<AppliedBatch, String> {
         let name = self.write_partition_name(partition)?;
-        let batch = columns.wal_batch(seqs, name, meta).map_err(err)?;
-        let decoded = DecodedData {
-            seqs: seqs.to_vec(),
-            columns: columns.columns().to_vec(),
-            meta: meta.map(<[Map<String, Value>]>::to_vec),
+        let batch = columns
+            .wal_batch(&seqs, name, meta.as_deref())
+            .map_err(err)?;
+        let schema = columns.schema().clone();
+        let decoded = columns.into_decoded(seqs, meta);
+        self.append_normalized_prepared_partition(&schema, batch, decoded, partition)
+    }
+
+    /// 供已预构 WAL 批与 [`NormalizedDecoded`] 的分区键路径调用，返回与 `MemTable` 共享的活跃批（0051）。
+    pub(crate) fn append_normalized_prepared_partition(
+        &mut self,
+        schema: &CollectionSchema,
+        batch: arrow_array::RecordBatch,
+        decoded: NormalizedDecoded,
+        partition: u32,
+    ) -> Result<AppliedBatch, String> {
+        let insert_bytes = self.write_data_wal_batch(&batch)?;
+        let applied = match self.active.apply_normalized_partition_data(
+            schema,
+            decoded,
+            &mut self.visibility,
+            &[partition],
+        ) {
+            Ok(applied) => applied,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error.to_string());
+            }
         };
-        self.append_prepared_partition(columns.schema(), batch, decoded, partition)
+        self.active.add_insert_bytes(insert_bytes);
+        Ok(applied)
+    }
+
+    fn write_data_wal_batch(&mut self, batch: &arrow_array::RecordBatch) -> Result<u64, String> {
+        if self.poisoned {
+            return Err("collection state is unusable after a storage failure".to_owned());
+        }
+        if self.needs_retry() {
+            return Err("a failed flush must complete before another write".to_owned());
+        }
+        if self.truncate_cleanup.is_some() {
+            return Err(TRUNCATE_CLEANUP_PENDING.to_owned());
+        }
+        // 在追加之前计算：WAL 一旦写入，这里的错误就不能再让本次写入失败。
+        let insert_bytes = arrow_data::batch_buffer_bytes(batch).map_err(err)?;
+        if self.data_wal.is_none() {
+            let wal_dir = self.dir.join("wal");
+            fs_commit::create_dir_synced(&wal_dir).map_err(err)?;
+            let wal_schema = batch.schema();
+            match WalWriter::create(&wal_dir, WalKind::Data, self.generation, &wal_schema) {
+                Ok(writer) => self.data_wal = Some(writer),
+                Err(error) => {
+                    self.freeze_active(true)?;
+                    self.failed_flush = true;
+                    return Err(error.to_string());
+                }
+            }
+        }
+        let writer = self.data_wal.as_mut().ok_or("WAL writer is missing")?;
+        if let Err(error) = writer.append(batch) {
+            self.freeze_active(true)?;
+            self.failed_flush = true;
+            return Err(error.to_string());
+        }
+        Ok(insert_bytes)
     }
 
     fn write_partition_name(&self, partition: u32) -> Result<&str, String> {
@@ -535,7 +593,7 @@ impl PersistentCollection {
         Ok(name)
     }
 
-    /// 调用方已完成全部桶的编码；这里仅追加既有 WAL stream 并发布当前桶。
+    /// 非规范化写入入口（供 `append` / `append_partition` 使用）：将 `MemTable.json_normalized` 粘性置 `false`。
     pub(crate) fn append_prepared_partition(
         &mut self,
         schema: &CollectionSchema,
@@ -543,36 +601,7 @@ impl PersistentCollection {
         decoded: DecodedData,
         partition: u32,
     ) -> Result<(), String> {
-        if self.poisoned {
-            return Err("collection state is unusable after a storage failure".to_owned());
-        }
-        if self.needs_retry() {
-            return Err("a failed flush must complete before another write".to_owned());
-        }
-        if self.truncate_cleanup.is_some() {
-            return Err(TRUNCATE_CLEANUP_PENDING.to_owned());
-        }
-        // 在追加之前计算：WAL 一旦写入，这里的错误就不能再让本次写入失败。
-        let insert_bytes = arrow_data::batch_buffer_bytes(&batch).map_err(err)?;
-        if self.data_wal.is_none() {
-            let wal_dir = self.dir.join("wal");
-            fs_commit::create_dir_synced(&wal_dir).map_err(err)?;
-            let wal_schema = batch.schema();
-            match WalWriter::create(&wal_dir, WalKind::Data, self.generation, &wal_schema) {
-                Ok(writer) => self.data_wal = Some(writer),
-                Err(error) => {
-                    self.freeze_active(true)?;
-                    self.failed_flush = true;
-                    return Err(error.to_string());
-                }
-            }
-        }
-        let writer = self.data_wal.as_mut().ok_or("WAL writer is missing")?;
-        if let Err(error) = writer.append(&batch) {
-            self.freeze_active(true)?;
-            self.failed_flush = true;
-            return Err(error.to_string());
-        }
+        let insert_bytes = self.write_data_wal_batch(&batch)?;
         if let Err(error) =
             self.active
                 .apply_partition_data(schema, decoded, &mut self.visibility, &[partition])

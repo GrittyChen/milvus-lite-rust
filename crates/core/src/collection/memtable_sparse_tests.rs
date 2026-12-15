@@ -255,7 +255,7 @@ fn patch_chunk_sparse_row(
     replacement: Vec<u8>,
 ) {
     let data = Arc::make_mut(&mut snap.chunks[chunk_idx].data);
-    let col = &mut data.columns[field_pos];
+    let col = &mut Arc::make_mut(&mut data.decoded).columns[field_pos];
     let ColumnData::SparseFloatVector(existing) = col.values() else {
         panic!("expected sparse vector column");
     };
@@ -874,7 +874,10 @@ fn error_precedence_matches_fallback() {
             })
             .unwrap();
         Arc::make_mut(&mut snap.chunks[ci].data).sparse = SparseCache::default();
-        if let Some(meta) = Arc::make_mut(&mut snap.chunks[ci].data).meta.as_mut() {
+        if let Some(meta) = Arc::make_mut(&mut Arc::make_mut(&mut snap.chunks[ci].data).decoded)
+            .meta
+            .as_mut()
+        {
             meta[ri].insert("dk".into(), Value::Array(vec![Value::from(1)]));
         }
         patch_chunk_sparse_row(&mut snap, ci, 2, ri, bad_bytes);
@@ -1686,7 +1689,10 @@ fn parallel_row_filter_segments_admission_and_error_order() {
                     .map(|r| (ci, r))
             })
             .unwrap();
-        if let Some(meta) = Arc::make_mut(&mut err_snap.chunks[ci].data).meta.as_mut() {
+        if let Some(meta) = Arc::make_mut(&mut Arc::make_mut(&mut err_snap.chunks[ci].data).decoded)
+            .meta
+            .as_mut()
+        {
             meta[ri].insert("dk".into(), val);
         }
     }
@@ -1801,9 +1807,10 @@ fn parallel_row_filter_segments_admission_and_error_order() {
                     .map(|r| (ci, r))
             })
             .unwrap();
-        if let Some(meta) = Arc::make_mut(&mut bm_err_snap.chunks[ci].data)
-            .meta
-            .as_mut()
+        if let Some(meta) =
+            Arc::make_mut(&mut Arc::make_mut(&mut bm_err_snap.chunks[ci].data).decoded)
+                .meta
+                .as_mut()
         {
             meta[ri].insert("dk".into(), val);
         }

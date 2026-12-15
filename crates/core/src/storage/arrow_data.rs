@@ -254,16 +254,33 @@ pub(crate) fn take_json_encoding_count() -> usize {
     JSON_ENCODED_VALUES.with(|count| count.replace(0))
 }
 
-/// 独占借用结束后只暴露只读列，WAL 复用期间不能替换已规范化的字节或 schema。
+/// 独占所有权地封装已规范化的列，只能由 [`normalize_data_json`] 产出；
+/// WAL 复用与移交 `MemTable` 期间外部无法再修改其中的 JSON 字节，严守 0018 冻结边界。
 #[derive(Debug)]
 pub(crate) struct NormalizedColumns<'a> {
     schema: &'a CollectionSchema,
-    columns: &'a [ColumnData],
+    columns: Vec<ColumnData>,
+}
+
+/// 仅能由 [`NormalizedColumns::into_decoded`] 构造的已规范化数据批，供 `MemTable` 安全跳过重复 JSON 规范化。
+#[derive(Debug)]
+pub(crate) struct NormalizedDecoded {
+    decoded: DecodedData,
+}
+
+impl NormalizedDecoded {
+    pub(crate) fn as_decoded(&self) -> &DecodedData {
+        &self.decoded
+    }
+
+    pub(crate) fn into_decoded(self) -> DecodedData {
+        self.decoded
+    }
 }
 
 impl NormalizedColumns<'_> {
     pub(crate) fn columns(&self) -> &[ColumnData] {
-        self.columns
+        &self.columns
     }
 
     pub(crate) fn schema(&self) -> &CollectionSchema {
@@ -280,10 +297,24 @@ impl NormalizedColumns<'_> {
             self.schema,
             seqs,
             Some(partition),
-            self.columns,
+            &self.columns,
             meta,
             JsonEncoding::Normalized,
         )
+    }
+
+    pub(crate) fn into_decoded(
+        self,
+        seqs: Vec<u64>,
+        meta: Option<Vec<Map<String, Value>>>,
+    ) -> NormalizedDecoded {
+        NormalizedDecoded {
+            decoded: DecodedData {
+                seqs,
+                columns: self.columns,
+                meta,
+            },
+        }
     }
 }
 
@@ -317,7 +348,7 @@ fn check_finite_json_numbers(name: &str, value: &Value) -> Result<(), ArrowDataE
 /// 持久化读取视图与写出的 Arrow 批采用同一 JSON 文本，发布不改变读取字节。
 pub(crate) fn normalize_data_json<'a>(
     schema: &'a CollectionSchema,
-    columns: &'a mut [ColumnData],
+    mut columns: Vec<ColumnData>,
 ) -> Result<NormalizedColumns<'a>, ArrowDataError> {
     for (field, column) in schema.fields.iter().zip(columns.iter_mut()) {
         if let ColumnData::Json(values) = column.values_mut() {
@@ -1305,7 +1336,7 @@ mod tests {
             if let Some(mask) = mask {
                 column = column.with_validity(&mask);
             }
-            let mut columns = vec![column];
+            let columns = vec![column];
             let seqs: Vec<_> = (1..=raw.len() as u64).collect();
             let meta = vec![
                 Map::from_iter([("unicode".into(), Value::String("中文".into()))]);
@@ -1313,7 +1344,7 @@ mod tests {
             ];
             let original = wal_data_batch(&schema, &seqs, "_pk_10", &columns, Some(&meta)).unwrap();
             take_json_encoding_count();
-            let normalized = normalize_data_json(&schema, &mut columns).unwrap();
+            let normalized = normalize_data_json(&schema, columns).unwrap();
             assert_eq!(take_json_encoding_count(), raw.len());
             let repeated =
                 wal_data_batch(&schema, &seqs, "_pk_10", normalized.columns(), Some(&meta))
@@ -1340,7 +1371,7 @@ mod tests {
                     original_strings.value(row).as_bytes()
                 );
                 if strings.is_valid(row) {
-                    let ColumnData::Json(values) = columns[0].values() else {
+                    let ColumnData::Json(values) = normalized.columns()[0].values() else {
                         panic!("JSON column")
                     };
                     assert_eq!(strings.value(row).as_bytes(), values[row]);
@@ -1359,10 +1390,10 @@ mod tests {
             ..Default::default()
         };
         for raw in [b"{bad".as_slice(), b"{\"a\":1e999}", &[0xff, 0xfe]] {
-            let mut columns = vec![ColumnData::Json(vec![raw.to_vec()]).with_validity(&[false])];
+            let columns = vec![ColumnData::Json(vec![raw.to_vec()]).with_validity(&[false])];
             assert!(data_batch(&schema, &[1], &columns, None).is_err());
             assert!(wal_data_batch(&schema, &[1], "_default", &columns, None).is_err());
-            assert!(normalize_data_json(&schema, &mut columns).is_err());
+            assert!(normalize_data_json(&schema, columns).is_err());
         }
     }
 

@@ -24,10 +24,12 @@ fn chunk(
     let ncols = columns.len();
     Chunk {
         data: Arc::new(ChunkData {
-            columns,
-            meta: None,
+            decoded: Arc::new(DecodedData {
+                columns,
+                meta: None,
+                seqs: vec![1; n],
+            }),
             norms: vec![0.0; n].into(),
-            seqs: vec![1; n],
             orders,
             sparse: SparseCache::default(),
             graphs: GraphCache::default(),
@@ -321,8 +323,7 @@ fn trees_over_json_are_staged_without_keys() {
         .iter_mut()
         .zip([&[r#"{"k":1}"#, r#"{"k":2}"#][..], &[r#"[1]"#][..]])
     {
-        Arc::get_mut(&mut chunk.data)
-            .unwrap()
+        Arc::make_mut(&mut Arc::get_mut(&mut chunk.data).unwrap().decoded)
             .columns
             .push(ColumnData::Json(
                 texts.iter().map(|t| t.as_bytes().to_vec()).collect(),
@@ -595,7 +596,7 @@ fn dynamic_schema() -> CollectionSchema {
 }
 
 fn with_meta(mut chunk: Chunk, meta: Vec<Map<String, Value>>) -> Chunk {
-    Arc::get_mut(&mut chunk.data).unwrap().meta = Some(meta);
+    Arc::make_mut(&mut Arc::get_mut(&mut chunk.data).unwrap().decoded).meta = Some(meta);
     chunk
 }
 
@@ -1565,7 +1566,8 @@ fn with_python_columns(rng: &mut Rng, chunks: Vec<Chunk>) -> Vec<Chunk> {
             let words = ["foo bar", "baz", "", "Foo qux", "bar baz foo", "qux"];
             let text_valid: Vec<bool> = (0..n).map(|_| rng.below(5) != 0).collect();
             let text = (0..n).map(|_| rng.pick(&words).to_string()).collect();
-            let columns = &mut Arc::get_mut(&mut chunk.data).unwrap().columns;
+            let columns =
+                &mut Arc::make_mut(&mut Arc::get_mut(&mut chunk.data).unwrap().decoded).columns;
             columns.push(ColumnData::Json(texts).with_validity(&valid));
             columns.push(crate::data::array::convert(arr, &arrays).unwrap());
             columns.push(ColumnData::VarChar(text).with_validity(&text_valid));
@@ -1757,7 +1759,8 @@ fn deep_json_documents_evaluate_on_compute_threads() {
     let source = |text: &str| {
         let mut chunks = int64_source(0, &[(&[0], &[true]), (&[0], &[true])]);
         for chunk in &mut chunks {
-            let columns = &mut Arc::get_mut(&mut chunk.data).unwrap().columns;
+            let columns =
+                &mut Arc::make_mut(&mut Arc::get_mut(&mut chunk.data).unwrap().decoded).columns;
             columns[s] = ColumnData::VarChar(vec![text.to_owned()]);
             columns.push(ColumnData::Json(vec![text.as_bytes().to_vec()]));
         }
@@ -1962,7 +1965,8 @@ fn python_source(d: &[i64], j: &[&[u8]], t: &[&str]) -> Vec<Chunk> {
     let schema = python_schema(false);
     let arr = schema.fields.iter().find(|f| f.name == "arr").unwrap();
     let mut chunks = int64_source(0, &[(d, &vec![true; d.len()])]);
-    let columns = &mut Arc::get_mut(&mut chunks[0].data).unwrap().columns;
+    let columns =
+        &mut Arc::make_mut(&mut Arc::get_mut(&mut chunks[0].data).unwrap().decoded).columns;
     columns.push(ColumnData::Json(j.iter().map(|v| v.to_vec()).collect()));
     columns.push(
         crate::data::array::convert(
@@ -2437,10 +2441,12 @@ fn prescreen_chunk(
     };
     Chunk {
         data: Arc::new(ChunkData {
-            columns: cols,
-            meta: Some(meta),
+            decoded: Arc::new(DecodedData {
+                columns: cols,
+                meta: Some(meta),
+                seqs: vec![1; n],
+            }),
             norms: vec![1.0; n].into(),
-            seqs: vec![1; n],
             orders,
             sparse: SparseCache::default(),
             graphs: GraphCache::default(),
@@ -2851,12 +2857,12 @@ fn prescreen_security_boundaries_and_heterogeneous_sources() {
     // 9) `JsonSafeCache` 槽位越界防御（模拟测试在构造 ChunkData 后追加列）：不得 panic。
     let mut extra = prescreen_chunk(0, 0, 4, 0, |_, _| {});
     let extra_idx = extra.columns.len();
-    Arc::make_mut(&mut extra.data)
+    Arc::make_mut(&mut Arc::make_mut(&mut extra.data).decoded)
         .columns
         .push(ColumnData::Json(vec![deep.as_bytes().to_vec(); 4]));
     assert!(!extra.json_decode_safe(extra_idx));
     let safe_idx = extra.columns.len();
-    Arc::make_mut(&mut extra.data)
+    Arc::make_mut(&mut Arc::make_mut(&mut extra.data).decoded)
         .columns
         .push(ColumnData::Json(vec![br#"{"a":1}"#.to_vec(); 4]));
     assert!(extra.json_decode_safe(safe_idx));
@@ -3017,11 +3023,11 @@ fn presorted_query_early_stop_matches_full_query_and_preserves_errors() {
     let deep = format!("{}{}", "[".repeat(9998), "]".repeat(9998));
     let mut err_snap = make_snap(make_chunks());
     {
-        let data = Arc::make_mut(&mut err_snap.chunks[4].data);
-        if let ColumnData::Json(v) = data.columns[9].values_mut() {
+        let decoded = Arc::make_mut(&mut Arc::make_mut(&mut err_snap.chunks[4].data).decoded);
+        if let ColumnData::Json(v) = decoded.columns[9].values_mut() {
             v[0] = deep.into_bytes();
         }
-        if let ColumnData::Int64(v) = data.columns[2].values_mut() {
+        if let ColumnData::Int64(v) = decoded.columns[2].values_mut() {
             v[0] = 1_i64 << 54;
         }
     }

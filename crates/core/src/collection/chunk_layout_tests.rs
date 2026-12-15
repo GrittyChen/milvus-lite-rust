@@ -619,7 +619,8 @@ type EditViews = fn(&mut FloatBuf, &mut FloatBuf);
 /// 用 `edit` 改一块的向量 `v` 与范数的视图。
 fn edit_views(chunk: &mut Chunk, edit: EditViews) {
     let mut data = (*chunk.data).clone();
-    if let ColumnData::FloatVector { values, .. } = data.columns[2].values_mut() {
+    let decoded = Arc::make_mut(&mut data.decoded);
+    if let ColumnData::FloatVector { values, .. } = decoded.columns[2].values_mut() {
         edit(values, &mut data.norms);
     }
     chunk.data = Arc::new(data);

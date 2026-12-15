@@ -170,6 +170,9 @@ impl<V> PkMap<V> {
     pub(crate) fn len(&self) -> usize {
         self.ints.len() + self.strings.len()
     }
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.ints.values().chain(self.strings.values())
+    }
     pub(crate) fn into_entries(self) -> impl Iterator<Item = (Pk, V)> {
         self.ints
             .into_iter()

@@ -3113,17 +3113,24 @@ impl Chunk {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChunkData {
-    pub(crate) columns: Vec<ColumnData>,
-    pub(crate) meta: Option<Vec<Map<String, Value>>>,
+    /// 列式数据、`_seq` 与 `$meta`；活跃块与 `MemTable` 共享同一不可变 `Arc<DecodedData>`（0051）。
+    pub(crate) decoded: Arc<DecodedData>,
     /// 已提交块的范数是源的连续范数缓冲区上的一段，与向量列同样（0047「同源向量连续存放」）。
     pub(crate) norms: FloatBuf,
-    pub(crate) seqs: Vec<u64>,
     orders: Vec<u64>,
     sparse: SparseCache,
     /// 已提交段上每个 HNSW 向量字段的图（0041）。与稀疏倒排同样随块共享、随块释放，克隆块数据时不复制。
     pub(crate) graphs: GraphCache,
     /// 各列是否满足 Python JSON 解码无错充分条件的无锁原子缓存（0050）；克隆块数据时重置为未知。
     pub(crate) json_safe: JsonSafeCache,
+}
+
+impl std::ops::Deref for ChunkData {
+    type Target = DecodedData;
+
+    fn deref(&self) -> &DecodedData {
+        &self.decoded
+    }
 }
 
 impl ChunkData {
@@ -3300,9 +3307,7 @@ fn committed_chunk(
     let ncols = piece.data.columns.len();
     Chunk {
         data: Arc::new(ChunkData {
-            columns: piece.data.columns,
-            meta: piece.data.meta,
-            seqs: piece.data.seqs,
+            decoded: Arc::new(piece.data),
             norms: piece.norms,
             orders,
             sparse: SparseCache::default(),
@@ -4558,6 +4563,29 @@ impl std::ops::Deref for Chunk {
     }
 }
 
+/// 判断本次新写入的列是否含空稠密向量（用于 0038 提示；仅检查本次新行，不受尾合并历史行影响）。
+fn has_null_dense_vector(schema: &CollectionSchema, columns: &[ColumnData]) -> bool {
+    schema.fields.iter().zip(columns).any(|(field, column)| {
+        field.data_type == DataType::FloatVector && column.validity().is_some()
+    })
+}
+
+/// 仅当 `publish_insert_shared` 遇到异常不对齐时的防御性回退：切出末尾 `base..` 行。
+fn slice_decoded_tail(schema: &CollectionSchema, batch: &DecodedData, base: usize) -> DecodedData {
+    let end = batch.seqs.len();
+    let mut columns: Vec<ColumnData> = schema.fields.iter().map(ColumnData::empty).collect();
+    for row in base..end {
+        for (dst, src) in columns.iter_mut().zip(&batch.columns) {
+            dst.push_row(src, row);
+        }
+    }
+    DecodedData {
+        seqs: batch.seqs[base..end].to_vec(),
+        columns,
+        meta: batch.meta.as_ref().map(|meta| meta[base..end].to_vec()),
+    }
+}
+
 /// 块 ID 不因其他块的合并或发布移动；位次保留，检索的源序另由快照派生。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RowRef {
@@ -4895,19 +4923,18 @@ impl Collection {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            // segment 的批带来源缓冲区上的范数视图；活跃 WAL 的批不经源缓冲区，范数照旧按批计算。
+            // segment 的批带来源缓冲区上的范数视图；活跃 WAL 直接共享 memtable 的不可变 Arc<DecodedData>（0051），
+            // 范数照旧按批计算；恢复阶段 active_memtable 已完成尾合并，此处跳过 Collection::merge_tail 以保持 1:1 对齐。
             let norms = flat::row_norms(&batch.columns).into();
-            collection.append_recovered(
-                Piece {
-                    // 活跃 WAL 的原批还用于冻结与 flush，不移走 memtable 的列；向量克隆只增加共享计数。
-                    data: batch.as_ref().clone(),
-                    norms,
-                },
+            collection.append_recovered_decoded(
+                Arc::clone(batch),
+                norms,
                 recovered.next_wal_number,
                 active.source,
                 row_start,
                 live,
                 Some(orders),
+                false,
             )?;
             row_start += batch.seqs.len();
         }
@@ -4949,7 +4976,47 @@ impl Collection {
             data: decoded,
             norms,
         } = piece;
+        self.append_recovered_decoded(
+            Arc::new(decoded),
+            norms,
+            generation,
+            source,
+            row_start,
+            live,
+            orders,
+            generation != 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_recovered_decoded(
+        &mut self,
+        decoded: Arc<DecodedData>,
+        norms: FloatBuf,
+        generation: u64,
+        source: SourceId,
+        row_start: usize,
+        live: Vec<bool>,
+        orders: Option<Vec<u64>>,
+        merge: bool,
+    ) -> Result<()> {
         let n = decoded.seqs.len();
+        let mut vectors = 0;
+        for column in &decoded.columns {
+            if let ColumnData::FloatVector { dim, values } = column.values() {
+                vectors += 1;
+                if Some(values.len()) != n.checked_mul(*dim) {
+                    return Err(EngineError::Storage(
+                        "published vector values are incomplete".into(),
+                    ));
+                }
+            }
+        }
+        if Some(norms.len()) != n.checked_mul(vectors) {
+            return Err(EngineError::Storage(
+                "published vector norms are incomplete".into(),
+            ));
+        }
         let orders = if let Some(orders) = orders {
             orders
         } else {
@@ -4964,10 +5031,8 @@ impl Collection {
         let ncols = decoded.columns.len();
         let chunk = Chunk {
             data: Arc::new(ChunkData {
-                columns: decoded.columns,
-                meta: decoded.meta,
+                decoded,
                 norms,
-                seqs: decoded.seqs,
                 orders,
                 sparse: SparseCache::default(),
                 graphs: GraphCache::default(),
@@ -4994,7 +5059,7 @@ impl Collection {
             }
         }
         self.chunks.insert(chunk_index, chunk);
-        if generation != 0 {
+        if merge {
             self.merge_tail();
         }
         Ok(())
@@ -5027,22 +5092,32 @@ impl Collection {
             {
                 break;
             }
-            let mut data = (*left.data).clone();
-            for (dst, src) in data.columns.iter_mut().zip(&right.columns) {
+            let mut decoded = (*left.decoded).clone();
+            for (dst, src) in decoded.columns.iter_mut().zip(&right.columns) {
                 dst.append_column(src);
             }
-            if let (Some(dst), Some(src)) = (&mut data.meta, &right.meta) {
+            if let (Some(dst), Some(src)) = (&mut decoded.meta, &right.meta) {
                 dst.extend_from_slice(src);
             }
-            data.norms.extend_from_slice(&right.norms);
-            data.seqs.extend_from_slice(&right.seqs);
-            data.orders.extend_from_slice(&right.orders);
+            decoded.seqs.extend_from_slice(&right.seqs);
+            let mut norms = left.norms.clone();
+            norms.extend_from_slice(&right.norms);
+            let mut orders = left.orders.clone();
+            orders.extend_from_slice(&right.orders);
+            let ncols = decoded.columns.len();
             let live: Vec<_> = (0..left_len)
                 .map(|row| left.live.get(row))
                 .chain((0..right.live.len).map(|row| right.live.get(row)))
                 .collect();
             let merged = Chunk {
-                data: Arc::new(data),
+                data: Arc::new(ChunkData {
+                    decoded: Arc::new(decoded),
+                    norms,
+                    orders,
+                    sparse: SparseCache::default(),
+                    graphs: GraphCache::default(),
+                    json_safe: JsonSafeCache::new(ncols),
+                }),
                 live: SourceBits::from_live(&live),
                 global_live: None,
                 generation: left.generation,
@@ -5092,7 +5167,7 @@ impl Collection {
             let mut live = vec![false; rows];
             let mut seen = vec![false; rows];
             let mut physical_rows = 0;
-            let mut refs = Vec::new();
+            let mut refs = Vec::with_capacity(rows);
             let mut source_rows = Vec::with_capacity(mapping.len());
             for &id in &ids {
                 let chunk = &self.chunks[&id];
@@ -6624,23 +6699,6 @@ impl Collection {
             };
             columns.push(column);
         }
-        let mut normalized = None;
-        let column_values = if self.persistent.is_some() {
-            normalized
-                .insert(
-                    crate::storage::arrow_data::normalize_data_json(&self.schema, &mut columns)
-                        .map_err(|error| match error {
-                            crate::storage::arrow_data::ArrowDataError::NonFiniteJsonNumber {
-                                ..
-                            } => EngineError::InvalidArgument(error.to_string()),
-                            _ => EngineError::Storage(error.to_string()),
-                        })?,
-                )
-                .columns()
-        } else {
-            &columns
-        };
-        let norms = flat::row_norms(column_values).into();
         let meta = self.schema.enable_dynamic_field.then_some(dynamic.maps);
         let (source, row_start) = self.persistent.as_ref().map_or_else(
             || {
@@ -6653,44 +6711,45 @@ impl Collection {
             },
             |p| (p.active.source, p.active.physical_rows()),
         );
-        self.next_seq = next_seq;
-        if let Some(persistent) = self.persistent.as_mut() {
-            persistent
-                .append_normalized_partition(
-                    &seqs,
-                    normalized
-                        .ok_or_else(|| EngineError::Storage("normalized columns missing".into()))?,
-                    meta.as_deref(),
-                    partition,
-                )
+        if self.persistent.is_some() {
+            let normalized = crate::storage::arrow_data::normalize_data_json(&self.schema, columns)
+                .map_err(|error| match error {
+                    crate::storage::arrow_data::ArrowDataError::NonFiniteJsonNumber { .. } => {
+                        EngineError::InvalidArgument(error.to_string())
+                    }
+                    _ => EngineError::Storage(error.to_string()),
+                })?;
+            let norms = flat::row_norms(normalized.columns()).into();
+            let has_null_vector = has_null_dense_vector(&self.schema, normalized.columns());
+            // 在 WAL 追加之前消费序号：部分写盘失败时进程内后续写入不得复用同一 _seq。
+            self.next_seq = next_seq;
+            let applied = self
+                .persistent
+                .as_mut()
+                .ok_or_else(|| EngineError::Storage("persistent state missing".into()))?
+                .append_normalized_partition(seqs, normalized, meta, partition)
                 .map_err(EngineError::Storage)?;
+            Ok(self.publish_insert_shared(applied, norms, source, row_start, n, has_null_vector))
+        } else {
+            let norms = flat::row_norms(&columns).into();
+            self.next_seq = next_seq;
+            Ok(self.publish_insert(columns, meta, norms, seqs, source, row_start))
         }
-        Ok(self.publish_insert(columns, meta, norms, seqs, source, row_start))
     }
 
     /// 规则 8 不允许静默：空向量写成 Arrow null，pyarrow 低于 26 的 3.x 打不开这个集合（0038）。
-    fn warn_null_vectors(&mut self, columns: &[ColumnData]) {
+    fn emit_null_vector_warning(&mut self) {
         if self.null_vector_warned || self.persistent.is_none() {
             return;
         }
-        if self
-            .schema
-            .fields
-            .iter()
-            .zip(columns)
-            .any(|(field, column)| {
-                field.data_type == DataType::FloatVector && column.validity().is_some()
-            })
-        {
-            self.null_vector_warned = true;
-            // 调用方在 WAL 追加之后、不可失败的区段里：eprintln! 在 stderr 不可写（如读端已退出的管道）时会
-            // panic 并毒化集合，而这只是提示，写不出去不影响写入。
-            let _ = writeln!(
-                std::io::stderr(),
-                "collection {} now stores null vectors; milvus-lite 3.x can open it only with pyarrow 26 or later",
-                py_repr(&self.name)
-            );
-        }
+        self.null_vector_warned = true;
+        // 调用方在 WAL 追加之后、不可失败的区段里：eprintln! 在 stderr 不可写（如读端已退出的管道）时会
+        // panic 并毒化集合，而这只是提示，写不出去不影响写入。
+        let _ = writeln!(
+            std::io::stderr(),
+            "collection {} now stores null vectors; milvus-lite 3.x can open it only with pyarrow 26 or later",
+            py_repr(&self.name)
+        );
     }
 
     fn publish_insert(
@@ -6702,19 +6761,176 @@ impl Collection {
         source: SourceId,
         row_start: usize,
     ) -> Vec<Pk> {
-        let n = seqs.len();
+        let has_null_vector = has_null_dense_vector(&self.schema, &columns);
+        if has_null_vector {
+            self.emit_null_vector_warning();
+        }
+        let generation = self.persistent.as_ref().map_or(1, |p| p.generation);
+        let decoded = Arc::new(DecodedData {
+            seqs,
+            columns,
+            meta,
+        });
+        self.publish_insert_decoded(decoded, norms, source, row_start, generation, true)
+    }
+
+    /// 持久化写入复用 `MemTable` 尾合并产出的不可变 `Arc<DecodedData>`，消除活跃代双份驻留与重复尾合并（0051）。
+    fn publish_insert_shared(
+        &mut self,
+        applied: crate::storage::memtable::AppliedBatch,
+        norms: FloatBuf,
+        source: SourceId,
+        row_start: usize,
+        n: usize,
+        has_null_vector: bool,
+    ) -> Vec<Pk> {
         // WAL 已成功追加；后续内存更新必须保持不可失败。
-        self.warn_null_vectors(&columns);
+        if has_null_vector {
+            self.emit_null_vector_warning();
+        }
+        let generation = self.persistent.as_ref().map_or(1, |p| p.generation);
+        let crate::storage::memtable::AppliedBatch { batch, merged_tail } = applied;
+        if merged_tail == 0 && batch.seqs.len() == n {
+            return self.publish_insert_decoded(batch, norms, source, row_start, generation, false);
+        }
+        if merged_tail > 0 && batch.seqs.len() >= n {
+            let base = batch.seqs.len() - n;
+            // 并发 flush 或后台 compaction 可能在全局末尾追加已提交块，故按 source 过滤取本源尾块。
+            let mut tail_ids: Vec<usize> = self
+                .chunks
+                .iter()
+                .rev()
+                .filter(|(_, chunk)| chunk.source == source)
+                .take(merged_tail)
+                .map(|(&id, _)| id)
+                .collect();
+            tail_ids.reverse();
+            let aligned = tail_ids.len() == merged_tail && {
+                let first_start = self.chunks[&tail_ids[0]].row_start;
+                let mut cursor = first_start;
+                let mut ok = true;
+                for &id in &tail_ids {
+                    let chunk = &self.chunks[&id];
+                    if chunk.generation != generation || chunk.row_start != cursor {
+                        ok = false;
+                        break;
+                    }
+                    cursor += chunk.live.len;
+                }
+                ok && cursor == row_start && (cursor - first_start) == base
+            };
+            if aligned {
+                let left_id = tail_ids[0];
+                let mut new_orders = Vec::with_capacity(n);
+                let mut new_live = vec![true; n];
+                let mut ids = Vec::with_capacity(n);
+                for local in 0..n {
+                    let merged_row = base + local;
+                    let pk = pk_at(&batch.columns[self.pk_pos], merged_row);
+                    let previous = self.pk_index.get(&pk).copied();
+                    let order = match previous {
+                        Some(old) if old.chunk == left_id && old.row >= base => old.order,
+                        Some(old) if self.chunks[&old.chunk].generation == generation => old.order,
+                        _ => {
+                            let order = self.next_order;
+                            self.next_order += 1;
+                            order
+                        }
+                    };
+                    new_orders.push(order);
+                    let new_ref = RowRef {
+                        order,
+                        chunk: left_id,
+                        row: merged_row,
+                    };
+                    // _seq 严格递增，因此新行总是该主键的最新版本（不变量 1–2）。
+                    if let Some(old) = self.pk_index.insert(pk.clone(), new_ref) {
+                        if old.chunk == left_id && old.row >= base {
+                            new_live[old.row - base] = false;
+                        } else {
+                            self.clear_live(old);
+                        }
+                    }
+                    ids.push(pk);
+                }
+                let total = batch.seqs.len();
+                let vectors = self.schema.vector_count();
+                let mut merged_norms = Vec::with_capacity(total.saturating_mul(vectors));
+                let mut merged_orders = Vec::with_capacity(total);
+                let mut merged_live = Vec::with_capacity(total);
+                let mut row_offset = 0_usize;
+                for &id in &tail_ids {
+                    let chunk = &self.chunks[&id];
+                    let len = chunk.live.len;
+                    merged_norms.extend_from_slice(&chunk.norms);
+                    merged_orders.extend_from_slice(&chunk.orders);
+                    for row in 0..len {
+                        let alive = chunk.live.get(row);
+                        merged_live.push(alive);
+                        if id != left_id && alive {
+                            let pk = pk_at(&chunk.columns[self.pk_pos], row);
+                            if let Some(at) = self.pk_index.get_mut(&pk)
+                                && at.chunk == id
+                                && at.row == row
+                            {
+                                at.chunk = left_id;
+                                at.row = row_offset + row;
+                            }
+                        }
+                    }
+                    row_offset += len;
+                }
+                merged_norms.extend_from_slice(&norms);
+                merged_orders.extend_from_slice(&new_orders);
+                merged_live.extend_from_slice(&new_live);
+                let first_start = self.chunks[&left_id].row_start;
+                let ncols = batch.columns.len();
+                let merged_chunk = Chunk {
+                    data: Arc::new(ChunkData {
+                        decoded: batch,
+                        norms: merged_norms.into(),
+                        orders: merged_orders,
+                        sparse: SparseCache::default(),
+                        graphs: GraphCache::default(),
+                        json_safe: JsonSafeCache::new(ncols),
+                    }),
+                    live: SourceBits::from_live(&merged_live),
+                    global_live: None,
+                    generation,
+                    source,
+                    row_start: first_start,
+                    source_rank: 0,
+                };
+                for &id in &tail_ids[1..] {
+                    self.chunks.remove(&id);
+                }
+                self.chunks.insert(left_id, merged_chunk);
+                return ids;
+            }
+        }
+        // 防御性回退（仅当异常或测试人为破坏块对齐）：仅从 batch 末尾切片本次新来的 n 行常规发布。
+        let base = batch.seqs.len().saturating_sub(n);
+        let tail = slice_decoded_tail(&self.schema, &batch, base);
+        self.publish_insert_decoded(Arc::new(tail), norms, source, row_start, generation, true)
+    }
+
+    fn publish_insert_decoded(
+        &mut self,
+        decoded: Arc<DecodedData>,
+        norms: FloatBuf,
+        source: SourceId,
+        row_start: usize,
+        generation: u64,
+        merge: bool,
+    ) -> Vec<Pk> {
+        let n = decoded.seqs.len();
         let chunk_idx = self.next_chunk;
         self.next_chunk += 1;
-        let generation = self.persistent.as_ref().map_or(1, |p| p.generation);
-        let ncols = columns.len();
+        let ncols = decoded.columns.len();
         let mut chunk = Chunk {
             data: Arc::new(ChunkData {
-                columns,
-                meta,
+                decoded,
                 norms,
-                seqs: seqs.clone(),
                 orders: Vec::with_capacity(n),
                 sparse: SparseCache::default(),
                 graphs: GraphCache::default(),
@@ -6758,7 +6974,9 @@ impl Collection {
             ids.push(pk);
         }
         self.chunks.insert(chunk_idx, chunk);
-        self.merge_tail();
+        if merge {
+            self.merge_tail();
+        }
         ids
     }
 
@@ -10593,11 +10811,11 @@ mod tests {
             addresses(&retained.columns, &retained.seqs, &retained.meta),
             active_addresses
         );
-        // 活跃 WAL 的块克隆 memtable 的批：向量只增加共享计数，其余列各持一份（0047「同源向量连续存放」）。
+        // 活跃 WAL 的块直接共享 memtable 的不可变 Arc<DecodedData>（0051）。
         let wal_chunk = c.chunks.values().find(|c| c.generation != 0).unwrap();
+        assert!(Arc::ptr_eq(&wal_chunk.decoded, retained));
         let wal_addresses = addresses(&wal_chunk.columns, &wal_chunk.seqs, &wal_chunk.meta);
-        assert_eq!(wal_addresses[0], active_addresses[0]);
-        assert_ne!(wal_addresses[1], active_addresses[1]);
+        assert_eq!(wal_addresses, active_addresses);
         assert_eq!(c.count(), 6);
         assert_eq!(
             c.get(&[Pk::Int64(1), Pk::Int64(5)], &["tag".into()])
@@ -11962,6 +12180,386 @@ mod tests {
         assert_eq!(cached(), 0);
         assert_eq!(search(&handle.read().read_snapshot()), vec![2.0, 1.0]);
         assert_eq!(cached(), 2);
+        db.close();
+    }
+
+    #[test]
+    fn active_chunks_share_decoded_arc_across_cascade_merges_and_drop_old_batches() {
+        use crate::{Compute, DataDir, Db};
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::new(
+            DataDir::open(root.path()).unwrap(),
+            Compute::for_host().unwrap(),
+        )
+        .unwrap();
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let mut vec_f = FieldSchema::new("v", DataType::FloatVector);
+        vec_f.dim = Some(2);
+        let schema = CollectionSchema {
+            fields: vec![pk, vec_f, FieldSchema::new("tag", DataType::VarChar)],
+            enable_dynamic_field: true,
+            ..Default::default()
+        };
+        db.create_collection("", "c", schema).unwrap();
+        let handle = db.collection("", "c").unwrap();
+        let make_batch = |ids: &[i64]| InsertBatch {
+            num_rows: ids.len(),
+            columns: vec![
+                ("id".into(), InputValues::Int(ids.to_vec())),
+                (
+                    "v".into(),
+                    InputValues::FloatVector {
+                        dim: 2,
+                        values: ids.iter().flat_map(|&i| [i as f32, 0.0]).collect(),
+                    },
+                ),
+                (
+                    "tag".into(),
+                    InputValues::Str(ids.iter().map(|i| format!("t{i}")).collect()),
+                ),
+                (
+                    "dyn_k".into(),
+                    InputValues::Int(ids.iter().map(|i| i * 10).collect()),
+                ),
+            ],
+        };
+        let assert_shared = |col: &Collection| {
+            let p = col.persistent().unwrap();
+            let active_source = p.active.source;
+            let active_chunks: Vec<_> = col
+                .chunks
+                .values()
+                .filter(|c| c.source == active_source)
+                .collect();
+            let mem_batches = p.active.read_batches();
+            assert_eq!(active_chunks.len(), mem_batches.len());
+            for (chunk, batch) in active_chunks.iter().zip(mem_batches) {
+                assert!(Arc::ptr_eq(&chunk.data.decoded, batch));
+            }
+        };
+
+        // 触发 2 + 2 -> 4，再 4 + 4 -> 8，以及 2 + 2 + 4 级联尾合并。
+        db.insert("", "c", make_batch(&[1, 2])).unwrap();
+        let w1 = {
+            let col = handle.read();
+            assert_shared(&col);
+            Arc::downgrade(&col.persistent().unwrap().active.read_batches()[0])
+        };
+        db.insert("", "c", make_batch(&[3, 4])).unwrap();
+        let w2 = {
+            let col = handle.read();
+            assert_shared(&col);
+            assert!(
+                w1.upgrade().is_none(),
+                "merged old decoded batch must be dropped immediately"
+            );
+            Arc::downgrade(&col.persistent().unwrap().active.read_batches()[0])
+        };
+        // 混合覆盖：同批既覆盖 left_id 原有旧行 (id=2)，又含同批重复主键 (id=5 出现两次)，同时触发 4 + 4 合并。
+        db.insert("", "c", make_batch(&[2, 5, 6, 5])).unwrap();
+        {
+            let col = handle.read();
+            assert_shared(&col);
+            assert!(w2.upgrade().is_none());
+            assert_eq!(col.count(), 6);
+            let result = col
+                .read_snapshot()
+                .query(
+                    "",
+                    &["id".into(), "tag".into(), "dyn_k".into()],
+                    Some(20),
+                    0,
+                )
+                .unwrap();
+            assert_eq!(result.rows.pks.len(), 6);
+            // id=2 覆盖旧行保持原位次，id=5 同批重复仅保留最后一条。
+            assert_eq!(
+                result.rows.pks,
+                vec![
+                    Pk::Int64(1),
+                    Pk::Int64(2),
+                    Pk::Int64(3),
+                    Pk::Int64(4),
+                    Pk::Int64(5),
+                    Pk::Int64(6),
+                ]
+            );
+        }
+        // 多级级联：当前为 8 行块；先写 2 行得 [8, 2]（8-2=6 > 2 不合并），再写 2 行触发 2+2->4 再 8+4->12
+        // 一次性吞并全部 2 个已有尾块，同时覆盖右侧被吞并块 id=8 与 left_id 原有旧行 id=1。
+        db.insert("", "c", make_batch(&[7, 8])).unwrap();
+        let old_weaks: Vec<_> = {
+            let col = handle.read();
+            assert_shared(&col);
+            assert_eq!(col.persistent().unwrap().active.read_batches().len(), 2);
+            col.persistent()
+                .unwrap()
+                .active
+                .read_batches()
+                .iter()
+                .map(Arc::downgrade)
+                .collect()
+        };
+        db.insert("", "c", make_batch(&[8, 1])).unwrap();
+        {
+            let col = handle.read();
+            assert_shared(&col);
+            assert_eq!(col.persistent().unwrap().active.read_batches().len(), 1);
+            for weak in old_weaks {
+                assert!(
+                    weak.upgrade().is_none(),
+                    "cascaded merged old batch must be dropped immediately"
+                );
+            }
+            assert_eq!(col.count(), 8);
+            let got = col
+                .get(&[Pk::Int64(1), Pk::Int64(7), Pk::Int64(8)], &["tag".into()])
+                .unwrap();
+            assert_eq!(got.rows.pks, vec![Pk::Int64(1), Pk::Int64(7), Pk::Int64(8)]);
+        }
+        db.flush_collection("", "c").unwrap();
+        assert_eq!(handle.read().count(), 8);
+        db.close();
+        let reopened = Db::new(
+            DataDir::open(root.path()).unwrap(),
+            Compute::for_host().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reopened.collection("", "c").unwrap().read().count(), 8);
+        reopened.close();
+    }
+
+    #[test]
+    fn partition_key_and_public_append_keep_shared_and_json_normalized_contracts() {
+        use crate::{Compute, DataDir, Db};
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::new(
+            DataDir::open(root.path()).unwrap(),
+            Compute::for_host().unwrap(),
+        )
+        .unwrap();
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let mut key = FieldSchema::new("k", DataType::VarChar);
+        key.is_partition_key = true;
+        let mut vec_f = FieldSchema::new("v", DataType::FloatVector);
+        vec_f.dim = Some(2);
+        let schema = CollectionSchema {
+            fields: vec![pk, key, vec_f, FieldSchema::new("j", DataType::Json)],
+            ..Default::default()
+        };
+        db.create_collection("", "pkc", schema.clone()).unwrap();
+        let handle = db.collection("", "pkc").unwrap();
+        for batch_i in 0..4_i64 {
+            let base = batch_i * 2;
+            db.insert(
+                "",
+                "pkc",
+                InsertBatch {
+                    num_rows: 2,
+                    columns: vec![
+                        ("id".into(), InputValues::Int(vec![base + 1, base + 2])),
+                        ("k".into(), InputValues::Str(vec!["same".into(); 2])),
+                        (
+                            "v".into(),
+                            InputValues::FloatVector {
+                                dim: 2,
+                                values: vec![1.0, 0.0, 2.0, 0.0],
+                            },
+                        ),
+                        (
+                            "j".into(),
+                            InputValues::Json(vec![
+                                br#"{"x": 1}"#.to_vec(),
+                                br#"{"x": 2}"#.to_vec(),
+                            ]),
+                        ),
+                    ],
+                },
+            )
+            .unwrap();
+        }
+        {
+            let col = handle.read();
+            let p = col.persistent().unwrap();
+            assert!(p.active.json_normalized());
+            let active_chunks: Vec<_> = col
+                .chunks
+                .values()
+                .filter(|c| c.source == p.active.source)
+                .collect();
+            assert_eq!(active_chunks.len(), p.active.read_batches().len());
+            for (chunk, batch) in active_chunks.iter().zip(p.active.read_batches()) {
+                assert!(Arc::ptr_eq(&chunk.data.decoded, batch));
+            }
+            assert_eq!(col.count(), 8);
+        }
+        // 公开的 PersistentCollection::append 写入未规范 JSON 后，json_normalized 必须粘性置 false。
+        let dir2 = root.path().join("raw_append");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut persistent = PersistentCollection::new(dir2).unwrap();
+        persistent
+            .append(
+                &schema,
+                &[1],
+                &[
+                    ColumnData::Int64(vec![1]),
+                    ColumnData::VarChar(vec!["a".into()]),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0, 0.0].into(),
+                    },
+                    ColumnData::Json(vec![br#"{"b":   1}"#.to_vec()]),
+                ],
+                None,
+            )
+            .unwrap();
+        assert!(!persistent.active.json_normalized());
+        db.close();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn shared_tail_merge_stays_aligned_after_concurrent_flush_appends_committed_chunks() {
+        use crate::{Compute, DataDir, Db};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            Db::new(
+                DataDir::open(root.path()).unwrap(),
+                Compute::for_host().unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let mut vec_f = FieldSchema::new("v", DataType::FloatVector);
+        vec_f.dim = Some(2);
+        db.create_collection(
+            "",
+            "c",
+            CollectionSchema {
+                fields: vec![pk, vec_f],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mk = |ids: &[i64]| InsertBatch {
+            num_rows: ids.len(),
+            columns: vec![
+                ("id".into(), InputValues::Int(ids.to_vec())),
+                (
+                    "v".into(),
+                    InputValues::FloatVector {
+                        dim: 2,
+                        values: ids.iter().flat_map(|&i| [i as f32, 1.0]).collect(),
+                    },
+                ),
+            ],
+        };
+        // 第 1 代数据
+        db.insert("", "c", mk(&[1, 2])).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let flusher = Arc::clone(&db);
+        let flush_thread = std::thread::spawn(move || {
+            crate::storage::runtime::pause_flush_before_commit_once(entered_tx, resume_rx);
+            flusher.flush_collection("", "c").unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 代 1 冻结且正在 flush 时，向代 2 写入第 1 批（2 行）。
+        db.insert("", "c", mk(&[3, 4])).unwrap();
+        // 放行代 1 flush 完成：已提交块被插入到 self.chunks 全局末尾，排在代 2 活跃块之后！
+        resume_tx.send(()).unwrap();
+        flush_thread.join().unwrap();
+        let handle = db.collection("", "c").unwrap();
+        {
+            let col = handle.read();
+            let last = col.chunks.last_key_value().unwrap().1;
+            assert_eq!(
+                last.generation, 0,
+                "committed chunk should be at global tail"
+            );
+        }
+        // 继续向代 2 写入 2 行触发尾合并：按 source 过滤仍命中共享（且覆盖已提交 id=1 与代 2 旧行 id=3）。
+        db.insert("", "c", mk(&[1, 3])).unwrap();
+        {
+            let col = handle.read();
+            let p = col.persistent().unwrap();
+            let active_chunks: Vec<_> = col
+                .chunks
+                .values()
+                .filter(|c| c.source == p.active.source)
+                .collect();
+            assert_eq!(active_chunks.len(), 1);
+            assert_eq!(p.active.read_batches().len(), 1);
+            assert!(Arc::ptr_eq(
+                &active_chunks[0].data.decoded,
+                &p.active.read_batches()[0]
+            ));
+            assert_eq!(col.count(), 4);
+            let result = col
+                .read_snapshot()
+                .query("", &["id".into()], Some(10), 0)
+                .unwrap();
+            assert_eq!(result.rows.pks.len(), 4);
+        }
+        db.flush_collection("", "c").unwrap();
+        assert_eq!(handle.read().count(), 4);
+
+        // 后台 compaction 同样会在 self.chunks 全局末尾追加已提交块：
+        // 当前已有 2 个已提交段，再写 1 段凑到 3 段（不足 4 段不触发合并），挂上 BeforeCommit 暂停后再写第 4 段
+        // 触发合并；合并暂停期间向当前活跃代写 2 行，放行 compaction 发布后再写 2 行触发尾合并，确认按 source 过滤仍命中共享。
+        db.insert("", "c", mk(&[10])).unwrap();
+        db.flush_collection("", "c").unwrap();
+        db.wait_for_maintenance("", "c", Duration::from_secs(10))
+            .unwrap();
+        let (c_entered_tx, c_entered_rx) = mpsc::channel();
+        let (c_resume_tx, c_resume_rx) = mpsc::channel();
+        db.pause_compaction_once(
+            crate::maintenance::CompactionPausePoint::BeforeCommit,
+            c_entered_tx,
+            c_resume_rx,
+        );
+        db.insert("", "c", mk(&[20])).unwrap();
+        db.flush_collection("", "c").unwrap();
+        c_entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // compaction 准备就绪待提交期间，向活跃代写 2 行。
+        db.insert("", "c", mk(&[100, 101])).unwrap();
+        // 放行 compaction 完成发布：合并出的已提交块排在活跃代块之后。
+        c_resume_tx.send(()).unwrap();
+        let report = db
+            .wait_for_maintenance("", "c", Duration::from_secs(10))
+            .unwrap();
+        assert!(report.last_input_rows > 0, "expected compaction to run");
+        {
+            let col = handle.read();
+            let last = col.chunks.last_key_value().unwrap().1;
+            assert_eq!(
+                last.generation, 0,
+                "compacted chunk should be at global tail"
+            );
+        }
+        // 继续向同一活跃代写 2 行触发尾合并：仍与 MemTable 共享同一 Arc<DecodedData>。
+        db.insert("", "c", mk(&[102, 100])).unwrap();
+        {
+            let col = handle.read();
+            let p = col.persistent().unwrap();
+            let active_chunks: Vec<_> = col
+                .chunks
+                .values()
+                .filter(|c| c.source == p.active.source)
+                .collect();
+            assert_eq!(active_chunks.len(), 1);
+            assert_eq!(p.active.read_batches().len(), 1);
+            assert!(Arc::ptr_eq(
+                &active_chunks[0].data.decoded,
+                &p.active.read_batches()[0]
+            ));
+            assert_eq!(col.count(), 9);
+        }
         db.close();
     }
 }
