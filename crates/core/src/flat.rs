@@ -158,6 +158,52 @@ fn tile_body(
     }
 }
 
+/// 单条查询对一段候选逐个打分，`out[r]` 是第 `r` 个候选的分数（0052 支柱 2.1，供 HNSW 束搜索与
+/// 建图热路径复用）。按 4 个候选一组复用查询向量，结果与逐个调用 [`Query::score`] 逐位相同
+/// （NaN 只保证仍是 NaN，见模块说明）：不启用 FMA，16 路累加、两两归约与尾部顺序完全一致。
+pub(crate) fn score_candidates(query: &Query<'_>, rows: &[Candidate<'_>], out: &mut [f32]) {
+    debug_assert_eq!(rows.len(), out.len());
+    match query.metric {
+        Metric::L2 => diff_sq_candidates(query, rows, out),
+        Metric::Ip | Metric::Cosine => product_candidates(query, rows, out),
+        Metric::Bm25 => unreachable!("{DENSE_ONLY}"),
+    }
+}
+
+/// [`score_candidates`] 的函数体：4 候选一组展开，尾部逐个完成。
+#[inline(always)]
+fn candidates_body(
+    query: &Query<'_>,
+    rows: &[Candidate<'_>],
+    out: &mut [f32],
+    lanes4: impl Fn(&[f32], &[&[f32]; BATCH]) -> [Lanes; BATCH],
+    lanes1: impl Fn(&[f32], &[f32]) -> Lanes,
+    op: fn(f32, f32) -> f32,
+) {
+    let q = query.vector;
+    let mut i = 0;
+    while i + BATCH <= rows.len() {
+        let bs = [
+            rows[i].vector,
+            rows[i + 1].vector,
+            rows[i + 2].vector,
+            rows[i + 3].vector,
+        ];
+        let lanes = lanes4(q, &bs);
+        for j in 0..BATCH {
+            let raw = finish(lanes[j], q, bs[j], op);
+            out[i + j] = query.to_score(raw, rows[i + j].norm);
+        }
+        i += BATCH;
+    }
+    while i < rows.len() {
+        let b = rows[i].vector;
+        let raw = finish(lanes1(q, b), q, b, op);
+        out[i] = query.to_score(raw, rows[i].norm);
+        i += 1;
+    }
+}
+
 /// 向量的范数，与 COSINE 打分中的点积同一算法。
 pub(crate) fn norm(v: &[f32]) -> f32 {
     finish(product_lanes(v, v), v, v, product).sqrt()
@@ -289,6 +335,43 @@ fn product_lanes_batch_body(qs: &[&[f32]; BATCH], b: &[f32]) -> [Lanes; BATCH] {
     [a0, a1, a2, a3]
 }
 
+// 1 查询 × 4 候选：复用查询向量，查询在左、候选在右，每路累加与原归约逐位一致。
+#[inline(always)]
+fn diff_sq_lanes_4_body(q: &[f32], bs: &[&[f32]; BATCH]) -> [Lanes; BATCH] {
+    let [b0, b1, b2, b3] = bs.map(|b| b.as_chunks::<LANES>().0);
+    let (mut a0, mut a1, mut a2, mut a3) = ([0.0; LANES], [0.0; LANES], [0.0; LANES], [0.0; LANES]);
+    for (k, x) in q.as_chunks::<LANES>().0.iter().enumerate() {
+        let (y0, y1, y2, y3) = (&b0[k], &b1[k], &b2[k], &b3[k]);
+        for i in 0..LANES {
+            let d0 = x[i] - y0[i];
+            let d1 = x[i] - y1[i];
+            let d2 = x[i] - y2[i];
+            let d3 = x[i] - y3[i];
+            a0[i] += d0 * d0;
+            a1[i] += d1 * d1;
+            a2[i] += d2 * d2;
+            a3[i] += d3 * d3;
+        }
+    }
+    [a0, a1, a2, a3]
+}
+
+#[inline(always)]
+fn product_lanes_4_body(q: &[f32], bs: &[&[f32]; BATCH]) -> [Lanes; BATCH] {
+    let [b0, b1, b2, b3] = bs.map(|b| b.as_chunks::<LANES>().0);
+    let (mut a0, mut a1, mut a2, mut a3) = ([0.0; LANES], [0.0; LANES], [0.0; LANES], [0.0; LANES]);
+    for (k, x) in q.as_chunks::<LANES>().0.iter().enumerate() {
+        let (y0, y1, y2, y3) = (&b0[k], &b1[k], &b2[k], &b3[k]);
+        for i in 0..LANES {
+            a0[i] += x[i] * y0[i];
+            a1[i] += x[i] * y1[i];
+            a2[i] += x[i] * y2[i];
+            a3[i] += x[i] * y3[i];
+        }
+    }
+    [a0, a1, a2, a3]
+}
+
 /// 以 AVX2 编译的累加函数副本，函数体与基线副本相同。只在 [`avx2::available`] 为真时调用。
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
@@ -349,6 +432,30 @@ mod avx2 {
             super::product,
         )
     }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn diff_sq_candidates(query: &Query<'_>, rows: &[Candidate<'_>], out: &mut [f32]) {
+        super::candidates_body(
+            query,
+            rows,
+            out,
+            super::diff_sq_lanes_4_body,
+            super::diff_sq_lanes_body,
+            super::diff_sq,
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn product_candidates(query: &Query<'_>, rows: &[Candidate<'_>], out: &mut [f32]) {
+        super::candidates_body(
+            query,
+            rows,
+            out,
+            super::product_lanes_4_body,
+            super::product_lanes_body,
+            super::product,
+        )
+    }
 }
 
 /// 按 CPU 选择累加函数的副本。`$avx2` 是 [`avx2`] 中同名的函数。
@@ -400,6 +507,46 @@ fn diff_sq_tile(queries: &[Query; BATCH], rows: &[Candidate], out: &mut [[f32; B
 #[inline(never)]
 fn product_tile(queries: &[Query; BATCH], rows: &[Candidate], out: &mut [[f32; BATCH]]) {
     dispatch!(product_tile, product_tile_portable, queries, rows, out)
+}
+
+#[inline(never)]
+fn diff_sq_lanes_4(q: &[f32], bs: &[&[f32]; BATCH]) -> [Lanes; BATCH] {
+    diff_sq_lanes_4_body(q, bs)
+}
+
+#[inline(never)]
+fn product_lanes_4(q: &[f32], bs: &[&[f32]; BATCH]) -> [Lanes; BATCH] {
+    product_lanes_4_body(q, bs)
+}
+
+fn diff_sq_candidates_portable(query: &Query<'_>, rows: &[Candidate<'_>], out: &mut [f32]) {
+    candidates_body(query, rows, out, diff_sq_lanes_4, diff_sq_lanes, diff_sq)
+}
+
+fn product_candidates_portable(query: &Query<'_>, rows: &[Candidate<'_>], out: &mut [f32]) {
+    candidates_body(query, rows, out, product_lanes_4, product_lanes, product)
+}
+
+#[inline(never)]
+fn diff_sq_candidates(query: &Query<'_>, rows: &[Candidate<'_>], out: &mut [f32]) {
+    dispatch!(
+        diff_sq_candidates,
+        diff_sq_candidates_portable,
+        query,
+        rows,
+        out
+    )
+}
+
+#[inline(never)]
+fn product_candidates(query: &Query<'_>, rows: &[Candidate<'_>], out: &mut [f32]) {
+    dispatch!(
+        product_candidates,
+        product_candidates_portable,
+        query,
+        rows,
+        out
+    )
 }
 
 #[cfg(test)]
@@ -466,6 +613,57 @@ mod tests {
                                 assert!(out[r][i].is_nan(), "{case}");
                             } else {
                                 assert_eq!(out[r][i].to_bits(), want.to_bits(), "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 0052 支柱 2.1：`score_candidates`（1 查询 × N 候选，覆盖 4 路主体与 0..3 尾部）
+    /// 与逐个调用 `Query::score` 逐位相同（NaN 只要求同为 NaN）。
+    #[test]
+    fn candidate_scores_match_single_scores() {
+        let mut x = 0x5c0e_ca11_u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        for dim in [1, 4, 15, 16, 17, 128, 257] {
+            let q_nonzero: Vec<f32> = (0..dim).map(|_| next()).collect();
+            let q_zero = vec![0.0f32; dim];
+            for len in [0, 1, 2, 3, 4, 5, 7, 8, 13, 64] {
+                let mut cs: Vec<Vec<f32>> = (0..len)
+                    .map(|_| (0..dim).map(|_| next()).collect())
+                    .collect();
+                if let Some(c) = cs.get_mut(1) {
+                    c[0] = f32::from_bits(0x7fc0_0123);
+                }
+                if let Some(c) = cs.get_mut(2) {
+                    c.fill(0.0);
+                }
+                let rows: Vec<Candidate> = cs
+                    .iter()
+                    .map(|c| Candidate {
+                        vector: c,
+                        norm: norm(c),
+                    })
+                    .collect();
+                for q in [&q_nonzero, &q_zero] {
+                    for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
+                        let query = Query::new(metric, q);
+                        let mut out = vec![f32::NAN; len];
+                        score_candidates(&query, &rows, &mut out);
+                        for (r, c) in cs.iter().enumerate() {
+                            let want = query.score(c, norm(c));
+                            let case = format!("dim={dim} len={len} {metric:?} row={r}");
+                            if want.is_nan() {
+                                assert!(out[r].is_nan(), "{case}");
+                            } else {
+                                assert_eq!(out[r].to_bits(), want.to_bits(), "{case}");
                             }
                         }
                     }
@@ -808,6 +1006,44 @@ mod tests {
                             } else {
                                 assert_eq!(g[i].to_bits(), w[i].to_bits(), "{case}");
                             }
+                        }
+                    }
+                    // 1 查询 × N 候选（5 行覆盖 4 路主体 + 1 行尾部）：AVX2 副本与 SSE2 基线逐位对照。
+                    let mut got_c = vec![0.0f32; rows.len()];
+                    let mut want_c = vec![0.0f32; rows.len()];
+                    // SAFETY: 用例开头已确认 CPU 支持 AVX2。
+                    unsafe {
+                        if metric == Metric::L2 {
+                            avx2::diff_sq_candidates(&queries[0], &rows, &mut got_c);
+                        } else {
+                            avx2::product_candidates(&queries[0], &rows, &mut got_c);
+                        }
+                    }
+                    if metric == Metric::L2 {
+                        candidates_body(
+                            &queries[0],
+                            &rows,
+                            &mut want_c,
+                            diff_sq_lanes_4_body,
+                            diff_sq_lanes_body,
+                            diff_sq,
+                        );
+                    } else {
+                        candidates_body(
+                            &queries[0],
+                            &rows,
+                            &mut want_c,
+                            product_lanes_4_body,
+                            product_lanes_body,
+                            product,
+                        );
+                    }
+                    for (r, (&g, &w)) in got_c.iter().zip(&want_c).enumerate() {
+                        let case = format!("{case} {metric:?} cand row={r}");
+                        if w.is_nan() {
+                            assert!(g.is_nan(), "{case}");
+                        } else {
+                            assert_eq!(g.to_bits(), w.to_bits(), "{case}");
                         }
                     }
                 }

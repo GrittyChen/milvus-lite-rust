@@ -47,7 +47,7 @@
 | 索引删除意图 | **Rust 私有** | collection 根的 `milvus-lite-rust.index-intent.json`，格式版本 1；记录删除可能开始而持久化未确认的状态。旧目录无标记无需迁移，3.x 保留最终标记、snapshot restore 不复制；格式、tmp、可信启动来源及人工恢复协议见 [0014](0014-index-definitions-and-filter-expressions.md#实施设计) |
 | 改名意图 | **Rust 私有** | 数据库根的 `milvus-lite-rust.rename-intent.json`，格式版本 1；记录目录改名开始而 `schema.json`、`aliases.json` 尚未随之改写的状态。旧目录无标记无需迁移，3.x 不认识也不删除；本实现重开时按精确名字把改名收尾到「改名前」或「改名后」，格式、判定与人工恢复协议见 [0023](0023-aliases-rename-truncate-databases.md#改名) |
 | 清空意图 | **Rust 私有** | collection 根的 `milvus-lite-rust.truncate-intent.json`，格式版本 1；保存旧 manifest、候选 manifest 与待删 snapshot / 文件清单，记录清空已提交而清理未完成的状态。旧目录无标记无需迁移，3.x 不认识也不删除；本实现重开时按 `manifest.json` 是否仍是候选把清空收尾到「未清空」或「已清空」，格式与人工恢复协议见 [0023](0023-aliases-rename-truncate-databases.md#清空) |
-| HNSW 图文件 | **Rust 私有缓存** | `indexes/<data_stem>.<field>.hnsw.mlrs`，格式版本 1（[0041](0041-hnsw.md)）：文件头记录度量、维度、构建参数、行数、段数据文件名、字节数与段内 `_seq` 的摘要，尾部为校验和；任何一项不符或版本不同都作废、从数据重建，不报错。随段删除，打开时清理孤儿与临时文件 `*.hnsw.mlrs.tmp-*`，不进 manifest 与 snapshot。3.x 跳过它（约束 5）。旧目录没有图文件，load 后在后台构建。删除意图与清空意图的文件清单自 0041 起可以列出 `.mlrs`：0.7.0rc1 及更早版本读到这样的标记会判为格式不符，只在 HNSW 字段的 DropIndex 或清空中断后又降级时出现，按 0014 / 0023 的人工恢复处理 |
+| HNSW 图文件 | **Rust 私有缓存** | `indexes/<data_stem>.<field>.hnsw.mlrs`，格式版本 2（[0041](0041-hnsw.md) 引入格式版本 1，[0052](0052-hnsw-and-partition-flush.md) 升级为紧凑 CSR 格式版本 2）：文件头记录度量、维度、构建参数、行数、段数据文件名、字节数与段内 `_seq` 的摘要，尾部为校验和；任何一项不符或版本不同都作废、从数据重建，不报错（新版遇 v1 或旧版遇 v2 均静默作废并重建）。随段删除，打开时清理孤儿与临时文件 `*.hnsw.mlrs.tmp-*`，不进 manifest 与 snapshot。3.x 跳过它（约束 5）。旧目录没有图文件，load 后在后台构建。删除意图与清空意图的文件清单自 0041 起可以列出 `.mlrs`：0.7.0rc1 及更早版本读到这样的标记会判为格式不符，只在 HNSW 字段的 DropIndex 或清空中断后又降级时出现，按 0014 / 0023 的人工恢复处理 |
 | Rust 独有的派生状态 | **否** | 只能放在 3.x 不会删除的位置（约束 5），并且必须能从数据文件重建 |
 
 ## 共享状态的语义约束

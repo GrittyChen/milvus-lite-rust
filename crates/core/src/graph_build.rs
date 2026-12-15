@@ -240,11 +240,13 @@ pub(crate) fn attach_file(
 }
 
 /// 建图期间只持有块与 collection，不持有 Db；发布时才短暂升级 Db 的弱引用。
+/// `did_build` 标记本次是否实际进入过 `build(...)`（已跳过、`attach_file` 命中或提前取消时为 false）。
 fn run_task(
     owner: &Weak<Db>,
     task: &GraphTask,
     stop: &AtomicBool,
     workers: &dyn Fn() -> usize,
+    did_build: &mut bool,
 ) -> Result<()> {
     let (Some(chunks), Some(collection)) = (task.upgrade(), task.collection.upgrade()) else {
         return Ok(());
@@ -261,6 +263,7 @@ fn run_task(
     if attach_file(&collection, task, &chunks) {
         return Ok(());
     }
+    *did_build = true;
     let Some(graph) = build(task, &chunks, stop, workers)? else {
         return Ok(());
     };
@@ -318,11 +321,10 @@ impl GraphBuilder {
         self.threads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 构建线程数为可用核数的 1/8，限制在 1 到 4（0041 第 3 步设计第 2 条）；多张图之间并行，每张图在段内再用
-    /// [`GraphBuilder::workers`] 条线程（第 6 步）。
+    /// 固定启动 1 条构建线程，每段独享全部段内线程预算 [`GraphBuilder::budget`]（0052 支柱 2.4，
+    /// 修订 0041 第 3 步设计第 2 条）：总墙钟与跨段并发持平，首段就绪快一倍且瞬时建图内存减半。
     pub(crate) fn start(self: &Arc<Self>, owner: Weak<Db>) -> Result<()> {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let count = (cores / 8).clamp(1, 4);
+        let count = 1;
         let mut threads = self.threads();
         for i in 0..count {
             let builder = Arc::clone(self);
@@ -454,8 +456,9 @@ impl GraphBuilder {
 
     fn run(&self, owner: &Weak<Db>) {
         while let Some(mut task) = self.next() {
+            let mut did_build = false;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_task(owner, &task, &self.stop, &|| self.workers())
+                run_task(owner, &task, &self.stop, &|| self.workers(), &mut did_build)
             }))
             .unwrap_or_else(|payload| {
                 Err(EngineError::Storage(format!(
@@ -463,6 +466,10 @@ impl GraphBuilder {
                     crate::error::panic_description(payload.as_ref())
                 )))
             });
+            if did_build && !self.stop.load(Ordering::Acquire) {
+                // 临时 BuilderGraph 与编码字节均已释放且不持任何引擎锁：归还建图期残留堆页（0052 支柱 2.4）。
+                crate::allocator::release_free_memory();
+            }
             let retry = match outcome {
                 Ok(()) | Err(EngineError::Closed) => None,
                 Err(_) if self.stop.load(Ordering::Acquire) || task.cancelled() => None,
