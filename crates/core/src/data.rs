@@ -300,6 +300,26 @@ impl ColumnData {
         out
     }
 
+    pub(crate) fn with_capacity(field: &FieldSchema, rows: usize) -> Self {
+        match field.data_type {
+            DataType::Bool => Self::Bool(Vec::with_capacity(rows)),
+            DataType::Int8 => Self::Int8(Vec::with_capacity(rows)),
+            DataType::Int16 => Self::Int16(Vec::with_capacity(rows)),
+            DataType::Int32 => Self::Int32(Vec::with_capacity(rows)),
+            DataType::Int64 | DataType::Timestamptz => Self::Int64(Vec::with_capacity(rows)),
+            DataType::Float => Self::Float(Vec::with_capacity(rows)),
+            DataType::Double => Self::Double(Vec::with_capacity(rows)),
+            DataType::VarChar | DataType::Geometry => Self::VarChar(Vec::with_capacity(rows)),
+            DataType::Json => Self::Json(Vec::with_capacity(rows)),
+            DataType::Array => Self::Array(ArrayData::with_capacity(field, rows)),
+            DataType::FloatVector => Self::FloatVector {
+                dim: field_dim(field),
+                values: FloatBuf::default(),
+            },
+            DataType::SparseFloatVector => Self::SparseFloatVector(SparseData::default()),
+        }
+    }
+
     pub(crate) fn empty(field: &FieldSchema) -> Self {
         match field.data_type {
             DataType::Bool => Self::Bool(Vec::new()),
@@ -340,6 +360,82 @@ impl ColumnData {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// 供 flush 直接构建提交块 `Piece`（非向量列）：空行按 `decode_column` 写入规范零值占位，
+    /// 非空 `Array` 行内空子元素同样规范零值填充；`canonicalize_json` 为真时对非空 JSON 行执行规范化（0051）。
+    pub(crate) fn push_row_canonical(
+        &mut self,
+        field: &FieldSchema,
+        src: &ColumnData,
+        row: usize,
+        canonicalize_json: bool,
+    ) -> std::result::Result<(), crate::storage::arrow_data::ArrowDataError> {
+        if src.is_null(row) {
+            if !matches!(self, Self::Nullable { .. }) {
+                let n = self.len();
+                let previous = std::mem::replace(self, Self::Bool(Vec::new()));
+                *self = Self::Nullable {
+                    values: Box::new(previous),
+                    validity: Validity::from_bools(&vec![true; n]),
+                };
+            }
+            let Self::Nullable { values, validity } = self else {
+                unreachable!("converted to Nullable above");
+            };
+            match values.as_mut() {
+                Self::Array(dst) => dst.push_empty_row(),
+                Self::Bool(d) => d.push(false),
+                Self::Int8(d) => d.push(0),
+                Self::Int16(d) => d.push(0),
+                Self::Int32(d) => d.push(0),
+                Self::Int64(d) => d.push(0),
+                Self::Float(d) => d.push(0.0),
+                Self::Double(d) => d.push(0.0),
+                Self::VarChar(d) => d.push(String::new()),
+                Self::Json(d) => d.push(b"null".to_vec()),
+                Self::SparseFloatVector(d) => d.push(&[]),
+                Self::FloatVector { .. } | Self::Nullable { .. } => {
+                    unreachable!(
+                        "non-vector canonical push excludes dense vector and nested nullable"
+                    )
+                }
+            }
+            validity.0.push(false);
+            return Ok(());
+        }
+        let dst = match self {
+            Self::Nullable { values, validity } => {
+                validity.0.push(true);
+                values.as_mut()
+            }
+            other => other,
+        };
+        let src = src.values();
+        match (dst, src) {
+            (Self::Array(dst), Self::Array(source)) => dst.push_row_canonical(source, row)?,
+            (Self::Bool(d), Self::Bool(s)) => d.push(s[row]),
+            (Self::Int8(d), Self::Int8(s)) => d.push(s[row]),
+            (Self::Int16(d), Self::Int16(s)) => d.push(s[row]),
+            (Self::Int32(d), Self::Int32(s)) => d.push(s[row]),
+            (Self::Int64(d), Self::Int64(s)) => d.push(s[row]),
+            (Self::Float(d), Self::Float(s)) => d.push(s[row]),
+            (Self::Double(d), Self::Double(s)) => d.push(s[row]),
+            (Self::VarChar(d), Self::VarChar(s)) => d.push(s[row].clone()),
+            (Self::Json(d), Self::Json(s)) => {
+                if canonicalize_json {
+                    d.push(crate::storage::arrow_data::canonicalize_json_bytes(
+                        &field.name,
+                        &s[row],
+                    )?);
+                } else {
+                    d.push(s[row].clone());
+                }
+            }
+            (Self::SparseFloatVector(d), Self::SparseFloatVector(s)) => d.push(s.row(row)),
+            _ => unreachable!("non-vector canonical push received mismatched or vector column"),
+        }
+        Ok(())
     }
 
     /// 把 `src` 的第 `row` 行追加到本列。两列来自同一 schema 字段，变体必然相同。

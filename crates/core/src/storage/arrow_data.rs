@@ -227,21 +227,101 @@ fn partition_labels(batch: &RecordBatch, column: usize) -> Result<PartitionLabel
     })
 }
 
+fn canonicalize_json_string(name: &str, raw: &[u8]) -> Result<String, ArrowDataError> {
+    let value = crate::json_text::value(raw).map_err(|source| ArrowDataError::JsonText {
+        name: name.to_owned(),
+        source,
+    })?;
+    check_finite_json_numbers(name, &value)?;
+    Ok(pyjson::dumps_unicode(&value))
+}
+
 fn json_strings(name: &str, values: &[Vec<u8>]) -> Result<Vec<String>, ArrowDataError> {
     #[cfg(test)]
     JSON_ENCODED_VALUES.with(|count| count.set(count.get() + values.len()));
     values
         .iter()
-        .map(|raw| {
-            let value =
-                crate::json_text::value(raw).map_err(|source| ArrowDataError::JsonText {
-                    name: name.to_owned(),
-                    source,
-                })?;
-            check_finite_json_numbers(name, &value)?;
-            Ok(pyjson::dumps_unicode(&value))
-        })
+        .map(|raw| canonicalize_json_string(name, raw))
         .collect()
+}
+
+/// 零整批分配的 JSON 语法与非有限浮点预检（用于 `!json_normalized` 的 flush 前置校验，含掩码行，0051）。
+pub(crate) fn validate_json_bytes(name: &str, raw: &[u8]) -> Result<(), ArrowDataError> {
+    let value = crate::json_text::value(raw).map_err(|source| ArrowDataError::JsonText {
+        name: name.to_owned(),
+        source,
+    })?;
+    check_finite_json_numbers(name, &value)
+}
+
+/// 单行 JSON 文本规范化（用于 `!json_normalized` 的 flush 直接构造 `Piece`，与 Parquet 写出逐字节一致，0051）。
+pub(crate) fn canonicalize_json_bytes(name: &str, raw: &[u8]) -> Result<Vec<u8>, ArrowDataError> {
+    canonicalize_json_string(name, raw).map(String::into_bytes)
+}
+
+/// 与 `serde_json` 默认 128 层容器递归上限对齐（允许 127 层容器，第 128 层拒绝）。
+const MAX_META_CONTAINER_DEPTH: usize = 127;
+
+/// 无整批分配地递归校验 `$meta` 对象：拒绝溢出为非有限的浮点，并守住 `serde_json` 128 层容器递归上限（0051）。
+pub(crate) fn validate_meta_map(map: &Map<String, Value>) -> Result<(), ArrowDataError> {
+    // 顶层 `$meta` 对象自身占 1 层容器。
+    for value in map.values() {
+        validate_meta_value(value, 1)?;
+    }
+    Ok(())
+}
+
+fn validate_meta_value(value: &Value, depth: usize) -> Result<(), ArrowDataError> {
+    match value {
+        Value::Number(number) => {
+            let raw = number.to_string();
+            if pyjson::json_float_text(&raw).is_some_and(|v| !v.is_finite()) {
+                return Err(ArrowDataError::InvalidMeta(format!(
+                    "non-finite number {raw}"
+                )));
+            }
+        }
+        Value::Array(values) => {
+            let next = depth + 1;
+            if next > MAX_META_CONTAINER_DEPTH {
+                return Err(ArrowDataError::InvalidMeta(
+                    "recursion limit exceeded".into(),
+                ));
+            }
+            for item in values {
+                validate_meta_value(item, next)?;
+            }
+        }
+        Value::Object(map) => {
+            let next = depth + 1;
+            if next > MAX_META_CONTAINER_DEPTH {
+                return Err(ArrowDataError::InvalidMeta(
+                    "recursion limit exceeded".into(),
+                ));
+            }
+            for item in map.values() {
+                validate_meta_value(item, next)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 单行 `$meta` 规范化，与 `data_batch`（`pyjson::dumps`）→ `decode_batch`（`json_text::value_str`）逐位等价（0051）。
+pub(crate) fn canonicalize_meta_map(
+    map: &Map<String, Value>,
+) -> Result<Map<String, Value>, ArrowDataError> {
+    if map.is_empty() {
+        return Ok(Map::new());
+    }
+    let text = pyjson::dumps_map(map);
+    let value: Value = crate::json_text::value_str(&text)
+        .map_err(|source| ArrowDataError::InvalidMeta(source.to_string()))?;
+    match value {
+        Value::Object(canonical) => Ok(canonical),
+        _ => Err(ArrowDataError::InvalidMeta("meta is not an object".into())),
+    }
 }
 
 #[cfg(test)]
@@ -278,12 +358,12 @@ impl NormalizedDecoded {
     }
 }
 
-impl NormalizedColumns<'_> {
+impl<'a> NormalizedColumns<'a> {
     pub(crate) fn columns(&self) -> &[ColumnData] {
         &self.columns
     }
 
-    pub(crate) fn schema(&self) -> &CollectionSchema {
+    pub(crate) fn schema(&self) -> &'a CollectionSchema {
         self.schema
     }
 
@@ -671,6 +751,28 @@ pub fn data_batch(
     )
 }
 
+/// 供 `MemTable` 流式写 Parquet 使用：仅当本代所有写入均来自 `NormalizedDecoded` 时走 `Normalized`（0051）。
+pub(crate) fn data_batch_for_flush(
+    schema: &CollectionSchema,
+    seqs: &[u64],
+    columns: &[ColumnData],
+    meta: Option<&[Map<String, Value>]>,
+    json_normalized: bool,
+) -> Result<RecordBatch, ArrowDataError> {
+    build_batch(
+        schema,
+        seqs,
+        None,
+        columns,
+        meta,
+        if json_normalized {
+            JsonEncoding::Normalized
+        } else {
+            JsonEncoding::Canonicalize
+        },
+    )
+}
+
 pub fn wal_data_batch(
     schema: &CollectionSchema,
     seqs: &[u64],
@@ -794,10 +896,7 @@ fn build_batch(
                 expected: n,
             });
         }
-        let json: Vec<String> = values
-            .iter()
-            .map(|map| pyjson::dumps(&Value::Object(map.clone())))
-            .collect();
+        let json: Vec<String> = values.iter().map(pyjson::dumps_map).collect();
         arrays.push(Arc::new(StringArray::from(json)));
     }
     let arrow_schema = if partition.is_some() {

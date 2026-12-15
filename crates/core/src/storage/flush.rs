@@ -148,10 +148,35 @@ pub(crate) fn flush_generation_with_inherited_sync(
     )
 }
 
+/// 流式写 Parquet 的固定单片行数，与受 `filter-parallel-test` 影响的 `CHUNK_ROWS` 解耦（0051）。
+/// 恒为 `parquet_file::WRITE_SLICE_ROWS`（4096）的整数倍，保证流式写出的 Parquet 文件与整批 `write_new` 逐字节一致。
+pub(crate) const FLUSH_WRITE_ROWS: usize = 2 * parquet_file::WRITE_SLICE_ROWS;
+const _: () = assert!(FLUSH_WRITE_ROWS.is_multiple_of(parquet_file::WRITE_SLICE_ROWS));
+
 pub(crate) struct PartitionFlush<'a> {
     pub name: &'a str,
     pub data: Option<&'a RecordBatch>,
     pub delta: Option<&'a RecordBatch>,
+}
+
+pub(crate) struct FlushSpec<'a> {
+    pub collection_dir: &'a Path,
+    pub old_manifest: &'a Manifest,
+    pub generation: u64,
+    pub frozen_max_seq: u64,
+    pub sync_inherited_files: bool,
+}
+
+pub(crate) struct StreamedPartition<'a> {
+    pub id: u32,
+    pub name: &'a str,
+    pub data_range: Option<(u64, u64)>,
+    pub delta_range: Option<(u64, u64)>,
+}
+
+pub(crate) enum StreamedFlushOutcome<T> {
+    Committed { manifest: Manifest, built: T },
+    AfterReplace { error: FlushError, built: T },
 }
 
 pub(crate) fn flush_partitions_generation(
@@ -162,7 +187,73 @@ pub(crate) fn flush_partitions_generation(
     plans: &[PartitionFlush<'_>],
     sync_inherited_files: bool,
 ) -> Result<Manifest, FlushError> {
+    let mut streamed = Vec::with_capacity(plans.len());
+    for (index, plan) in plans.iter().enumerate() {
+        let data_range = plan
+            .data
+            .filter(|batch| batch.num_rows() > 0)
+            .map(|batch| seq_range(batch, "_seq"))
+            .transpose()?;
+        let delta_range = plan
+            .delta
+            .filter(|batch| batch.num_rows() > 0)
+            .map(|batch| seq_range(batch, "_seq"))
+            .transpose()?;
+        let id = u32::try_from(index)
+            .map_err(|_| FlushError::before(collection_dir, "too many flush partitions"))?;
+        streamed.push(StreamedPartition {
+            id,
+            name: plan.name,
+            data_range,
+            delta_range,
+        });
+    }
+    let spec = FlushSpec {
+        collection_dir,
+        old_manifest,
+        generation,
+        frozen_max_seq,
+        sync_inherited_files,
+    };
+    match flush_partitions_streamed(
+        &spec,
+        &streamed,
+        |id, path| {
+            let batch = plans[id as usize]
+                .data
+                .ok_or_else(|| "flush data batch missing".to_owned())?;
+            parquet_file::write_new(path, batch).map_err(|error| error.to_string())
+        },
+        |id, path| {
+            let batch = plans[id as usize]
+                .delta
+                .ok_or_else(|| "flush delta batch missing".to_owned())?;
+            parquet_file::write_new(path, batch).map_err(|error| error.to_string())
+        },
+        || Ok(()),
+    )? {
+        StreamedFlushOutcome::Committed { manifest, .. } => Ok(manifest),
+        StreamedFlushOutcome::AfterReplace { error, .. } => Err(error),
+    }
+}
+
+/// 错峰流式提交原语（0051）：
+/// 1. 阶段 B1 逐分区流式写出 Parquet 并立即释放 `ArrowWriter`；
+/// 2. 阶段 B2 在 `commit_manifest` 原子提交点之前调用 `build_pieces` 并存入 `catch_unwind` 外侧的 `built`；
+/// 3. 阶段 B3 提交 manifest 并清理 WAL；即使发生 `AfterReplace` 错误或 panic，也完整交回 `built` 供上层发布。
+pub(crate) fn flush_partitions_streamed<T>(
+    spec: &FlushSpec<'_>,
+    plans: &[StreamedPartition<'_>],
+    mut write_data: impl FnMut(u32, &Path) -> Result<(), String>,
+    mut write_delta: impl FnMut(u32, &Path) -> Result<(), String>,
+    build_pieces: impl FnOnce() -> Result<T, String>,
+) -> Result<StreamedFlushOutcome<T>, FlushError> {
+    let collection_dir = spec.collection_dir;
+    let old_manifest = spec.old_manifest;
+    let generation = spec.generation;
+    let frozen_max_seq = spec.frozen_max_seq;
     let mut committed = None;
+    let mut built: Option<T> = None;
     let mut cleanup_started = false;
     // 锁外任何一步 unwind 都必须按实际提交点分类，日志或第三方写入器也不能绕过发布。
     let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -171,7 +262,6 @@ pub(crate) fn flush_partitions_generation(
         let next_wal = generation
             .checked_add(1)
             .ok_or_else(|| FlushError::before(collection_dir, "WAL number space exhausted"))?;
-        let mut ranges = Vec::new();
         for plan in plans {
             if !super::partition_paths::valid_name(plan.name)
                 || !old_manifest.partitions.contains_key(plan.name)
@@ -181,29 +271,22 @@ pub(crate) fn flush_partitions_generation(
                     "flush partition is not registered",
                 ));
             }
-            let data_range = plan
-                .data
-                .filter(|batch| batch.num_rows() > 0)
-                .map(|batch| seq_range(batch, "_seq"))
-                .transpose()?;
-            let delta_range = plan
-                .delta
-                .filter(|batch| batch.num_rows() > 0)
-                .map(|batch| seq_range(batch, "_seq"))
-                .transpose()?;
-            if data_range.is_some_and(|(_, max)| max > frozen_max_seq)
-                || delta_range.is_some_and(|(_, max)| max > frozen_max_seq)
+            if plan
+                .data_range
+                .is_some_and(|(min, max)| min > max || max > frozen_max_seq)
+                || plan
+                    .delta_range
+                    .is_some_and(|(min, max)| min > max || max > frozen_max_seq)
             {
                 return Err(FlushError::before(
                     collection_dir,
                     "frozen max_seq is below a row written by this generation",
                 ));
             }
-            ranges.push((data_range, delta_range));
         }
-        if ranges
+        if plans
             .iter()
-            .any(|(data, delta)| data.is_some() || delta.is_some())
+            .any(|plan| plan.data_range.is_some() || plan.delta_range.is_some())
             && collect_wal(&collection_dir.join("wal"), generation)
                 .map_err(|error| FlushError::before(collection_dir, error))?
                 .is_empty()
@@ -218,11 +301,11 @@ pub(crate) fn flush_partitions_generation(
         let names: Vec<_> = plans.iter().map(|plan| plan.name).collect();
         super::partition_paths::prepare_flush(collection_dir, old_manifest, &pinned, &names)
             .map_err(|error| FlushError::before(collection_dir, error))?;
-        if sync_inherited_files {
+        if spec.sync_inherited_files {
             sync_inherited(collection_dir, old_manifest)?;
         }
         let mut candidate = old_manifest.clone();
-        for (plan, (data_range, delta_range)) in plans.iter().zip(ranges) {
+        for plan in plans {
             let partition = collection_dir.join("partitions").join(plan.name);
             let data_dir = partition.join("data");
             let delta_dir = partition.join("delta");
@@ -230,7 +313,7 @@ pub(crate) fn flush_partitions_generation(
                 .partitions
                 .get_mut(plan.name)
                 .ok_or_else(|| FlushError::before(collection_dir, "flush partition missing"))?;
-            if let (Some(batch), Some((min, max))) = (plan.data, data_range) {
+            if let Some((min, max)) = plan.data_range {
                 let name = output_name(
                     &data_dir,
                     "data",
@@ -241,11 +324,10 @@ pub(crate) fn flush_partitions_generation(
                     plan.name,
                 )?;
                 let path = data_dir.join(&name);
-                parquet_file::write_new(&path, batch)
-                    .map_err(|error| FlushError::before(&path, error))?;
+                write_data(plan.id, &path).map_err(|error| FlushError::before(&path, error))?;
                 files.data_files.push(format!("data/{name}"));
             }
-            if let (Some(batch), Some((min, max))) = (plan.delta, delta_range) {
+            if let Some((min, max)) = plan.delta_range {
                 let name = output_name(
                     &delta_dir,
                     "delta",
@@ -256,14 +338,15 @@ pub(crate) fn flush_partitions_generation(
                     plan.name,
                 )?;
                 let path = delta_dir.join(&name);
-                parquet_file::write_new(&path, batch)
-                    .map_err(|error| FlushError::before(&path, error))?;
+                write_delta(plan.id, &path).map_err(|error| FlushError::before(&path, error))?;
                 files.delta_files.push(format!("delta/{name}"));
             }
             fs_commit::sync_dir(&data_dir).map_err(|error| FlushError::before(&data_dir, error))?;
             fs_commit::sync_dir(&delta_dir)
                 .map_err(|error| FlushError::before(&delta_dir, error))?;
         }
+        // 所有 Parquet 写入器已释放；在原子提交点之前构建读块，OOM 等失败仍可无损重试。
+        built = Some(build_pieces().map_err(|error| FlushError::before(collection_dir, error))?);
         candidate.current_seq = old_manifest.current_seq.max(frozen_max_seq);
         candidate.active_wal_number = Some(next_wal);
         candidate.version = candidate.version.checked_add(1).ok_or_else(|| {
@@ -299,19 +382,43 @@ pub(crate) fn flush_partitions_generation(
         }
         Ok(candidate)
     }));
-    attempted.unwrap_or_else(|payload| {
-        let reason = format!(
-            "flush worker panicked: {}",
-            crate::error::panic_description(payload.as_ref())
-        );
-        Err(match committed {
-            None => FlushError::before(collection_dir, reason),
-            Some(manifest) if cleanup_started => {
-                FlushError::cleanup(collection_dir, reason, manifest)
+    match attempted {
+        Ok(Ok(manifest)) => match built {
+            Some(built) => Ok(StreamedFlushOutcome::Committed { manifest, built }),
+            None => Err(FlushError::after(
+                collection_dir,
+                "flush pieces missing after commit",
+                manifest,
+            )),
+        },
+        Ok(Err(error)) if error.phase == CommitPhase::AfterReplace => match built {
+            Some(built) => Ok(StreamedFlushOutcome::AfterReplace { error, built }),
+            None => Err(error),
+        },
+        Ok(Err(error)) => Err(error),
+        Err(payload) => {
+            let reason = format!(
+                "flush worker panicked: {}",
+                crate::error::panic_description(payload.as_ref())
+            );
+            match (committed, built) {
+                (None, _) => Err(FlushError::before(collection_dir, reason)),
+                (Some(manifest), Some(built)) => {
+                    let error = if cleanup_started {
+                        FlushError::cleanup(collection_dir, reason, manifest)
+                    } else {
+                        FlushError::after(collection_dir, reason, manifest)
+                    };
+                    Ok(StreamedFlushOutcome::AfterReplace { error, built })
+                }
+                (Some(manifest), None) => Err(if cleanup_started {
+                    FlushError::cleanup(collection_dir, reason, manifest)
+                } else {
+                    FlushError::after(collection_dir, reason, manifest)
+                }),
             }
-            Some(manifest) => FlushError::after(collection_dir, reason, manifest),
-        })
-    })
+        }
+    }
 }
 
 pub(crate) fn output_name(

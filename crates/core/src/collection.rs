@@ -3240,6 +3240,7 @@ impl Piece {
 /// 对批按 [`CHUNK_ROWS`] 取零复制切片，逐片解码；解码本来就复制一次，峰值与整批解码相同。
 /// 各片的向量写进同一个源缓冲区，范数在整源上一次算出（0047「同源向量连续存放」）。
 /// 空批也产生一片，交给发布校验拒绝，而不是静默当作没有数据。
+#[cfg(test)]
 pub(crate) fn decode_pieces(
     schema: &CollectionSchema,
     batch: &arrow_array::RecordBatch,
@@ -3247,6 +3248,7 @@ pub(crate) fn decode_pieces(
     decode_slices(schema, batch, CHUNK_ROWS)
 }
 
+#[cfg(test)]
 fn decode_slices(
     schema: &CollectionSchema,
     batch: &arrow_array::RecordBatch,
@@ -12197,13 +12199,18 @@ mod tests {
         let mut vec_f = FieldSchema::new("v", DataType::FloatVector);
         vec_f.dim = Some(2);
         let schema = CollectionSchema {
-            fields: vec![pk, vec_f, FieldSchema::new("tag", DataType::VarChar)],
+            fields: vec![
+                pk,
+                vec_f,
+                FieldSchema::new("tag", DataType::VarChar),
+                FieldSchema::new("j", DataType::Json),
+            ],
             enable_dynamic_field: true,
             ..Default::default()
         };
         db.create_collection("", "c", schema).unwrap();
         let handle = db.collection("", "c").unwrap();
-        let make_batch = |ids: &[i64]| InsertBatch {
+        let make_batch = |ids: &[i64], tags: &[&str], json_vals: &[&[u8]], ver: i64| InsertBatch {
             num_rows: ids.len(),
             columns: vec![
                 ("id".into(), InputValues::Int(ids.to_vec())),
@@ -12211,16 +12218,20 @@ mod tests {
                     "v".into(),
                     InputValues::FloatVector {
                         dim: 2,
-                        values: ids.iter().flat_map(|&i| [i as f32, 0.0]).collect(),
+                        values: ids.iter().flat_map(|&i| [i as f32, ver as f32]).collect(),
                     },
                 ),
                 (
                     "tag".into(),
-                    InputValues::Str(ids.iter().map(|i| format!("t{i}")).collect()),
+                    InputValues::Str(tags.iter().map(|s| (*s).to_owned()).collect()),
+                ),
+                (
+                    "j".into(),
+                    InputValues::Json(json_vals.iter().map(|b| (*b).to_vec()).collect()),
                 ),
                 (
                     "dyn_k".into(),
-                    InputValues::Int(ids.iter().map(|i| i * 10).collect()),
+                    InputValues::Int(ids.iter().map(|i| i * 100 + ver).collect()),
                 ),
             ],
         };
@@ -12240,13 +12251,39 @@ mod tests {
         };
 
         // 触发 2 + 2 -> 4，再 4 + 4 -> 8，以及 2 + 2 + 4 级联尾合并。
-        db.insert("", "c", make_batch(&[1, 2])).unwrap();
+        db.insert(
+            "",
+            "c",
+            make_batch(
+                &[1, 2],
+                &["t1_v1", "t2_v1"],
+                &[br#"{"a": 1}"#, br#"{"a": 2}"#],
+                1,
+            ),
+        )
+        .unwrap();
         let w1 = {
             let col = handle.read();
             assert_shared(&col);
+            // 预热 JsonSafeCache（旧块仅含安全 JSON），后续尾合并写入含大整数 JSON 须重置缓存（0050）。
+            let pre = col
+                .read_snapshot()
+                .query("j[\"a\"] == 1", &["id".into()], Some(10), 0)
+                .unwrap();
+            assert_eq!(pre.rows.pks, vec![Pk::Int64(1)]);
             Arc::downgrade(&col.persistent().unwrap().active.read_batches()[0])
         };
-        db.insert("", "c", make_batch(&[3, 4])).unwrap();
+        db.insert(
+            "",
+            "c",
+            make_batch(
+                &[3, 4],
+                &["t3_v2", "t4_v2"],
+                &[br#"{"a": 1, "big": 9007199254740993}"#, br#"{"a": 4}"#],
+                2,
+            ),
+        )
+        .unwrap();
         let w2 = {
             let col = handle.read();
             assert_shared(&col);
@@ -12254,10 +12291,36 @@ mod tests {
                 w1.upgrade().is_none(),
                 "merged old decoded batch must be dropped immediately"
             );
+            // 验证共享尾合并后 JsonSafeCache 正确失效，能按大整数精确语义命中 id=3。
+            let after_merge = col
+                .read_snapshot()
+                .query(
+                    "j[\"big\"] == 9007199254740993",
+                    &["id".into()],
+                    Some(10),
+                    0,
+                )
+                .unwrap();
+            assert_eq!(after_merge.rows.pks, vec![Pk::Int64(3)]);
             Arc::downgrade(&col.persistent().unwrap().active.read_batches()[0])
         };
-        // 混合覆盖：同批既覆盖 left_id 原有旧行 (id=2)，又含同批重复主键 (id=5 出现两次)，同时触发 4 + 4 合并。
-        db.insert("", "c", make_batch(&[2, 5, 6, 5])).unwrap();
+        // 混合覆盖：同批既覆盖 left_id 原有旧行 (id=2)，又含同批重复主键 (id=5 出现两次且值不同)，同时触发 4 + 4 合并。
+        db.insert(
+            "",
+            "c",
+            make_batch(
+                &[2, 5, 6, 5],
+                &["t2_v3", "t5_first_loser", "t6_v3", "t5_second_winner"],
+                &[
+                    br#"{"a": 20}"#,
+                    br#"{"a": 50}"#,
+                    br#"{"a": 60}"#,
+                    br#"{"a": 55}"#,
+                ],
+                3,
+            ),
+        )
+        .unwrap();
         {
             let col = handle.read();
             assert_shared(&col);
@@ -12285,10 +12348,46 @@ mod tests {
                     Pk::Int64(6),
                 ]
             );
+            let tag_col = result
+                .rows
+                .fields
+                .iter()
+                .find(|(name, _)| name == "tag")
+                .unwrap();
+            assert_eq!(
+                tag_col.1,
+                ColumnData::VarChar(vec![
+                    "t1_v1".into(),
+                    "t2_v3".into(),
+                    "t3_v2".into(),
+                    "t4_v2".into(),
+                    "t5_second_winner".into(),
+                    "t6_v3".into(),
+                ])
+            );
+            let dyn_vals: Vec<i64> = result
+                .rows
+                .meta
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|m| m["dyn_k"].as_i64().unwrap())
+                .collect();
+            assert_eq!(dyn_vals, vec![101, 203, 302, 402, 503, 603]);
         }
         // 多级级联：当前为 8 行块；先写 2 行得 [8, 2]（8-2=6 > 2 不合并），再写 2 行触发 2+2->4 再 8+4->12
         // 一次性吞并全部 2 个已有尾块，同时覆盖右侧被吞并块 id=8 与 left_id 原有旧行 id=1。
-        db.insert("", "c", make_batch(&[7, 8])).unwrap();
+        db.insert(
+            "",
+            "c",
+            make_batch(
+                &[7, 8],
+                &["t7_v4", "t8_v4_loser"],
+                &[br#"{"a": 7}"#, br#"{"a": 8}"#],
+                4,
+            ),
+        )
+        .unwrap();
         let old_weaks: Vec<_> = {
             let col = handle.read();
             assert_shared(&col);
@@ -12301,7 +12400,17 @@ mod tests {
                 .map(Arc::downgrade)
                 .collect()
         };
-        db.insert("", "c", make_batch(&[8, 1])).unwrap();
+        db.insert(
+            "",
+            "c",
+            make_batch(
+                &[8, 1],
+                &["t8_v5_winner", "t1_v5_winner"],
+                &[br#"{"a": 85}"#, br#"{"a": 15}"#],
+                5,
+            ),
+        )
+        .unwrap();
         {
             let col = handle.read();
             assert_shared(&col);
@@ -12317,16 +12426,68 @@ mod tests {
                 .get(&[Pk::Int64(1), Pk::Int64(7), Pk::Int64(8)], &["tag".into()])
                 .unwrap();
             assert_eq!(got.rows.pks, vec![Pk::Int64(1), Pk::Int64(7), Pk::Int64(8)]);
+            let tag_col = got
+                .rows
+                .fields
+                .iter()
+                .find(|(name, _)| name == "tag")
+                .unwrap();
+            assert_eq!(
+                tag_col.1,
+                ColumnData::VarChar(vec![
+                    "t1_v5_winner".into(),
+                    "t7_v4".into(),
+                    "t8_v5_winner".into(),
+                ])
+            );
         }
-        db.flush_collection("", "c").unwrap();
-        assert_eq!(handle.read().count(), 8);
+        // 不 flush 直接关闭重开：验证未刷盘活跃 WAL 恢复后共享 Arc，且继续写入触发共享尾合并仍保持 Arc::ptr_eq。
         db.close();
+        let reopened_wal = Db::new(
+            DataDir::open(root.path()).unwrap(),
+            Compute::for_host().unwrap(),
+        )
+        .unwrap();
+        {
+            let h = reopened_wal.collection("", "c").unwrap();
+            let col = h.read();
+            assert_shared(&col);
+            assert_eq!(col.count(), 8);
+        }
+        // 原恢复块为 12 行，先写 6 行（12-6=6 <= 6）直接触发共享尾合并为 18 行，覆盖 id=7 并新增 9..=13。
+        reopened_wal
+            .insert(
+                "",
+                "c",
+                make_batch(
+                    &[7, 9, 10, 11, 12, 13],
+                    &["t7_v6", "t9_v6", "t10_v6", "t11_v6", "t12_v6", "t13_v6"],
+                    &[br#"{"a": 76}"#.as_slice(); 6],
+                    6,
+                ),
+            )
+            .unwrap();
+        {
+            let h = reopened_wal.collection("", "c").unwrap();
+            let col = h.read();
+            assert_shared(&col);
+            assert_eq!(col.persistent().unwrap().active.read_batches().len(), 1);
+            assert_eq!(col.count(), 13);
+            let got = col.get(&[Pk::Int64(7)], &["tag".into()]).unwrap();
+            assert_eq!(
+                got.rows.fields.iter().find(|(n, _)| n == "tag").unwrap().1,
+                ColumnData::VarChar(vec!["t7_v6".into()])
+            );
+        }
+        reopened_wal.flush_collection("", "c").unwrap();
+        assert_eq!(reopened_wal.collection("", "c").unwrap().read().count(), 13);
+        reopened_wal.close();
         let reopened = Db::new(
             DataDir::open(root.path()).unwrap(),
             Compute::for_host().unwrap(),
         )
         .unwrap();
-        assert_eq!(reopened.collection("", "c").unwrap().read().count(), 8);
+        assert_eq!(reopened.collection("", "c").unwrap().read().count(), 13);
         reopened.close();
     }
 
@@ -12352,20 +12513,32 @@ mod tests {
         db.create_collection("", "pkc", schema.clone()).unwrap();
         let handle = db.collection("", "pkc").unwrap();
         for batch_i in 0..4_i64 {
-            let base = batch_i * 2;
+            let base = batch_i * 4;
+            // 单批写入跨越多个 partition key 桶，验证按桶预构并连续发布后仍与 MemTable 共享 Arc。
             db.insert(
                 "",
                 "pkc",
                 InsertBatch {
-                    num_rows: 2,
+                    num_rows: 4,
                     columns: vec![
-                        ("id".into(), InputValues::Int(vec![base + 1, base + 2])),
-                        ("k".into(), InputValues::Str(vec!["same".into(); 2])),
+                        (
+                            "id".into(),
+                            InputValues::Int(vec![base + 1, base + 2, base + 3, base + 4]),
+                        ),
+                        (
+                            "k".into(),
+                            InputValues::Str(vec![
+                                "bucket_alpha".into(),
+                                "bucket_beta".into(),
+                                "bucket_gamma".into(),
+                                "bucket_alpha".into(),
+                            ]),
+                        ),
                         (
                             "v".into(),
                             InputValues::FloatVector {
                                 dim: 2,
-                                values: vec![1.0, 0.0, 2.0, 0.0],
+                                values: vec![1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0],
                             },
                         ),
                         (
@@ -12373,6 +12546,8 @@ mod tests {
                             InputValues::Json(vec![
                                 br#"{"x": 1}"#.to_vec(),
                                 br#"{"x": 2}"#.to_vec(),
+                                br#"{"x": 3}"#.to_vec(),
+                                br#"{"x": 4}"#.to_vec(),
                             ]),
                         ),
                     ],
@@ -12393,8 +12568,10 @@ mod tests {
             for (chunk, batch) in active_chunks.iter().zip(p.active.read_batches()) {
                 assert!(Arc::ptr_eq(&chunk.data.decoded, batch));
             }
-            assert_eq!(col.count(), 8);
+            assert_eq!(col.count(), 16);
         }
+        db.flush_collection("", "pkc").unwrap();
+        assert_eq!(handle.read().count(), 16);
         // 公开的 PersistentCollection::append 写入未规范 JSON 后，json_normalized 必须粘性置 false。
         let dir2 = root.path().join("raw_append");
         std::fs::create_dir_all(&dir2).unwrap();

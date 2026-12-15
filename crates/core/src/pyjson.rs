@@ -14,6 +14,16 @@ pub fn dumps(value: &Value) -> String {
     out
 }
 
+/// `json.dumps(dict, sort_keys=True)`，避免为顶层对象按值克隆整个 `Map`（0051）。
+pub(crate) fn dumps_map(map: &serde_json::Map<String, Value>) -> String {
+    if map.is_empty() {
+        return "{}".to_owned();
+    }
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by_key(|(key, _)| *key);
+    dumps_object(entries.into_iter().map(|(k, v)| (k.as_str(), v)))
+}
+
 /// `json.dumps(value)`：`ensure_ascii=True`，保留键序。
 pub fn dumps_unsorted(value: &Value) -> String {
     let mut out = String::new();

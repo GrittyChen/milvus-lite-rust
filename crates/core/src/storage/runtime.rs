@@ -509,9 +509,9 @@ impl PersistentCollection {
         let batch = columns
             .wal_batch(&seqs, name, meta.as_deref())
             .map_err(err)?;
-        let schema = columns.schema().clone();
+        let schema = columns.schema();
         let decoded = columns.into_decoded(seqs, meta);
-        self.append_normalized_prepared_partition(&schema, batch, decoded, partition)
+        self.append_normalized_prepared_partition(schema, batch, decoded, partition)
     }
 
     /// 供已预构 WAL 批与 [`NormalizedDecoded`] 的分区键路径调用，返回与 `MemTable` 共享的活跃批（0051）。
@@ -594,7 +594,7 @@ impl PersistentCollection {
     }
 
     /// 非规范化写入入口（供 `append` / `append_partition` 使用）：将 `MemTable.json_normalized` 粘性置 `false`。
-    pub(crate) fn append_prepared_partition(
+    fn append_prepared_partition(
         &mut self,
         schema: &CollectionSchema,
         batch: arrow_array::RecordBatch,
@@ -1231,6 +1231,37 @@ impl PersistentCollection {
     }
 }
 
+fn write_data_streamed(
+    table: &FrozenMemTable,
+    schema: &CollectionSchema,
+    entries: &[crate::storage::memtable::PlannedRow],
+    path: &Path,
+) -> Result<(), String> {
+    let arrow_schema = Arc::new(arrow_data::data_schema(schema).map_err(err)?);
+    let mut writer =
+        crate::storage::parquet_file::SegmentWriter::create(path, arrow_schema).map_err(err)?;
+    for slice in entries.chunks(flush::FLUSH_WRITE_ROWS) {
+        let batch = table.encode_data_slice(schema, slice).map_err(err)?;
+        writer.write(&batch).map_err(err)?;
+    }
+    writer.finish().map_err(err)
+}
+
+fn write_delta_streamed(
+    schema: &CollectionSchema,
+    tombstones: &[(Pk, u64)],
+    path: &Path,
+) -> Result<(), String> {
+    let arrow_schema = Arc::new(arrow_data::delta_schema(schema).map_err(err)?);
+    let mut writer =
+        crate::storage::parquet_file::SegmentWriter::create(path, arrow_schema).map_err(err)?;
+    for slice in tombstones.chunks(flush::FLUSH_WRITE_ROWS) {
+        let batch = FrozenMemTable::encode_delta_slice(schema, slice).map_err(err)?;
+        writer.write(&batch).map_err(err)?;
+    }
+    writer.finish().map_err(err)
+}
+
 pub fn flush_one(
     dir: &Path,
     manifest: &Manifest,
@@ -1241,104 +1272,86 @@ pub fn flush_one(
     if generation.partitioned {
         return flush_one_partitioned(dir, manifest, generation, schema, sync_inherited_files);
     }
-    let (materialized, pieces) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(feature = "fault-injection")]
         if PREPARE_PANIC.with(|slot| slot.replace(false)) {
             panic!("injected flush preparation panic");
         }
-        let materialized = generation
+        let plan = generation
             .table
-            .materialize(schema)
-            .map_err(|error| FlushError {
-                path: dir.to_path_buf(),
-                phase: CommitPhase::BeforeReplace,
-                reason: error.to_string(),
-                committed_manifest: None,
-                cleanup_failed: false,
-            })?;
-        // 没有数据行的代（例如只有删除）没有数据批，也就没有块。
-        let pieces = match &materialized.data {
-            Some(batch) => {
-                crate::collection::decode_pieces(schema, batch).map_err(|error| FlushError {
-                    path: dir.to_path_buf(),
-                    phase: CommitPhase::BeforeReplace,
-                    reason: error.to_string(),
-                    committed_manifest: None,
-                    cleanup_failed: false,
-                })?
-            }
-            None => Vec::new(),
-        };
+            .plan(schema)
+            .map_err(|error| prepare_error(dir, error))?;
         // 钩子的诊断失败必须落在提交点之前，不能跳过已提交数据的锁内发布。
         #[cfg(feature = "fault-injection")]
         BEFORE_COMMIT_PAUSE.with(|slot| -> Result<(), FlushError> {
             if let Some((entered, resume)) = slot.borrow_mut().take() {
-                let error = |reason: String| FlushError {
-                    path: dir.to_path_buf(),
-                    phase: CommitPhase::BeforeReplace,
-                    reason,
-                    committed_manifest: None,
-                    cleanup_failed: false,
-                };
-                entered.send(()).map_err(|cause| error(cause.to_string()))?;
-                resume.recv().map_err(|cause| error(cause.to_string()))?;
+                entered
+                    .send(())
+                    .map_err(|cause| prepare_error(dir, cause))?;
+                resume.recv().map_err(|cause| prepare_error(dir, cause))?;
             }
             Ok(())
         })?;
         generation
             .sync_and_close_wal(dir)
-            .map_err(|reason| FlushError {
-                path: dir.join("wal"),
-                phase: CommitPhase::BeforeReplace,
-                reason,
-                committed_manifest: None,
-                cleanup_failed: false,
-            })?;
-        Ok::<_, FlushError>((materialized, pieces))
+            .map_err(|reason| prepare_error(&dir.join("wal"), reason))?;
+        Ok::<_, FlushError>(plan)
     }))
     .unwrap_or_else(|payload| {
-        Err(FlushError {
-            path: dir.to_path_buf(),
-            phase: CommitPhase::BeforeReplace,
-            reason: format!(
+        Err(prepare_error(
+            dir,
+            format!(
                 "flush preparation panicked: {}",
                 crate::error::panic_description(payload.as_ref())
             ),
-            committed_manifest: None,
-            cleanup_failed: false,
-        })
+        ))
     })?;
-    match flush::flush_generation_with_inherited_sync(
-        dir,
-        manifest,
-        generation.number,
-        generation.table.max_seq(),
-        materialized.data.as_ref(),
-        materialized.delta.as_ref(),
+    let streamed = [flush::StreamedPartition {
+        id: 0,
+        name: "_default",
+        data_range: plan.partition.data_range,
+        delta_range: plan.partition.delta_range,
+    }];
+    let spec = flush::FlushSpec {
+        collection_dir: dir,
+        old_manifest: manifest,
+        generation: generation.number,
+        frozen_max_seq: generation.table.max_seq(),
         sync_inherited_files,
-    ) {
-        Ok(manifest) => Ok(FlushOutcome {
+    };
+    match flush::flush_partitions_streamed(
+        &spec,
+        &streamed,
+        |_id, path| write_data_streamed(&generation.table, schema, &plan.partition.entries, path),
+        |_id, path| write_delta_streamed(schema, &plan.partition.tombstones, path),
+        || {
+            generation
+                .table
+                .build_pieces(schema, &plan.partition.entries)
+                .map_err(err)
+        },
+    )? {
+        flush::StreamedFlushOutcome::Committed {
+            manifest,
+            built: pieces,
+        } => Ok(FlushOutcome {
             partitioned: None,
             manifest,
-            mapping: materialized.mapping,
+            mapping: plan.mapping,
             pieces,
             post_commit_error: None,
         }),
-        Err(error) if error.phase == CommitPhase::AfterReplace => {
-            let manifest = error
-                .committed_manifest
-                .as_ref()
-                .ok_or_else(|| FlushError {
-                    path: dir.to_path_buf(),
-                    phase: CommitPhase::BeforeReplace,
-                    reason: "committed manifest missing from post-replace error".to_owned(),
-                    committed_manifest: None,
-                    cleanup_failed: false,
-                })?;
+        flush::StreamedFlushOutcome::AfterReplace {
+            error,
+            built: pieces,
+        } => {
+            let manifest = error.committed_manifest.ok_or_else(|| {
+                prepare_error(dir, "committed manifest missing from post-replace error")
+            })?;
             Ok(FlushOutcome {
                 partitioned: None,
-                manifest: (**manifest).clone(),
-                mapping: materialized.mapping,
+                manifest: *manifest,
+                mapping: plan.mapping,
                 pieces,
                 post_commit_error: Some(if error.cleanup_failed {
                     PostCommitError::WalCleanup(error.reason)
@@ -1347,7 +1360,6 @@ pub fn flush_one(
                 }),
             })
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -1368,24 +1380,16 @@ fn flush_one_partitioned(
     schema: &CollectionSchema,
     sync_inherited_files: bool,
 ) -> Result<FlushOutcome, FlushError> {
-    let (materialized, data) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(feature = "fault-injection")]
         if PREPARE_PANIC.with(|slot| slot.replace(false)) {
             panic!("injected flush preparation panic");
         }
         let known: Vec<_> = generation.partitions.iter().map(|(id, _)| *id).collect();
-        let materialized = generation
+        let plan = generation
             .table
-            .materialize_partitions(schema, &known)
+            .plan_partitions(schema, &known)
             .map_err(|error| prepare_error(dir, error))?;
-        let mut data = Vec::new();
-        for (&id, batch) in &materialized.batches {
-            if let Some(batch) = &batch.data {
-                let pieces = crate::collection::decode_pieces(schema, batch)
-                    .map_err(|error| prepare_error(dir, error))?;
-                data.push(FlushedPartition { id, pieces });
-            }
-        }
         #[cfg(feature = "fault-injection")]
         BEFORE_COMMIT_PAUSE.with(|slot| -> Result<(), FlushError> {
             if let Some((entered, resume)) = slot.borrow_mut().take() {
@@ -1399,7 +1403,7 @@ fn flush_one_partitioned(
         generation
             .sync_and_close_wal(dir)
             .map_err(|error| prepare_error(dir.join("wal").as_path(), error))?;
-        Ok::<_, FlushError>((materialized, data))
+        Ok::<_, FlushError>(plan)
     }))
     .unwrap_or_else(|panic| {
         Err(prepare_error(
@@ -1410,43 +1414,75 @@ fn flush_one_partitioned(
             ),
         ))
     })?;
-    let mut plans = Vec::new();
-    for (id, batch) in &materialized.batches {
+    let mut streamed = Vec::with_capacity(plan.partitions.len().max(1));
+    for (&id, part) in &plan.partitions {
         let name = generation
             .partitions
             .iter()
-            .find(|(part, _)| part == id)
+            .find(|(part_id, _)| *part_id == id)
             .map(|(_, name)| name.as_str())
             .ok_or_else(|| prepare_error(dir, "frozen partition name missing"))?;
-        plans.push(flush::PartitionFlush {
+        streamed.push(flush::StreamedPartition {
+            id,
             name,
-            data: batch.data.as_ref(),
-            delta: batch.delta.as_ref(),
+            data_range: part.data_range,
+            delta_range: part.delta_range,
         });
     }
-    if plans.is_empty() {
-        plans.push(flush::PartitionFlush {
+    if streamed.is_empty() {
+        streamed.push(flush::StreamedPartition {
+            id: 0,
             name: "_default",
-            data: None,
-            delta: None,
+            data_range: None,
+            delta_range: None,
         });
     }
-    let result = flush::flush_partitions_generation(
-        dir,
-        manifest,
-        generation.number,
-        generation.table.max_seq(),
-        &plans,
+    let spec = flush::FlushSpec {
+        collection_dir: dir,
+        old_manifest: manifest,
+        generation: generation.number,
+        frozen_max_seq: generation.table.max_seq(),
         sync_inherited_files,
-    );
-    let (manifest, post_commit_error) = match result {
-        Ok(manifest) => (manifest, None),
-        Err(error) if error.phase == CommitPhase::AfterReplace => {
+    };
+    let (manifest, data, post_commit_error) = match flush::flush_partitions_streamed(
+        &spec,
+        &streamed,
+        |id, path| {
+            let part = plan
+                .partitions
+                .get(&id)
+                .ok_or_else(|| "flush partition plan missing".to_owned())?;
+            write_data_streamed(&generation.table, schema, &part.entries, path)
+        },
+        |id, path| {
+            let part = plan
+                .partitions
+                .get(&id)
+                .ok_or_else(|| "flush partition plan missing".to_owned())?;
+            write_delta_streamed(schema, &part.tombstones, path)
+        },
+        || {
+            let mut data = Vec::new();
+            for (&id, part) in &plan.partitions {
+                if !part.entries.is_empty() {
+                    let pieces = generation
+                        .table
+                        .build_pieces(schema, &part.entries)
+                        .map_err(err)?;
+                    data.push(FlushedPartition { id, pieces });
+                }
+            }
+            Ok(data)
+        },
+    )? {
+        flush::StreamedFlushOutcome::Committed { manifest, built } => (manifest, built, None),
+        flush::StreamedFlushOutcome::AfterReplace { error, built } => {
             let manifest = error.committed_manifest.ok_or_else(|| {
                 prepare_error(dir, "committed manifest missing from post-replace error")
             })?;
             (
                 *manifest,
+                built,
                 Some(if error.cleanup_failed {
                     PostCommitError::WalCleanup(error.reason)
                 } else {
@@ -1454,12 +1490,11 @@ fn flush_one_partitioned(
                 }),
             )
         }
-        Err(error) => return Err(error),
     };
     Ok(FlushOutcome {
         manifest,
         partitioned: Some(PartitionFlushOutcome {
-            mapping: materialized.mapping,
+            mapping: plan.mapping,
             data,
         }),
         mapping: Vec::new(),
@@ -1727,5 +1762,555 @@ mod retained_wal_tests {
         }
         assert!(!HOLD_RETRY_WINDOW.with(|cell| cell.get()));
         assert!(persistent.throttled_failure().is_none());
+    }
+
+    #[test]
+    fn streamed_flush_after_replace_and_before_replace_faults_preserve_pieces_and_invariants() {
+        use crate::{
+            CollectionSchema, Compute, DataDir, DataType, Db, FieldSchema, InputValues, InsertBatch,
+        };
+
+        // 覆盖非分区与分区（partition_key）两种 flush 路径下的全部故障边界。
+        for partitioned in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let db = Db::new(
+                DataDir::open(root.path()).unwrap(),
+                Compute::for_host().unwrap(),
+            )
+            .unwrap();
+            let mut pk = FieldSchema::new("id", DataType::Int64);
+            pk.is_primary = true;
+            let mut vec_f = FieldSchema::new("v", DataType::FloatVector);
+            vec_f.dim = Some(2);
+            let mut fields = vec![pk, vec_f];
+            if partitioned {
+                let mut part_k = FieldSchema::new("pk_key", DataType::VarChar);
+                part_k.is_partition_key = true;
+                fields.push(part_k);
+            }
+            db.create_collection(
+                "",
+                "c",
+                CollectionSchema {
+                    fields,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mk = |ids: &[i64]| {
+                let mut cols = vec![
+                    ("id".into(), InputValues::Int(ids.to_vec())),
+                    (
+                        "v".into(),
+                        InputValues::FloatVector {
+                            dim: 2,
+                            values: ids.iter().flat_map(|&i| [i as f32, 1.0]).collect(),
+                        },
+                    ),
+                ];
+                if partitioned {
+                    cols.push((
+                        "pk_key".into(),
+                        InputValues::Str(ids.iter().map(|i| format!("k{}", i % 3)).collect()),
+                    ));
+                }
+                InsertBatch {
+                    num_rows: ids.len(),
+                    columns: cols,
+                }
+            };
+
+            // 1. PREPARE_PANIC -> BeforeReplace，集合不 poison，重试成功。
+            db.insert("", "c", mk(&[1, 2])).unwrap();
+            inject_flush_prepare_panic_once();
+            assert!(db.flush_collection("", "c").is_err());
+            assert!(
+                !db.collection("", "c")
+                    .unwrap()
+                    .read()
+                    .persistent()
+                    .unwrap()
+                    .poisoned()
+            );
+            db.flush_collection("", "c").unwrap();
+            assert_eq!(db.collection("", "c").unwrap().read().count(), 2);
+
+            // 2. BeforeReplace worker panic -> 可完整重试。
+            db.insert("", "c", mk(&[3, 4])).unwrap();
+            flush::inject_flush_worker_panic_once(CommitPhase::BeforeReplace);
+            assert!(db.flush_collection("", "c").is_err());
+            assert!(
+                !db.collection("", "c")
+                    .unwrap()
+                    .read()
+                    .persistent()
+                    .unwrap()
+                    .poisoned()
+            );
+            db.flush_collection("", "c").unwrap();
+            assert_eq!(db.collection("", "c").unwrap().read().count(), 4);
+
+            // 3. AfterReplace: manifest 目录同步失败（Durability），必须保留 pieces 发布且不 poison。
+            db.insert("", "c", mk(&[5, 6])).unwrap();
+            fs_commit::inject_manifest_dir_sync_failure_once();
+            assert!(db.flush_collection("", "c").is_err());
+            {
+                let h = db.collection("", "c").unwrap();
+                let col = h.read();
+                let p = col.persistent().unwrap();
+                assert!(!p.poisoned());
+                assert!(p.retry_manifest());
+                assert_eq!(col.count(), 6);
+            }
+            // 重试 recommit 恢复可写。
+            db.flush_collection("", "c").unwrap();
+            assert!(
+                !db.collection("", "c")
+                    .unwrap()
+                    .read()
+                    .persistent()
+                    .unwrap()
+                    .retry_manifest()
+            );
+
+            // 4. AfterReplace: flush worker panic，必须从外侧 built 交回完整 pieces 发布且不 poison。
+            db.insert("", "c", mk(&[7, 8])).unwrap();
+            flush::inject_flush_worker_panic_once(CommitPhase::AfterReplace);
+            assert!(db.flush_collection("", "c").is_err());
+            {
+                let h = db.collection("", "c").unwrap();
+                let col = h.read();
+                let p = col.persistent().unwrap();
+                assert!(!p.poisoned());
+                assert!(p.retry_manifest());
+                assert_eq!(col.count(), 8);
+            }
+            db.flush_collection("", "c").unwrap();
+
+            // 5. AfterReplace: WAL unlink 失败（WalCleanup），交回 pieces 发布且不 poison。
+            db.insert("", "c", mk(&[9, 10])).unwrap();
+            flush::inject_wal_unlink_failure_once();
+            assert!(db.flush_collection("", "c").is_err());
+            {
+                let h = db.collection("", "c").unwrap();
+                let col = h.read();
+                let p = col.persistent().unwrap();
+                assert!(!p.poisoned());
+                assert!(!p.retry_manifest());
+                assert_eq!(col.count(), 10);
+            }
+
+            // 6. AfterReplace: WAL unlink panic（WalCleanup），交回 pieces 发布且不 poison。
+            db.insert("", "c", mk(&[11, 12])).unwrap();
+            flush::inject_wal_unlink_panic_once();
+            assert!(db.flush_collection("", "c").is_err());
+            {
+                let h = db.collection("", "c").unwrap();
+                let col = h.read();
+                let p = col.persistent().unwrap();
+                assert!(!p.poisoned());
+                assert!(!p.retry_manifest());
+                assert_eq!(col.count(), 12);
+            }
+            db.close();
+            // 重开核对 12 行全部完整落盘可读。
+            let reopened = Db::new(
+                DataDir::open(root.path()).unwrap(),
+                Compute::for_host().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reopened.collection("", "c").unwrap().read().count(), 12);
+            reopened.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod streamed_flush_tests {
+    use super::*;
+    use crate::data::Validity;
+    use crate::schema::{CollectionSchema, DataType, FieldSchema};
+
+    fn setup_collection_dir(root: &Path, schema: &CollectionSchema) -> PathBuf {
+        let dir = root.join("x.db/collections/c");
+        fs_commit::create_dir_synced(&dir).unwrap();
+        let schema_json = crate::storage::schema_file::SchemaFile::from_core("c", schema)
+            .to_bytes()
+            .unwrap();
+        fs_commit::write_new_schema(&dir.join("schema.json"), &schema_json).unwrap();
+        dir
+    }
+
+    fn count_parquets(dir: &Path) -> usize {
+        if !dir.exists() {
+            return 0;
+        }
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "parquet"))
+            .count()
+    }
+
+    #[test]
+    fn streamed_flush_step_a_prechecks_reject_before_closing_wal_or_writing_parquet() {
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let mut jf = FieldSchema::new("j", DataType::Json);
+        jf.nullable = true;
+        let mut vf = FieldSchema::new("v", DataType::FloatVector);
+        vf.dim = Some(2);
+        let schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![pk, jf, vf],
+            enable_dynamic_field: true,
+            properties: Vec::new(),
+        };
+
+        // 情形 1：未规范化坏 JSON（位于被 validity 掩码遮住的空行、且在第 2 分片第 8200 行）。
+        {
+            let root = tempfile::tempdir().unwrap();
+            let dir = setup_collection_dir(root.path(), &schema);
+            let mut p = PersistentCollection::new(dir.clone()).unwrap();
+            let n = flush::FLUSH_WRITE_ROWS + 16;
+            let ids: Vec<i64> = (1..=n as i64).collect();
+            let seqs: Vec<u64> = (1..=n as u64).collect();
+            let valid_json = vec![br#"{"ok":1}"#.to_vec(); n];
+            let metas = vec![serde_json::Map::new(); n];
+            // 先正常追加 WAL，使 wal_files 持有打开句柄。
+            p.append(
+                &schema,
+                &seqs[..1],
+                &[
+                    ColumnData::Int64(vec![1]),
+                    ColumnData::Json(vec![br#"{"ok": 1}"#.to_vec()]),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0, 0.0].into(),
+                    },
+                ],
+                Some(&metas[..1]),
+            )
+            .unwrap();
+            // 再直接向 MemTable 注入未规范化、第 2 分片被掩码遮住的坏 JSON（模拟异常/3.x WAL）。
+            let mut bad_json = valid_json;
+            bad_json[flush::FLUSH_WRITE_ROWS + 5] = b"{not valid json".to_vec();
+            let mut mask = vec![true; n];
+            mask[flush::FLUSH_WRITE_ROWS + 5] = false;
+            p.active
+                .apply_data(
+                    &schema,
+                    arrow_data::DecodedData {
+                        seqs: (2..=(n as u64 + 1)).collect(),
+                        columns: vec![
+                            ColumnData::Int64(ids.iter().map(|i| i + 100_000).collect()),
+                            ColumnData::Nullable {
+                                values: Box::new(ColumnData::Json(bad_json)),
+                                validity: Validity::from_bools(&mask),
+                            },
+                            ColumnData::FloatVector {
+                                dim: 2,
+                                values: vec![1.0; n * 2].into(),
+                            },
+                        ],
+                        meta: Some(metas),
+                    },
+                    &mut p.visibility,
+                )
+                .unwrap();
+            p.freeze_active(true).unwrap();
+            let frozen_gen = p.front().unwrap();
+            assert!(!frozen_gen.wal_files.lock().is_empty());
+            let err = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false)
+                .err()
+                .unwrap();
+            assert_eq!(err.phase, CommitPhase::BeforeReplace);
+            assert!(err.committed_manifest.is_none());
+            assert!(!dir.join("manifest.json").exists());
+            assert_eq!(count_parquets(&dir.join("partitions/_default/data")), 0);
+            assert_eq!(count_parquets(&dir.join("partitions/_default/delta")), 0);
+            assert!(
+                !frozen_gen.wal_files.lock().is_empty(),
+                "Step A rejection must not close WAL handles"
+            );
+            assert_eq!(
+                crate::storage::recovery::load_committed(&dir)
+                    .unwrap()
+                    .visibility
+                    .live_count(),
+                1
+            );
+        }
+
+        // 情形 2：$meta 含溢出为 Infinity 的数字 1e999，必须在写盘前拒绝。
+        {
+            let root = tempfile::tempdir().unwrap();
+            let dir = setup_collection_dir(root.path(), &schema);
+            let mut p = PersistentCollection::new(dir.clone()).unwrap();
+            let serde_json::Value::Object(bad_meta) =
+                crate::json_text::value_str(r#"{"overflow": 1e999}"#).unwrap()
+            else {
+                unreachable!()
+            };
+            p.append(
+                &schema,
+                &[1],
+                &[
+                    ColumnData::Int64(vec![1]),
+                    ColumnData::Json(vec![br#"{"ok":1}"#.to_vec()]),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0, 0.0].into(),
+                    },
+                ],
+                Some(&[serde_json::Map::new()]),
+            )
+            .unwrap();
+            p.active
+                .apply_data(
+                    &schema,
+                    arrow_data::DecodedData {
+                        seqs: vec![2],
+                        columns: vec![
+                            ColumnData::Int64(vec![2]),
+                            ColumnData::Json(vec![br#"{"ok":1}"#.to_vec()]),
+                            ColumnData::FloatVector {
+                                dim: 2,
+                                values: vec![1.0, 0.0].into(),
+                            },
+                        ],
+                        meta: Some(vec![bad_meta]),
+                    },
+                    &mut p.visibility,
+                )
+                .unwrap();
+            p.freeze_active(true).unwrap();
+            let frozen_gen = p.front().unwrap();
+            let err = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false)
+                .err()
+                .unwrap();
+            assert_eq!(err.phase, CommitPhase::BeforeReplace);
+            assert!(err.committed_manifest.is_none());
+            assert!(!dir.join("manifest.json").exists());
+            assert_eq!(count_parquets(&dir.join("partitions/_default/data")), 0);
+            assert!(!frozen_gen.wal_files.lock().is_empty());
+            assert_eq!(
+                crate::storage::recovery::load_committed(&dir)
+                    .unwrap()
+                    .visibility
+                    .live_count(),
+                1
+            );
+        }
+
+        // 情形 3：错误主键变体的 tombstone（Int64 主键 schema 收到 VarChar tombstone），必须在写盘前拒绝。
+        {
+            let root = tempfile::tempdir().unwrap();
+            let dir = setup_collection_dir(root.path(), &schema);
+            let mut p = PersistentCollection::new(dir.clone()).unwrap();
+            p.append(
+                &schema,
+                &[1],
+                &[
+                    ColumnData::Int64(vec![1]),
+                    ColumnData::Json(vec![br#"{"ok":1}"#.to_vec()]),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0, 0.0].into(),
+                    },
+                ],
+                Some(&[serde_json::Map::new()]),
+            )
+            .unwrap();
+            p.active
+                .apply_delete(&[Pk::VarChar("wrong_pk".into())], 2, &mut p.visibility)
+                .unwrap();
+            p.freeze_active(true).unwrap();
+            let frozen_gen = p.front().unwrap();
+            let err = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false)
+                .err()
+                .unwrap();
+            assert_eq!(err.phase, CommitPhase::BeforeReplace);
+            assert!(err.committed_manifest.is_none());
+            assert!(!dir.join("manifest.json").exists());
+            assert_eq!(count_parquets(&dir.join("partitions/_default/data")), 0);
+            assert_eq!(count_parquets(&dir.join("partitions/_default/delta")), 0);
+            assert!(!frozen_gen.wal_files.lock().is_empty());
+            assert_eq!(
+                crate::storage::recovery::load_committed(&dir)
+                    .unwrap()
+                    .visibility
+                    .live_count(),
+                1
+            );
+        }
+
+        // 情形 4：$meta 含 127 层嵌套容器（叠加外层 $meta 对象共 128 层，含空与非空内层），
+        // 必须在 Step A 拒绝，避免关 WAL 或写出不可重开的孤儿 Parquet（规则 9）。
+        for inner in ["1", ""] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = setup_collection_dir(root.path(), &schema);
+            let mut p = PersistentCollection::new(dir.clone()).unwrap();
+            let deep_val = crate::json_text::value_str(&format!(
+                "{}{}{}",
+                "[".repeat(127),
+                inner,
+                "]".repeat(127)
+            ))
+            .unwrap();
+            let mut deep_meta = serde_json::Map::new();
+            deep_meta.insert("dyn".into(), deep_val);
+            p.append(
+                &schema,
+                &[1],
+                &[
+                    ColumnData::Int64(vec![1]),
+                    ColumnData::Json(vec![br#"{"ok":1}"#.to_vec()]),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0, 0.0].into(),
+                    },
+                ],
+                Some(&[serde_json::Map::new()]),
+            )
+            .unwrap();
+            p.active
+                .apply_data(
+                    &schema,
+                    arrow_data::DecodedData {
+                        seqs: vec![2],
+                        columns: vec![
+                            ColumnData::Int64(vec![2]),
+                            ColumnData::Json(vec![br#"{"ok":1}"#.to_vec()]),
+                            ColumnData::FloatVector {
+                                dim: 2,
+                                values: vec![1.0, 0.0].into(),
+                            },
+                        ],
+                        meta: Some(vec![deep_meta]),
+                    },
+                    &mut p.visibility,
+                )
+                .unwrap();
+            p.freeze_active(true).unwrap();
+            let frozen_gen = p.front().unwrap();
+            let err = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false)
+                .err()
+                .unwrap();
+            assert_eq!(err.phase, CommitPhase::BeforeReplace);
+            assert!(err.committed_manifest.is_none());
+            assert!(!dir.join("manifest.json").exists());
+            assert_eq!(count_parquets(&dir.join("partitions/_default/data")), 0);
+            assert_eq!(count_parquets(&dir.join("partitions/_default/delta")), 0);
+            assert!(!frozen_gen.wal_files.lock().is_empty());
+            assert_eq!(
+                crate::storage::recovery::load_committed(&dir)
+                    .unwrap()
+                    .visibility
+                    .live_count(),
+                1
+            );
+        }
+
+        // 边界正例：$meta 含 126 层子容器（总深度 127，serde_json 允许的最大深度）正常 flush 并可重开。
+        {
+            let root = tempfile::tempdir().unwrap();
+            let dir = setup_collection_dir(root.path(), &schema);
+            let mut p = PersistentCollection::new(dir.clone()).unwrap();
+            let ok_val =
+                crate::json_text::value_str(&format!("{}1{}", "[".repeat(126), "]".repeat(126)))
+                    .unwrap();
+            let mut ok_meta = serde_json::Map::new();
+            ok_meta.insert("dyn".into(), ok_val);
+            p.append(
+                &schema,
+                &[1],
+                &[
+                    ColumnData::Int64(vec![1]),
+                    ColumnData::Json(vec![br#"{"ok":1}"#.to_vec()]),
+                    ColumnData::FloatVector {
+                        dim: 2,
+                        values: vec![1.0, 0.0].into(),
+                    },
+                ],
+                Some(&[ok_meta]),
+            )
+            .unwrap();
+            p.freeze_active(true).unwrap();
+            let frozen_gen = p.front().unwrap();
+            let outcome = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false).unwrap();
+            assert!(outcome.post_commit_error.is_none());
+            assert_eq!(outcome.pieces.len(), 1);
+            assert_eq!(
+                crate::storage::recovery::load_committed(&dir)
+                    .unwrap()
+                    .visibility
+                    .live_count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn unnormalized_json_flush_matches_reopened_parquet_bytes_and_handles_write_failure() {
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let mut vf = FieldSchema::new("v", DataType::FloatVector);
+        vf.dim = Some(2);
+        let schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![pk, FieldSchema::new("j", DataType::Json), vf],
+            enable_dynamic_field: false,
+            properties: Vec::new(),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dir = setup_collection_dir(root.path(), &schema);
+        let mut p = PersistentCollection::new(dir.clone()).unwrap();
+        // 经公开 append 写入未规范 JSON：json_normalized 置 false。
+        p.append(
+            &schema,
+            &[1],
+            &[
+                ColumnData::Int64(vec![1]),
+                ColumnData::Json(vec![
+                    r#" { "z" : 1E2 , "a" : "中文" } "#.as_bytes().to_vec(),
+                ]),
+                ColumnData::FloatVector {
+                    dim: 2,
+                    values: vec![1.0, 0.0].into(),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(!p.active.json_normalized());
+        p.freeze_active(true).unwrap();
+        let frozen_gen = p.front().unwrap();
+
+        // 在目标 data Parquet 路径预放同名目录触发写盘失败 -> BeforeReplace，清掉后重试成功。
+        let blocker = dir.join("partitions/_default/data/data_000001_000001.parquet");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let err = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false)
+            .err()
+            .unwrap();
+        assert_eq!(err.phase, CommitPhase::BeforeReplace);
+        assert!(!dir.join("manifest.json").exists());
+        std::fs::remove_dir(&blocker).unwrap();
+
+        let outcome = flush_one(&dir, &p.manifest, &frozen_gen, &schema, false).unwrap();
+        assert!(outcome.post_commit_error.is_none());
+        assert_eq!(outcome.pieces.len(), 1);
+        let expected_bytes = r#"{"z": 100.0, "a": "中文"}"#.as_bytes().to_vec();
+        assert_eq!(
+            outcome.pieces[0].data.columns[1],
+            ColumnData::Json(vec![expected_bytes.clone()])
+        );
+        // 磁盘重开读回与内存 Piece 字节逐位一致。
+        let recovered = crate::storage::recovery::load_committed(&dir).unwrap();
+        assert_eq!(recovered.segments.len(), 1);
+        assert_eq!(
+            recovered.segments[0].batches[0].columns[1],
+            ColumnData::Json(vec![expected_bytes])
+        );
     }
 }

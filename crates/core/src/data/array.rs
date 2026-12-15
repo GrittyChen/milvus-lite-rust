@@ -45,6 +45,36 @@ impl ArrayData {
         empty.element_name.clone_from(&self.element_name);
         empty
     }
+    pub(crate) fn with_capacity(field: &FieldSchema, rows: usize) -> Self {
+        let Some(element_type) = field.element_type else {
+            unreachable!("validated ARRAY has element_type");
+        };
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.push(0);
+        Self {
+            element_type,
+            element_name: "item".into(),
+            offsets,
+            values: Box::new(ColumnData::empty(&FieldSchema::new("item", element_type))),
+        }
+    }
+    pub(crate) fn push_empty_row(&mut self) {
+        self.offsets.push(self.values.len());
+    }
+    pub(crate) fn push_row_canonical(
+        &mut self,
+        source: &Self,
+        row: usize,
+    ) -> std::result::Result<(), crate::storage::arrow_data::ArrowDataError> {
+        let child_field = FieldSchema::new("item", self.element_type);
+        for item in source.range(row) {
+            // 非空 ARRAY 行内空子元素按 decode_column 填入规范零值占位，避免源脏占位破坏等价性（0051）。
+            self.values
+                .push_row_canonical(&child_field, &source.values, item, false)?;
+        }
+        self.offsets.push(self.values.len());
+        Ok(())
+    }
     pub(crate) fn push_row(&mut self, source: &Self, row: usize) {
         if self.is_empty() {
             self.element_name.clone_from(&source.element_name);
