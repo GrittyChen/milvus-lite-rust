@@ -1098,6 +1098,118 @@ mod tests {
         assert_eq!(small.outputs[0].rows(), 100);
     }
 
+    /// 0052 支柱 1.2（变异检查 2）：跨 32 MiB 不可压缩变长多行组边界时，B1 必须按 `FLUSH_WRITE_ROWS`
+    ///（`2 * WRITE_SLICE_ROWS`）分片喂入 `SegmentWriter`，才能与 `parquet_file::write_new` 逐字节一致；
+    /// 改为非 4096 倍数（包括破坏 `write_batch_size` 对齐的 `5000` 与对齐 `1024` 的 `5120`）会改变行组
+    /// 切分点并在此测试中立即暴露。
+    #[test]
+    fn prepare_streamed_parquet_crosses_row_group_boundary_byte_for_byte() {
+        use crate::schema::{DataType, FieldSchema};
+        use crate::storage::visibility::SourceBits;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let mut pk = FieldSchema::new("id", DataType::Int64);
+        pk.is_primary = true;
+        let mut s = FieldSchema::new("s", DataType::VarChar);
+        s.max_length = Some(8192);
+        let mut vf = FieldSchema::new("v", DataType::FloatVector);
+        vf.dim = Some(1024);
+        let schema = CollectionSchema {
+            functions: Vec::new(),
+            fields: vec![pk, s, vf],
+            enable_dynamic_field: false,
+            properties: Vec::new(),
+        };
+
+        let n = 10_000usize;
+        let ids: Vec<i64> = (1..=n as i64).collect();
+        let seqs: Vec<u64> = (1..=n as u64).collect();
+        // 不可压缩伪随机 float32 与前短后长变长伪随机字符串，确保 SNAPPY 压缩后稳超 32 MiB 且行宽随切片变化。
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        let mut values = Vec::with_capacity(n * 1024);
+        for _ in 0..n * 1024 {
+            let mantissa = (next_u64() >> 41) as u32;
+            values.push(f32::from_bits(0x3f80_0000_u32 | mantissa));
+        }
+        let strings: Vec<String> = (0..n)
+            .map(|i| {
+                if i < parquet_file::WRITE_SLICE_ROWS {
+                    String::new()
+                } else {
+                    let mut buf = String::with_capacity(4096);
+                    for _ in 0..512 {
+                        let w = next_u64();
+                        for shift in (0..64).step_by(8) {
+                            buf.push((b'a' + (((w >> shift) as u8) % 26)) as char);
+                        }
+                    }
+                    buf
+                }
+            })
+            .collect();
+        let columns = vec![
+            ColumnData::Int64(ids),
+            ColumnData::VarChar(strings),
+            ColumnData::FloatVector {
+                dim: 1024,
+                values: values.into(),
+            },
+        ];
+        let norms = crate::flat::row_norms(&columns);
+        let piece = Piece {
+            data: DecodedData {
+                columns: columns.clone(),
+                seqs: seqs.clone(),
+                meta: None,
+            },
+            norms: norms.into(),
+        };
+        let chunk = crate::collection::committed_chunk(
+            piece,
+            (0..n as u64).collect(),
+            SourceBits::from_live(&vec![true; n]),
+            SourceId(1),
+            0,
+        );
+        let input = Input {
+            partition: "_default".into(),
+            relative: "data/data_000001_010000.parquet".into(),
+            source: SourceId(1),
+            rank: 0,
+            chunks: vec![chunk],
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("partitions/_default/data")).unwrap();
+        let prepared =
+            prepare(root.path(), &schema, vec![input], &HashMap::new(), || false).unwrap();
+        assert_eq!(prepared.outputs.len(), 1);
+        assert_eq!(prepared.outputs[0].rows(), n);
+
+        let reader =
+            SerializedFileReader::new(fs::File::open(&prepared.outputs[0].temp).unwrap()).unwrap();
+        assert!(
+            reader.metadata().num_row_groups() >= 2,
+            "compaction test data must cross at least one Parquet 32 MiB row-group boundary"
+        );
+
+        let whole = arrow_data::data_batch(&schema, &seqs, &columns, None).unwrap();
+        let ref_path = root.path().join("ref_multi_rg.parquet");
+        parquet_file::write_new(&ref_path, &whole).unwrap();
+        let got_bytes = fs::read(&prepared.outputs[0].temp).unwrap();
+        let ref_bytes = fs::read(&ref_path).unwrap();
+        assert_eq!(
+            got_bytes, ref_bytes,
+            "multi-row-group streamed compaction Parquet must match write_new byte-for-byte"
+        );
+    }
+
     #[test]
     fn prepare_cancellation_cleans_up_temporary_files() {
         let schema = rich_compaction_schema();

@@ -2563,20 +2563,49 @@ mod tests {
     }
 
     /// 0052 支柱 2.2（变异检查 3）：`Scratch.epoch: u8` 连续跨过 255 -> 0 -> 1 绕回后必须整表清零，
-    /// 否则第 256 次检索会把旧轮次标记误判为已访问而丢结果。
+    /// 否则第 256 次检索会把首轮残留的 `tag == 1` 节点误判为已访问而丢结果。
     #[test]
     fn scratch_epoch_wraparound_clears_tags_without_false_hits() {
         let values = data(600, 71);
         let n = norms(&values, DIM);
         let g = build(Metric::L2, &values, &n);
         let v = vecs(&values, &n);
-        let q = &data(1, 72)[..];
-        let query = Query::new(Metric::L2, q);
+        let q_a = &data(1, 72)[..];
+        let q_b = &data(1, 99)[..];
+        let query_a = Query::new(Metric::L2, q_a);
+        let query_b = Query::new(Metric::L2, q_b);
         let mut scratch = Scratch::new();
-        let expected = bits(&hits(g.search(&query, v, 10, 64, None, None, &mut scratch)));
-        for round in 0..300 {
-            let got = bits(&hits(g.search(&query, v, 10, 64, None, None, &mut scratch)));
-            assert_eq!(got, expected, "mismatch at round {round}");
+        // 第 1 次（epoch = 1）：大 ef 探索 query_a 附近大量节点，置 tag == 1。
+        let expected = bits(&hits(g.search(
+            &query_a,
+            v,
+            10,
+            64,
+            None,
+            None,
+            &mut scratch,
+        )));
+        // 第 2..=255 次（epoch = 2..=255）：换另一查询并用极小 ef=1，保留大量首轮残留的 tag == 1。
+        for _ in 0..254 {
+            let _ = g.search(&query_b, v, 1, 1, None, None, &mut scratch);
+        }
+        assert_eq!(scratch.epoch, u8::MAX);
+        assert!(
+            scratch.tags.contains(&1),
+            "stale epoch=1 tags must survive until wraparound to guard M3"
+        );
+        // 第 256 次（epoch 绕回 0 -> 1）：若未执行 tags.fill(0)，query_a 附近残留的 tag == 1 会被跳过。
+        for round in 0..45 {
+            let got = bits(&hits(g.search(
+                &query_a,
+                v,
+                10,
+                64,
+                None,
+                None,
+                &mut scratch,
+            )));
+            assert_eq!(got, expected, "mismatch after wraparound round {round}");
         }
     }
 
@@ -2805,6 +2834,24 @@ mod tests {
             Box::new(|g| g.layer0_edges.push(0)),
             // upper_nodes 非严格升序（交换前两个上层节点）
             Box::new(|g| g.upper_nodes.swap(0, 1)),
+            // upper_nodes 非严格升序且无上层边、entry 仍能被 binary_search 命中（仅规则 3 能捕获）
+            Box::new(|g| {
+                g.entry = Some(5);
+                g.max_level = 1;
+                g.upper_nodes = vec![10, 5];
+                g.upper_layer_offsets = vec![0, 1, 2];
+                g.upper_edge_offsets = vec![0, 0, 0];
+                g.upper_edges.clear();
+            }),
+            // upper_nodes 含重复节点且无上层边（仅规则 3 严格升序检查能捕获）
+            Box::new(|g| {
+                g.entry = Some(5);
+                g.max_level = 1;
+                g.upper_nodes = vec![5, 5];
+                g.upper_layer_offsets = vec![0, 1, 2];
+                g.upper_edge_offsets = vec![0, 0, 0];
+                g.upper_edges.clear();
+            }),
             // upper_nodes 含越界行
             Box::new(|g| {
                 let last = g.upper_nodes.len() - 1;

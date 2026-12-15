@@ -1,6 +1,6 @@
 # 0052：多桶分区 Flush 峰值收敛、HNSW 建图检索加速与紧凑 CSR 图格式
 
-- 状态：设计定稿（待实施与同机多轮验收；参照实现 `dc96228`）。
+- 状态：已实现并完成同机多轮验收（验收记录：[0052 性能对照与验收](../testing/0052-hnsw-and-partition-flush-performance.md)；参照实现 `dc96228`）。
 - 日期：2026-12-15。
 - 依据：[0001 重构基线选择](0001-refactor-baseline.md)、[0002 数据目录互通](0002-data-dir-compat.md)、[0003 进程内服务生命周期](0003-in-process-server-lifecycle.md)、[0005 检索线程模型](0005-search-thread-model.md)、[0007 M2 存储引擎](0007-m2-storage-engine.md)、[0010 Compaction 与 tombstone GC](0010-compaction-and-tombstone-gc.md)、[0017 分区](0017-partitions.md)、[0041 HNSW 向量索引](0041-hnsw.md)、[0043 版本与兼容承诺](0043-version-and-compatibility-commitments.md)、[0047 块粒度统一与同源向量连续存放](0047-chunk-granularity.md)、[0051 消除活跃代双份存储与 Flush 整代物化峰值](0051-flush-peak-memory.md)、[分配器保留内存](../testing/allocator-retention.md)。
 
@@ -29,7 +29,7 @@
      - `id + vec`（batch=10000，FLAT）：重开 RSS **295.6 MiB**（AUTOINDEX 293.9 MiB）；
      - `id + vec`（batch=1000，FLAT）：重开 RSS **269.8 MiB**；
      - `id + vec + cat(INT64) + tag(VARCHAR 32)`（batch=1000，FLAT）：重开 RSS **397.8 MiB**（+102–128 MiB / 25 万行；AUTOINDEX 433.9 MiB）。
-   - 差异完全来自两份基准的 schema 不同（0041 仅 `id + vec`，0051 含标量 `cat` 与 `tag` 列），可在文档中收口说明。
+   - 差异完全来自两份基准的 schema 不同（0041 仅 `id + v + tag(INT64)`、无 `VARCHAR`，0051 含标量 `cat` 与 `tag(VARCHAR 32)` 列），可在文档中收口说明。
 
 ## 设计目标与硬约束
 
@@ -57,7 +57,7 @@
    - `runtime::publish_partitioned` 仅在一次遍历中直接构造单份紧凑的输入替换描述（供 `Visibility::replace_partition_source` 使用），彻底消除原路径中 `rows`（11.8 MiB）与 `mapping`（15.7 MiB）两份冗余主键向量同时存活的问题。
    - 保持 `PartitionVisibility::replace_sources` 的既有公共签名与行为（供 `drop_partition_sources`、compaction 及现有单测使用），在内部消除四大容器尖峰：
 2. **重写 [`PartitionVisibility::replace_sources`](../../crates/core/src/storage/visibility/partitions.rs) 内部结构（保留 100% 校验前置原子性）**：
-   - **替换 `BTreeMap<(SourceId, usize), Option<RowLocation>>`（24.6 MiB → ~5.6 MiB）**：建立小表 `input_index: HashMap<SourceId, usize>`（表项数即被替换源数量），每个输入源对应定长 `Vec<Option<Option<RowLocation>>>` 或两数组（`mapped: Vec<Option<RowLocation>>` + 输入行位图 `seen_input: Vec<Vec<u64>>`，后者仅约 30 KiB 用于检测重复/越界输入行），O(1) 索引查询，无树节点指针与堆碎片。
+   - **替换 `BTreeMap<(SourceId, usize), Option<RowLocation>>`（24.6 MiB → ~7.5 MiB）**：建立小表 `input_index: HashMap<SourceId, usize>`（表项数即被替换源数量），每个输入源对应定长 `Vec<Option<Option<RowLocation>>>` 或两数组（`mapped: Vec<Option<RowLocation>>` + 输入行位图 `seen_input: Vec<Vec<u64>>`，后者仅约 30 KiB 用于检测重复/越界输入行），O(1) 索引查询，无树节点指针与堆碎片。
    - **替换 `used: HashSet<(SourceId, usize)>`（~10 MiB → ~30 KiB）**：为每个输出源分配紧凑位图 `Vec<u64>`（`rows.div_ceil(64)` 字）及计数器 `used_count: usize`，查重与完备性检查 O(1) 且零哈希表开销。
    - **替换 `affected: HashSet<Pk>`（~17 MiB → ~2–3 MiB）**：利用 `inputs` 切片生命周期与 `&mut self` 分离的特点，用借用切片引用 `affected: HashSet<&Pk>`（或 `Vec<&Pk>` 配去重集），**零 `Pk::clone()`、零 `VarChar` 字符串堆克隆**。
    - **消除 `before: Vec<(Pk, Vec<PartitionRow>, Vec<Winner>, Option<u64>)>`（~55 MiB、49.2 万小 `Vec` → < 4 KiB）**：
