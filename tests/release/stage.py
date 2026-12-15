@@ -25,17 +25,6 @@ def probe(command):
     return text[0].strip() if result.returncode == 0 and text else "absent"
 
 
-def orjson():
-    """受控构建的 orjson 身份；工作流只在使用它的阶段设置 ORJSON_RECORD。"""
-    path = os.environ.get("ORJSON_RECORD")
-    if not path:
-        return scorecard.NOT_USED
-    record = json.loads(Path(path).read_text())
-    wheel, tools = record["wheel"], record["toolchain"]
-    return (f"{wheel['name']} sha256:{wheel['sha256']} max-glibc {wheel['max_glibc']} from sdist sha256:{record['sdist']['sha256']}"
-            f" ({tools['rustc']}; {tools['maturin']})")
-
-
 def pid1_image():
     """PID 1 探针写出的 identity.json 中实际使用的基础镜像；工作流只在 PID 1 阶段设置 PID1_IDENTITY。"""
     path = os.environ.get("PID1_IDENTITY")
@@ -55,7 +44,7 @@ def environment(scope):
     else:
         libc, version = platform.libc_ver()
         values.update(kernel=platform.release(), glibc=f"{libc} {version}".strip() or "absent",
-                      docker=probe(["docker", "version", "--format", "{{.Server.Version}}"]), orjson_cp315=orjson(),
+                      docker=probe(["docker", "version", "--format", "{{.Server.Version}}"]),
                       pid1_image=pid1_image())
     require(set(values) == set(scorecard.environment_keys(scope)), f"environment keys for {scope} differ")
     return values

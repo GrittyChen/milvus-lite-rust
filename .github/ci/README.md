@@ -8,16 +8,16 @@
 
 | 环境 | 解释器 | 用途 |
 | --- | --- | --- |
-| `dev` | CPython 3.12 | 构建并安装本实现、pymilvus 3.0.4 线、工具自检、驱动分片工具 |
-| `sdk26` | CPython 3.10 | 安装 wheel 后的 pymilvus 2.6.18 线 |
-| `sdk26-py315` | CPython 3.15 | 发行工作流中 3.15 的 pymilvus 2.6.18 线；`sdk26` 选中的 numpy 2.4.6 没有 cp315 wheel，因此单独解析，不复用 3.10 的集合 |
-| `sdk30` | CPython 3.10–3.15 | 发行工作流中各解释器的 pymilvus 3.0.4 线（3.10 / 3.15 全套与 3.11–3.14 冒烟）；逐解释器、逐平台核对过 wheel |
-| `dump30` / `dump26` | CPython 3.10、3.12 | `tests/dump` 需要的 `pymilvus[bulk_writer]`，分别叠装在 3.0.4 线（`dev`、发行的 3.10 环境）与 2.6.18 线（`sdk26`）已有的环境上：两份锁是同版本的超集，叠装不改变已有包的版本。BulkWriter 依赖的 pyarrow 没有 cp315 wheel，因此不进 3.15 的环境，tests/dump 也不进 `tests/python`（[0037](../../docs/decisions/0037-dump.md)「测试」） |
+| `dev` | CPython 3.12 | 构建并安装本实现、pymilvus 3.0.5 线、工具自检、驱动分片工具 |
+| `sdk26` | CPython 3.10 | 安装 wheel 后的 pymilvus 2.6.19 线 |
+| `sdk26-py315` | CPython 3.15 | 发行工作流中 3.15 的 pymilvus 2.6.19 线；`sdk26` 选中的 numpy 2.4.6 没有 cp315 wheel，因此单独解析，不复用 3.10 的集合 |
+| `sdk30` | CPython 3.10–3.15 | 发行工作流中各解释器的 pymilvus 3.0.5 线（3.10 / 3.15 全套与 3.11–3.14 冒烟）；逐解释器、逐平台核对过 wheel |
+| `dump30` / `dump26` | CPython 3.10、3.12 | `tests/dump` 需要的 `pymilvus[bulk_writer]`，分别叠装在 3.0.5 线（`dev`、发行的 3.10 环境）与 2.6.19 线（`sdk26`）已有的环境上：两份锁是同版本的超集，叠装不改变已有包的版本。BulkWriter 依赖的 pyarrow 没有 cp315 wheel，因此不进 3.15 的环境，tests/dump 也不进 `tests/python`（[0037](../../docs/decisions/0037-dump.md)「测试」） |
 | `ref25` / `ref15` | CPython 3.12 | 参照实现（`compare.yml` 的 `REFERENCE_COMMIT`）的 Arrow 25 / Arrow 15 环境，`ref25` 另含 `pymilvus[bulk_writer]` 供 dump 差分使用；参照实现的依赖取自其 `pyproject.toml`，checkout 另以 `--no-deps -e` 安装 |
 | `ref26` | CPython 3.12 | 只用于存储互通：与 `ref25` 相同，只把 pyarrow 换成 26.0.1。pyarrow 低于 26 读不了含空行的定长列表 Parquet，nullable 稠密向量的互通要在 Arrow 26 上验证 3.x 的读取（[0038](../../docs/decisions/0038-nullable-dense-vectors.md)）。生成时沿用 `ref25` 的 `--exclude-newer 2026-10-08T00:00:00Z`，另加 `--exclude-newer-package pyarrow=2026-11-05T00:00:00Z`，其余包与 `ref25` 逐行相同；整体放宽日期会改动 13 个共同包。[tests/ci](../../tests/ci/test_dump_requirements.py) 核对这一点 |
 | `build` | — | 可编辑安装参照时的构建依赖（hatchling 及其可编辑安装额外请求的 editables），以及从 sdist 构建 jieba 的 setuptools，经 `--build-constraint` 使用 |
 
-Linux 上的 CPython 3.15 例外：`orjson==3.13.0` 的 cp315 Linux wheel 只有 `manylinux_2_39`，无法在 glibc 2.28 的测试环境安装，按 [0021](../../docs/decisions/0021-release-build-in-ci.md) 第 11 条只允许它从 sdist（SHA256 `d1de5eb04485110c5da4c657e49168995d55e076b1ce60f1a042e254f4186c4f`）在独立 job 中构建一次，其余依赖仍只用 wheel。
+pymilvus 自 `2.6.19` / `3.0.5` 起移除了 `orjson` 依赖，不再需要 Linux CPython 3.15 上的 `orjson` sdist 现场编译例外。
 
 参照环境的 jieba 例外：3.x 的 jieba 分词器依赖 `jieba==0.42.1`，它在 PyPI 上只有 sdist。按 [0021](../../docs/decisions/0021-release-build-in-ci.md) 第 11 条，对照层与发行工作流各有一个独立的 `jieba` job，用 [jieba_wheel.py](jieba_wheel.py) 从 sdist（SHA256 `055ca12f62674fafed09427f176506079bc135638a14e23e25be909131928db2`）构建一次纯 Python wheel，构建后端 setuptools 由 `build.txt` 固定，并取出 sdist 中的 `test/test.py` 供 jieba 固定真值核验使用；测试 job 把这份 wheel 以 `--no-deps --no-index` 装入两套参照环境，再以 `check-installed` 核对 wheel 的哈希、实际导入的版本与词典（[0036](../../docs/decisions/0036-jieba.md) 决策 G）。本地准备参照环境的等价命令见[互通 README](../../tests/storage_interop/README.md)。
 
@@ -37,7 +37,7 @@ uv 不经 PyPI 索引安装：索引响应可能被截断，而 pip 不重试响
 
 按 0021 第 11 条，判定层不重试；传输层只对内容固定或只读的操作有限重试，间隔 5 / 15 / 45 秒，每次输出 `transport-retry` 警告注解，用尽即失败：
 
-- [fetch.py](fetch.py) `file`：内容由 sha256 固定的下载（uv wheel、orjson sdist、jieba sdist、上一版本 wheel），任何下载失败都重试，哈希不符立即失败；
+- [fetch.py](fetch.py) `file`：内容由 sha256 固定的下载（uv wheel、jieba sdist、上一版本 wheel），任何下载失败都重试，哈希不符立即失败；
 - [tests/release/runs.py](../../tests/release/runs.py) 的 `Gh(retry=True)`：只读 GET 只在暂时性传输错误（连接失败、超时、HTTP 500/502/503/504、HTTP/2 stream 错误如 `stream CANCEL`）或成功响应的 JSON 无法解析时重试，任何 HTTP 4xx 原样失败（429 也不重试：gh api 的错误输出不含 `Retry-After`）；前置检查与签发前复核（含失败登记核对，[0044](../../docs/decisions/0044-release-and-iteration-process.md) 第 6 条；其中 PyPI 与 TestPyPI 的查询不经 gh，对 5xx 与连接错误按同样的间隔重试，只有 404 算不存在）与演练对正式附件摘要的证明来源检查（`runs.py not-signed`）使用它；
 - [Dockerfile.pid1](../../tests/platform/Dockerfile.pid1) 的 SDK 安装：完整 constraints 固定版本、只用 wheel，失败时整体重试；镜像构建输出不进入 job 日志，由 [linux_pid1_probe.py](../../tests/platform/linux_pid1_probe.py) 检索重试行后转发为注解，次数写入 `identity.json`。
 

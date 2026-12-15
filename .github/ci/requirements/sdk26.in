@@ -1,2 +1,2 @@
-pymilvus==2.6.18
+pymilvus==2.6.19
 pytest

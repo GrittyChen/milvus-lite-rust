@@ -77,25 +77,25 @@ def test_matrix_shape():
     assert set(scorecard.MATRIX) == {*scorecard.PLATFORMS, "sdist"}
     for platform in scorecard.PLATFORMS:
         stages_ = scorecard.MATRIX[platform]
-        assert stages_["python-3.15-2.6.18"] == {"collected": 774, "executed": 774, "group": 0}
-        assert stages_["dump-3.10-2.6.18"] == {"collected": 29, "executed": 29, "group": 0}
-        assert "dump-3.15-3.0.4" not in stages_
+        assert stages_["python-3.15-2.6.19"] == {"collected": 774, "executed": 774, "group": 0}
+        assert stages_["dump-3.10-2.6.19"] == {"collected": 29, "executed": 29, "group": 0}
+        assert "dump-3.15-3.0.5" not in stages_
         assert ("pid1" in stages_) == platform.startswith("linux-")
         # 正式字节上的差分只在 Linux x86_64 保留 3.0 一条线，互通与 2.6 线差分不在正式运行中（0044 第 7 条）。
         diffs = sorted(s for s in stages_ if s.startswith(("differential-", "dump-diff-", "interop")))
-        assert diffs == (["differential-3.0.4", "dump-diff-3.0.4"] if platform == "linux-x86_64" else []), platform
+        assert diffs == (["differential-3.0.5", "dump-diff-3.0.5"] if platform == "linux-x86_64" else []), platform
     x86 = scorecard.MATRIX["linux-x86_64"]
-    assert x86["differential-3.0.4"] == {"collected": 877, "executed": 877, "group": 408}
-    assert x86["dump-diff-3.0.4"] == {"collected": 20, "executed": 20, "group": 0}
+    assert x86["differential-3.0.5"] == {"collected": 877, "executed": 877, "group": 408}
+    assert x86["dump-diff-3.0.5"] == {"collected": 20, "executed": 20, "group": 0}
     assert "previous-reader" not in scorecard.MATRIX["linux-aarch64"]
     assert x86["previous-reader"] == {"cases": 7}
 
 
 def test_scorecard_expect_cli(capsys):
-    scorecard.main(["expect", "linux-x86_64", "differential-3.0.4", "group"])
+    scorecard.main(["expect", "linux-x86_64", "differential-3.0.5", "group"])
     assert capsys.readouterr().out == "408\n"
     with pytest.raises(KeyError):
-        scorecard.main(["expect", "macos-x86_64", "differential-3.0.4", "collected"])
+        scorecard.main(["expect", "macos-x86_64", "differential-3.0.5", "collected"])
     with pytest.raises(SystemExit):
         scorecard.main(["expect", "linux-x86_64", "rust-default", "passed"])
 
@@ -147,7 +147,7 @@ MUTATIONS = {
     "extra key": lambda d: d.update(note="x"),
     "unknown format": lambda d: d.update(format=1),
     "boolean format": lambda d: d.update(format=True),
-    "unknown scorecard": lambda d: d.update(scorecard=1),
+    "unknown scorecard": lambda d: d.update(scorecard=2),
     "unknown mode": lambda d: d.update(mode="test"),
     "short commit": lambda d: d.update(commit="a" * 7),
     "candidate id": lambda d: d.update(candidate_id="x"),
@@ -186,19 +186,19 @@ MUTATIONS = {
     "pid1 image on other stage": lambda d: d["stages"]["linux-x86_64"]["lock"]["environment"].update(
         pid1_image=pid1_env("linux-x86_64")(d)["pid1_image"]),
     "extra stage": lambda d: d["stages"]["macos-arm64"].update(pid1=d["stages"]["linux-x86_64"]["pid1"]),
-    "failed stage": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"].update(returncode=1),
-    "count short": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.4"]["counts"].update(executed=472),
-    "group differs": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"]["counts"].update(group=117),
+    "failed stage": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.5"].update(returncode=1),
+    "count short": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.5"]["counts"].update(executed=472),
+    "group differs": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.5"]["counts"].update(group=117),
     "differential on another platform": lambda d: d["stages"]["macos-arm64"].update(
-        {"differential-3.0.4": d["stages"]["linux-x86_64"]["differential-3.0.4"]}),
+        {"differential-3.0.5": d["stages"]["linux-x86_64"]["differential-3.0.5"]}),
     "positive count zero": lambda d: d["stages"]["linux-x86_64"]["rust-fi"]["counts"].update(passed=0),
     "ignored rust": lambda d: d["stages"]["linux-x86_64"]["rust-default"]["counts"].update(ignored=1),
     "boolean count": lambda d: d["stages"]["linux-x86_64"]["rust-default"]["counts"].update(failed=False),
-    "extra count key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"]["counts"].update(skipped=0),
-    "missing count key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"]["counts"].pop("group"),
-    "stage extra key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.4"].update(skipped=0),
-    "environment missing key": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.4"]["environment"].pop("xcode"),
-    "environment linux key on mac": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.4"]["environment"].update(docker="x"),
+    "extra count key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.5"]["counts"].update(skipped=0),
+    "missing count key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.5"]["counts"].pop("group"),
+    "stage extra key": lambda d: d["stages"]["linux-x86_64"]["differential-3.0.5"].update(skipped=0),
+    "environment missing key": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.5"]["environment"].pop("xcode"),
+    "environment linux key on mac": lambda d: d["stages"]["macos-arm64"]["python-3.10-3.0.5"]["environment"].update(docker="x"),
     "environment empty value": lambda d: d["stages"]["sdist"]["inputs"]["environment"].update(rustc=" "),
     "build env platform missing": lambda d: d["build_environment"].pop("macos-x86_64"),
     "build env key missing": lambda d: d["build_environment"]["linux-aarch64"].pop("maturin"),

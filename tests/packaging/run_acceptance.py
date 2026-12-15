@@ -52,7 +52,7 @@ def run_suite(repo, work, interpreter, expect):
     return counts
 
 
-def execute(repo, work, python=sys.executable, sdk="3.0.4", suite=False, wheel=None, sdist=None, constraints=None, suite_expect=None):
+def execute(repo, work, python=sys.executable, sdk="3.0.5", suite=False, wheel=None, sdist=None, constraints=None, suite_expect=None):
     repo, work = Path(repo).resolve(), Path(work).resolve()
     if constraints is None or not Path(constraints).is_file():
         raise ValueError("an existing constraints file is required")
@@ -96,7 +96,7 @@ def execute(repo, work, python=sys.executable, sdk="3.0.4", suite=False, wheel=N
         interpreter = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         interpreters[mode] = interpreter
         packages = [wheel] + (["pymilvus==" + sdk, "pytest"] if mode == "sdk" else [])
-        # 依赖只用 wheel；需要例外的本地构建产物由调用方经 UV_FIND_LINKS 提供（见 0021 第 11 条）。
+        # 依赖只用 wheel（见 0021 第 11 条）。
         run(["uv", "pip", "install", "--python", interpreter, "--no-build", "--constraints", constraints, *packages], cwd=work, log=work / (mode + "-install.log"))
         installed = installed_native(interpreter, work)
         if installed != native:
@@ -115,7 +115,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", required=True, type=Path)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
-    parser.add_argument("--sdk", choices=["2.6.18", "3.0.4"], default="3.0.4")
+    parser.add_argument("--sdk", choices=["2.6.19", "3.0.5"], default="3.0.5")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--constraints", type=Path, required=True, help="complete pinned dependency set for the SDK environment")
     parser.add_argument("--suite", action="store_true")

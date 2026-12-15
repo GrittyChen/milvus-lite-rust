@@ -31,7 +31,7 @@ if [ "$want_rust" = rust ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
   fi
   rustup toolchain install
-  # 仓库外的构建（解包后的 sdist、orjson）读不到 rust-toolchain.toml，且以 --default-toolchain none 安装时
+  # 仓库外的构建（解包后的 sdist）读不到 rust-toolchain.toml，且以 --default-toolchain none 安装时
   # 没有默认工具链；之后显式安装 MSRV 还会把它变成默认。固定导出 RUSTUP_TOOLCHAIN，使所有 cargo 调用用同一版本，
   # 只有显式的 `cargo +<版本>`（MSRV 检查）例外。
   channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)

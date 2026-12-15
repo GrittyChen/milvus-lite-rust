@@ -23,7 +23,7 @@
 | --- | --- |
 | 数据操作 | Insert、Upsert（含 partial update）、Delete、Query、Get、count、Flush；Query iterator 与 Search iterator（V1） |
 | 字段类型 | 标量、JSON、ARRAY、TIMESTAMPTZ、GEOMETRY；稠密向量（可多个、可 nullable）、稀疏向量；动态字段 |
-| 检索 | FLAT（L2 / IP / COSINE）、过滤、range search、分组、HybridSearch 与 rerank、function chain |
+| 检索 | FLAT 与 HNSW（L2 / IP / COSINE）、过滤、range search、分组、HybridSearch 与 rerank、function chain |
 | 全文 | BM25（standard、jieba 分词）、`text_match` |
 | 管理 | 分区与 partition key、别名、改名、清空、多数据库 |
 
@@ -91,7 +91,7 @@
 以下返回 UNIMPLEMENTED 或不在范围内：
 
 - LoadPartitions / ReleasePartitions、snapshot 相关 RPC、AddCollectionField / AlterCollectionSchema，以及其他不在已实现清单里的 RPC；
-- 真实的 ANN 检索（索引定义只保存，见「索引」）；
+- 除 HNSW 外的其余 ANN 检索（AUTOINDEX、HNSW_SQ、IVF_FLAT、IVF_SQ8 的索引定义只保存、按 FLAT 执行，见「索引」）；
 - TEXT_EMBEDDING function、Search 与 HybridSearch 顶层实际执行的 model rerank（外部 provider；HybridSearch 子请求里的 model 与 3.x 一样被忽略，不报错）、候选真正用到的 boost `random_score`；
 - `ARRAY<TIMESTAMPTZ>`、`ARRAY<GEOMETRY>`；
 - 向量默认值、在向量字段上过滤（如 `vec is null`），与 3.x 相同；

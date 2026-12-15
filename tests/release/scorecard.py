@@ -6,15 +6,15 @@
 
 import sys
 
-FORMAT = 2
+FORMAT = 3
 POSITIVE = ">0"
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64")
-SDKS = ("2.6.18", "3.0.4")
+SDKS = ("2.6.19", "3.0.5")
 SUITE_PYTHONS = ("3.10", "3.15")
 SMOKE_PYTHONS = ("3.11", "3.12", "3.13", "3.14")
 
 PYTHON_SUITE = 774
-DIFF_SDK = "3.0.4"
+DIFF_SDK = "3.0.5"
 DIFFERENTIAL = (877, 408)
 # tests/dump 依赖 BulkWriter，只在 3.10 上叠装 dump30 / dump26 运行，不进 3.15（0037「测试」）。
 DUMP_PYTHON = "3.10"
@@ -37,9 +37,8 @@ def sharded(collected, group=0):
 
 RUST = {"passed": POSITIVE, "failed": 0, "ignored": 0}
 ENVIRONMENT = {
-    # orjson_cp315：Linux CPython 3.15 阶段使用的受控构建 orjson（0021 第 11 条）；pid1_image：PID 1 阶段实际使用的
-    # 基础镜像摘要与镜像 ID（0021 第 10 条）。两者在其他阶段均为 not-used。
-    "linux": ("runner_image", "kernel", "glibc", "docker", "rustc", "uv", "orjson_cp315", "pid1_image"),
+    # pid1_image：PID 1 阶段实际使用的基础镜像摘要与镜像 ID（0021 第 10 条），其他阶段为 not-used。
+    "linux": ("runner_image", "kernel", "glibc", "docker", "rustc", "uv", "pid1_image"),
     "macos": ("runner_image", "macos", "xcode", "rustc", "uv"),
 }
 

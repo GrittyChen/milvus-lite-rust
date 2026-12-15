@@ -472,7 +472,9 @@ def test_wheel_names():
     assert um.wheel_name("0.1.0rc1", "linux-x86_64") == "milvus_lite_rust-0.1.0rc1-cp310-abi3-manylinux_2_28_x86_64.whl"
     assert um.wheel_name("1.0.1", "macos-x86_64") == "milvus_lite_rust-1.0.1-cp310-abi3-macosx_11_0_x86_64.whl"
     assert set(um.DOCKER_PLATFORMS) < set(um.PLATFORM_TAGS)
-    assert set(um.PYTHON_REQUESTS) <= set(um.PLATFORM_TAGS) - set(um.DOCKER_PLATFORMS)
+    assert set(um.PYTHON_REQUESTS) == set(um.PLATFORM_TAGS) - set(um.DOCKER_PLATFORMS)
+    assert um.PYTHON_REQUESTS["macos-arm64"] == "cpython-3.12-macos-aarch64"
+    assert um.PYTHON_REQUESTS["macos-x86_64"] == "cpython-3.12-macos-x86_64"
 
 
 def test_container_records_missing_image_id(tmp_path):

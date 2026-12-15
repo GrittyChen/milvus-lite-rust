@@ -26,7 +26,7 @@ README 给出的 `shasum -a 256 -c --ignore-missing SHA256SUMS` 在核对失败�
 
 ### Linux 上的 CPython 3.15
 
-pymilvus 依赖的 orjson 目前只为 glibc 2.39 及以上提供 CPython 3.15 的预编译 wheel；在更低的 glibc 上安装 pymilvus 时可能要从源码构建 orjson，因此需要 Rust 工具链。本包自身的 wheel 不受影响。dump 所需的 bulk_writer 依赖 pyarrow，它在 CPython 3.15 上是否有预编译 wheel，取决于安装时 PyPI 上的版本。
+pymilvus 自 `2.6.19` / `3.0.5` 起已移除 `orjson` 依赖，在 glibc 2.28 及以上的 Linux CPython 3.15 环境可直接只用 wheel 安装（本包自身的 wheel 亦不受影响）。若使用较早的 pymilvus 版本，其依赖的 `orjson` 目前只为 glibc 2.39 及以上提供 CPython 3.15 预编译 wheel。dump 所需的 bulk_writer 依赖 pyarrow，它在 CPython 3.15 上是否有预编译 wheel，取决于安装时 PyPI 上的版本。
 
 ### 从源码构建
 
@@ -72,7 +72,7 @@ python -m milvus_lite server --data-dir ./demo.db --host 127.0.0.1 --port 19530 
 客户端使用 `MilvusClient(uri="http://127.0.0.1:19530")`。参数与官方 3.x 的 `milvus-lite server` 相同，合同见 [0012](decisions/0012-cli-server.md)。
 
 - `--data-dir` 不要求 `.db` 后缀。`--port 0` 自动分配端口，启动后打印的 ready 行显示实际地址。
-- 主机名只绑定解析结果中第一个成功 bind 的地址。当前验证的 pymilvus 2.6.18 / 3.0.4 会丢失 IPv6 URI 的方括号，使用这两条 SDK 时应绑定 `127.0.0.1`。
+- 主机名只绑定解析结果中第一个成功 bind 的地址。当前验证的 pymilvus 2.6.19 / 3.0.5 会丢失 IPv6 URI 的方括号，使用这两条 SDK 时应绑定 `127.0.0.1`。
 - 默认监听 `0.0.0.0`，即所有网卡；服务没有认证与 TLS，只在本机使用时请显式指定回环地址。
 - `--max-workers` 控制引擎 RPC 的阻塞线程池，CLI 默认 10，嵌入服务的上限为 512；检索的计算池与后台维护线程独立。
 - 退出码：argparse 的语法或数值错误退出 2；带方括号的主机格式错误、启动或停止失败退出 1。数值与格式校验在占用资源之前完成，DNS 或 bind 失败时可能已经创建了数据目录。任何存储收尾失败（包括因目录持久化未确认而跳过最终 flush）都会使显式停止报错、CLI 退出 1；退出 0 不能证明全部文件已确认持久化。

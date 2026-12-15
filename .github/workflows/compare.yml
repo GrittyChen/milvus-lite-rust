@@ -183,7 +183,7 @@ jobs:
             .venv/bin/maturin develop -m crates/py/Cargo.toml --release --locked --uv
             uv pip freeze --python .venv/bin/python
           fi
-      - name: 差分（pymilvus 3.0.4）
+      - name: 差分（pymilvus 3.0.5）
         if: matrix.suite == 'diff-3.0'
         env:
           MILVUS_LITE_3X_PYTHON: ${{ runner.temp }}/ref25/bin/python
@@ -196,7 +196,7 @@ jobs:
           .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite tests/dump/diff \
             --out "$RUNNER_TEMP/dump-plan" --shards 1 --order round-robin --expect 20 --expect-group 0
           .venv/bin/python tests/sharding/shard.py run --plan "$RUNNER_TEMP/dump-plan/plan.json" --out "$RUNNER_TEMP/dump-run"
-      - name: 差分（pymilvus 2.6.18，安装 wheel，仓库外运行）
+      - name: 差分（pymilvus 2.6.19，安装 wheel，仓库外运行）
         if: matrix.suite == 'diff-2.6'
         env:
           MILVUS_LITE_3X_PYTHON: ${{ runner.temp }}/ref25/bin/python

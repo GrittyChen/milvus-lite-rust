@@ -32,8 +32,9 @@ REPO = Path(__file__).resolve().parents[2]
 CONSTRAINTS = REPO / ".github/ci/requirements/sdk30.txt"
 PLATFORM_TAGS = {"macos-arm64": "macosx_11_0_arm64", "macos-x86_64": "macosx_11_0_x86_64",
                  "linux-aarch64": "manylinux_2_28_aarch64", "linux-x86_64": "manylinux_2_28_x86_64"}
-# venv 的解释器请求：默认取驱动主机的架构；macOS x86_64 显式要 x86_64 的 CPython，Apple 芯片上经 Rosetta 执行
-PYTHON_REQUESTS = {"macos-x86_64": "cpython-3.12-macos-x86_64"}
+# venv 的解释器请求：Linux 走容器架构；macOS 两个平台都显式固定架构，避免 Apple 芯片上同时装有更高补丁版的
+# x86_64 CPython 时 `uv venv -p 3.12` 为 macos-arm64 误选 Rosetta 解释器。
+PYTHON_REQUESTS = {"macos-arm64": "cpython-3.12-macos-aarch64", "macos-x86_64": "cpython-3.12-macos-x86_64"}
 DOCKER_PLATFORMS = {"linux-aarch64": "linux/arm64", "linux-x86_64": "linux/amd64"}
 GRAPH_REFERENCE = "0.9.0rc2"    # 为 < 0.8.0rc1 目录建图的对照版本（与新版本同样的确定性构建）
 STEP_TIMEOUT = 1800

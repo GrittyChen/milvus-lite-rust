@@ -48,7 +48,6 @@ env:
   # tag 推送没有 inputs，按正式运行处理。版本号由前置检查从 tag 名或输入得出，各 job 经 needs.precheck.outputs 取得。
   MODE: ${{ inputs.dry_run && 'dry-run' || 'release' }}
   REFERENCE_COMMIT: dc962283f5a860e2220ed2755e532c30c451b26d
-  ORJSON_SDIST_URL: https://files.pythonhosted.org/packages/source/o/orjson/orjson-3.13.0.tar.gz
   # 参照环境的 jieba 只有 sdist：固定哈希后在 jieba job 中构建一次（0036 决策 G，哈希在 .github/ci/jieba_wheel.py）。
   JIEBA_SDIST_URL: https://files.pythonhosted.org/packages/source/j/jieba/jieba-0.42.1.tar.gz
 
@@ -143,44 +142,6 @@ jobs:
             ${{ runner.temp }}/identity/source-identity.json
             ${{ runner.temp }}/identity/source-inputs.json
             ${{ runner.temp }}/identity/product-inputs.json
-          if-no-files-found: error
-          retention-days: 30
-
-  orjson:
-    # Linux CPython 3.15 的唯一现场编译例外（0021 第 11 条）：独立 job，只有默认的 contents: read。
-    needs: identity
-    name: orjson (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            os: ubuntu-24.04
-            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
-          - arch: aarch64
-            os: ubuntu-24.04-arm
-            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6
-    runs-on: ${{ matrix.os }}
-    container: ${{ matrix.container }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: 环境
-        run: bash .github/ci/release_env.sh rust
-      - name: 构建
-        run: |
-          sha=$("$DEV_PY" -c 'import sys; sys.path.insert(0, "tests/release"); import orjson_wheel; print(orjson_wheel.SDIST_SHA256)')
-          "$DEV_PY" .github/ci/fetch.py file --url "$ORJSON_SDIST_URL" --sha256 "$sha" --out "$RUNNER_TEMP/orjson-3.13.0.tar.gz"
-          "$DEV_PY" tests/release/orjson_wheel.py build --sdist "$RUNNER_TEMP/orjson-3.13.0.tar.gz" --python "$PY315" \
-            --maturin "$(dirname "$DEV_PY")/maturin" --work-dir "$RUNNER_TEMP/orjson-work" --out "$RUNNER_TEMP/orjson" \
-            --record "$RUNNER_TEMP/orjson/record.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: orjson-${{ matrix.arch }}
-          path: ${{ runner.temp }}/orjson
           if-no-files-found: error
           retention-days: 30
 
@@ -382,7 +343,7 @@ jobs:
   tests:
     # 第 9 条在四个标准层的门槛；Linux 在固定 manylinux_2_28 镜像中以非 root（UID 1001，托管机器工作区属主）运行，
     # 只在 root 下执行的权限用例属源码级门槛，由 CI 快速层在宿主机上以 root 覆盖。
-    needs: [precheck, build, orjson, jieba]
+    needs: [precheck, build, jieba]
     name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
@@ -395,12 +356,10 @@ jobs:
             os: ubuntu-24.04
             image: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
             tag: manylinux_2_28_x86_64
-            arch: x86_64
           - scope: linux-aarch64
             os: ubuntu-24.04-arm
             image: quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6
             tag: manylinux_2_28_aarch64
-            arch: aarch64
         include:
           - part: diff-3.0
             platform:
@@ -408,7 +367,6 @@ jobs:
               os: ubuntu-24.04
               image: quay.io/pypa/manylinux_2_28_x86_64@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae
               tag: manylinux_2_28_x86_64
-              arch: x86_64
     runs-on: ${{ matrix.platform.os }}
     container:
       image: ${{ matrix.platform.image }}
@@ -461,11 +419,6 @@ jobs:
           name: build-linux-x86_64
           path: ${{ runner.temp }}/build-sdist
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: matrix.part == 'python' && matrix.platform.arch != ''
-        with:
-          name: orjson-${{ matrix.platform.arch }}
-          path: ${{ runner.temp }}/orjson
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: matrix.part == 'diff-3.0'
         with:
           name: jieba
@@ -508,37 +461,27 @@ jobs:
         run: |
           . .github/ci/crash_capture.sh
           record() { "$DEV_PY" tests/release/stage.py --dir "$STAGES" --scope "$SCOPE" "$@"; }
-          expect=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" python-3.10-3.0.4 collected)
+          expect=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" python-3.10-3.0.5 collected)
           req=.github/ci/requirements
           for python in 3.10 3.15; do
-            for sdk in 2.6.18 3.0.4; do
+            for sdk in 2.6.19 3.0.5; do
               constraints="$req/sdk30.txt"
-              [ "$sdk" = 2.6.18 ] && constraints="$req/sdk26.txt"
-              [ "$sdk" = 2.6.18 ] && [ "$python" = 3.15 ] && constraints="$req/sdk26-py315.txt"
+              [ "$sdk" = 2.6.19 ] && constraints="$req/sdk26.txt"
+              [ "$sdk" = 2.6.19 ] && [ "$python" = 3.15 ] && constraints="$req/sdk26-py315.txt"
               interpreter="PY3${python#3.}"
-              # glibc 2.28 上 orjson 只有本运行构建的 cp315 wheel（0021 第 11 条），两条 SDK 共用同一份，构建记录写入阶段环境。
-              unset UV_FIND_LINKS ORJSON_RECORD
-              if [ "$python" = 3.15 ] && [ -d "$RUNNER_TEMP/orjson" ]; then
-                export UV_FIND_LINKS="$RUNNER_TEMP/orjson" ORJSON_RECORD="$RUNNER_TEMP/orjson/record.json"
-              fi
               "$DEV_PY" tests/packaging/run_acceptance.py --work-dir "$RUNNER_TEMP/acc-$python-$sdk" \
                 --python "${!interpreter}" --sdk "$sdk" --constraints "$constraints" --wheel "$WHEEL" --sdist "$SDIST" \
                 --suite --suite-expect "$expect" | tee "$RUNNER_TEMP/acc-$python-$sdk.json"
-              if [ -n "${ORJSON_RECORD:-}" ]; then
-                "$DEV_PY" tests/release/orjson_wheel.py check-installed --record "$ORJSON_RECORD" \
-                  --python "$RUNNER_TEMP/acc-$python-$sdk/sdk/bin/python"
-              fi
               record --stage "python-$python-$sdk" --acceptance "$RUNNER_TEMP/acc-$python-$sdk.json"
             done
           done
-          unset UV_FIND_LINKS ORJSON_RECORD
           # tests/dump/e2e 只在 3.10 运行（BulkWriter 的 pyarrow 没有 cp315 wheel）：在上面已装正式 wheel 的环境上
           # 叠装同版本的超集锁，仓库外运行以导入已安装的 wheel（0037「测试」）。
           mkdir "$RUNNER_TEMP/outside-dump"
-          for sdk in 2.6.18 3.0.4; do
+          for sdk in 2.6.19 3.0.5; do
             env_py="$RUNNER_TEMP/acc-3.10-$sdk/sdk/bin/python"
             dump_req="$req/dump30.txt"
-            [ "$sdk" = 2.6.18 ] && dump_req="$req/dump26.txt"
+            [ "$sdk" = 2.6.19 ] && dump_req="$req/dump26.txt"
             uv pip install -q --python "$env_py" --no-build -r "$dump_req"
             collected=$("$DEV_PY" tests/release/scorecard.py expect "$SCOPE" "dump-3.10-$sdk" collected)
             "$DEV_PY" tests/sharding/shard.py plan --python "$env_py" --suite "$PWD/tests/dump/e2e" --cwd "$RUNNER_TEMP/outside-dump" \
@@ -549,7 +492,7 @@ jobs:
           for python in 3.11 3.12 3.13 3.14; do
             interpreter="PY3${python#3.}"
             "$DEV_PY" tests/packaging/run_acceptance.py --work-dir "$RUNNER_TEMP/smoke-$python" --python "${!interpreter}" \
-              --sdk 3.0.4 --constraints "$req/sdk30.txt" --wheel "$WHEEL" --sdist "$SDIST"
+              --sdk 3.0.5 --constraints "$req/sdk30.txt" --wheel "$WHEEL" --sdist "$SDIST"
             "$RUNNER_TEMP/smoke-$python/sdk/bin/python" tests/platform/feature_smoke.py --repo . --work-dir "$RUNNER_TEMP/smoke-$python/features"
             record --stage "smoke-$python"
           done
@@ -571,7 +514,7 @@ jobs:
           "$DEV_PY" .github/ci/jieba_wheel.py check-installed --record "$RUNNER_TEMP/jieba/record.json" \
             --wheel "$RUNNER_TEMP/jieba/jieba-0.42.1-py3-none-any.whl" --python "$ref/bin/python"
           # 与对照层的 3.0 线相同（分片数同对照层的 Linux），Python 侧改为本运行构建的正式 wheel（候选结果 job 与装配清单交叉核对），并核对实际加载的原生模块。
-          sdk=3.0.4
+          sdk=3.0.5
           uv venv -q -p "$PY312" "$RUNNER_TEMP/w30"
           uv pip install -q --python "$RUNNER_TEMP/w30/bin/python" --no-build -r "$req/sdk30.txt" && uv pip install -q --python "$RUNNER_TEMP/w30/bin/python" --no-deps "$WHEEL"
           py="$RUNNER_TEMP/w30/bin/python"
@@ -599,9 +542,9 @@ jobs:
           record() { "$DEV_PY" tests/release/stage.py --dir "$STAGES" --scope "$SCOPE" "$@"; }
           req=.github/ci/requirements
           mkdir "$RUNNER_TEMP/outside"
-          for sdk in 2.6.18 3.0.4; do
+          for sdk in 2.6.19 3.0.5; do
             venv="$RUNNER_TEMP/fi-$sdk"; py="$PY312"; constraints="$req/sdk30.txt"
-            [ "$sdk" = 2.6.18 ] && py="$PY310" && constraints="$req/sdk26.txt"
+            [ "$sdk" = 2.6.19 ] && py="$PY310" && constraints="$req/sdk26.txt"
             uv venv -q -p "$py" "$venv"
             uv pip install -q --python "$venv/bin/python" --no-build -r "$constraints" && uv pip install -q --python "$venv/bin/python" --no-deps "$FI_WHEEL"
             (cd "$RUNNER_TEMP/outside" && "$DEV_PY" "$GITHUB_WORKSPACE/tests/release/native_check.py" --python "$venv/bin/python" --wheel "$FI_WHEEL")
@@ -639,7 +582,7 @@ jobs:
   tests-mac-x86_64:
     # 与 tests 相同的步骤。macOS 并发是账户级的 5 个，两个平台各自限流（Intel 3、arm64 2，合计不超过 5）：arm64
     # 构建后即开始，不等 Intel 构建；Intel 的三个 part 在其构建完成后一起放行，长杆 python 不必排队（0039 第 9 条）。
-    needs: [precheck, build, build-mac-x86_64, orjson, jieba]
+    needs: [precheck, build, build-mac-x86_64, jieba]
     name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
@@ -650,7 +593,6 @@ jobs:
           - scope: macos-x86_64
             os: macos-15-intel
             tag: macosx_11_0_x86_64
-            arch: ""
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 120
     env:
@@ -660,7 +602,7 @@ jobs:
     steps: *tests-steps
 
   tests-mac-arm64:
-    needs: [precheck, build, orjson, jieba]
+    needs: [precheck, build, jieba]
     name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
@@ -671,7 +613,6 @@ jobs:
           - scope: macos-arm64
             os: macos-15
             tag: macosx_11_0_arm64
-            arch: ""
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 120
     env:
@@ -977,7 +918,7 @@ jobs:
   candidate:
     # 只接受全部前序 job 为 success；随后生成候选结果与最终 SHA256SUMS（0021 第 12 条）。
     if: always()
-    needs: [precheck, identity, orjson, jieba, build, build-mac-x86_64, assemble, tests, tests-mac-x86_64, tests-mac-arm64,
+    needs: [precheck, identity, jieba, build, build-mac-x86_64, assemble, tests, tests-mac-x86_64, tests-mac-arm64,
             linux-system, pid1, sdist, previous-reader]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

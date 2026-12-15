@@ -360,9 +360,9 @@ def test_signing_and_publishing_mutations_detected(mutate):
 
 # 0039 第 8 条的依赖表（另加 precheck：版本号经 needs.precheck.outputs 取得）；candidate 依赖签发之前的全部 job，
 # 由 speedup_problems 另行核对。
-NEEDS = {"assemble": ["precheck", "build", "build-mac-x86_64"], "tests": ["precheck", "build", "orjson", "jieba"],
-         "tests-mac-x86_64": ["precheck", "build", "build-mac-x86_64", "orjson", "jieba"],
-         "tests-mac-arm64": ["precheck", "build", "orjson", "jieba"],
+NEEDS = {"assemble": ["precheck", "build", "build-mac-x86_64"], "tests": ["precheck", "build", "jieba"],
+         "tests-mac-x86_64": ["precheck", "build", "build-mac-x86_64", "jieba"],
+         "tests-mac-arm64": ["precheck", "build", "jieba"],
          # 其余验收 job 仍在装配之后（0039 第 8 条「不变」）。
          "linux-system": ["precheck", "assemble"], "pid1": ["precheck", "assemble"],
          "sdist": ["precheck", "assemble", "identity"], "previous-reader": ["precheck", "assemble"]}
@@ -528,9 +528,9 @@ def test_release_workflow_trigger_shape():
 
 @pytest.mark.parametrize("mutate", [
     replace("    needs: [precheck, build, build-mac-x86_64]\n", "    needs: [precheck, build]\n"),
-    replace("    needs: [precheck, build, orjson, jieba]\n    name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})\n    strategy:\n      fail-fast: false\n      matrix:\n        # ",
-            "    needs: [precheck, assemble, orjson, jieba]\n    name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})\n    strategy:\n      fail-fast: false\n      matrix:\n        # "),
-    replace("    needs: [precheck, build, build-mac-x86_64, orjson, jieba]\n", "    needs: [precheck, build, orjson, jieba]\n"),
+    replace("    needs: [precheck, build, jieba]\n    name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})\n    strategy:\n      fail-fast: false\n      matrix:\n        # ",
+            "    needs: [precheck, assemble, jieba]\n    name: tests (${{ matrix.platform.scope }}, ${{ matrix.part }})\n    strategy:\n      fail-fast: false\n      matrix:\n        # "),
+    replace("    needs: [precheck, build, build-mac-x86_64, jieba]\n", "    needs: [precheck, build, jieba]\n"),
     replace(" tests-mac-x86_64, tests-mac-arm64,\n", " tests-mac-x86_64,\n"),
     replace("      max-parallel: 3\n", "      max-parallel: 5\n"),
     replace("      max-parallel: 2\n", ""),

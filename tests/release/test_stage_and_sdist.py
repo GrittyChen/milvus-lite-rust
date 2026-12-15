@@ -16,17 +16,17 @@ ENV = {k: "v" for k in scorecard.environment_keys("linux-x86_64")}
 
 
 def test_write_stage_and_merge(tmp_path):
-    stage.write(tmp_path, "linux-x86_64", "dump-diff-3.0.4", {"collected": 20, "executed": 20, "group": 0}, ENV)
+    stage.write(tmp_path, "linux-x86_64", "dump-diff-3.0.5", {"collected": 20, "executed": 20, "group": 0}, ENV)
     stage.write(tmp_path, "sdist", "build-root", {}, ENV)
     merged = c.merge_stages(sorted(tmp_path.iterdir()))
-    assert merged["linux-x86_64"]["dump-diff-3.0.4"]["counts"]["collected"] == 20
+    assert merged["linux-x86_64"]["dump-diff-3.0.5"]["counts"]["collected"] == 20
     assert merged["sdist"]["build-root"] == {"returncode": 0, "counts": {}, "environment": ENV}
 
 
 @pytest.mark.parametrize("scope, name, counts, message", [
-    ("linux-x86_64", "dump-diff-3.0.4", {"collected": 19, "executed": 19, "group": 0}, "do not match"),
-    ("linux-x86_64", "dump-diff-3.0.4", {"collected": 20, "executed": 20}, "do not match"),
-    ("macos-arm64", "differential-3.0.4", {"collected": 877, "executed": 877, "group": 408}, "unknown stage"),
+    ("linux-x86_64", "dump-diff-3.0.5", {"collected": 19, "executed": 19, "group": 0}, "do not match"),
+    ("linux-x86_64", "dump-diff-3.0.5", {"collected": 20, "executed": 20}, "do not match"),
+    ("macos-arm64", "differential-3.0.5", {"collected": 877, "executed": 877, "group": 408}, "unknown stage"),
     ("macos-arm64", "pid1", {}, "unknown stage"),
     ("nowhere", "x", {}, "unknown stage"),
 ])
@@ -168,20 +168,6 @@ def test_pid1_image_environment(tmp_path, monkeypatch):
     with pytest.raises(c.CandidateError, match="pinned"):
         c.check_stage("linux-aarch64", "pid1", result)
     assert "pid1_image" not in stage.environment("macos-arm64")
-
-
-def test_orjson_environment(tmp_path, monkeypatch):
-    monkeypatch.delenv("ORJSON_RECORD", raising=False)
-    assert stage.environment("linux-aarch64")["orjson_cp315"] == "not-used"
-    record = tmp_path / "record.json"
-    record.write_text(json.dumps({"sdist": {"sha256": "d" * 64, "version": "3.13.0"},
-                                  "wheel": {"name": "orjson-3.13.0-cp315-cp315-manylinux_2_28_aarch64.whl", "sha256": "c" * 64,
-                                            "elf_machine": "aarch64", "max_glibc": "2.28"},
-                                  "toolchain": {"rustc": "rustc 1.98.1", "maturin": "maturin 1.15.0"}}))
-    monkeypatch.setenv("ORJSON_RECORD", str(record))
-    value = stage.environment("linux-aarch64")["orjson_cp315"]
-    assert value.startswith("orjson-3.13.0-cp315") and "max-glibc 2.28" in value and "maturin 1.15.0" in value
-    assert "orjson_cp315" not in stage.environment("macos-arm64")
 
 
 def test_build_environment(tmp_path):
