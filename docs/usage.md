@@ -115,7 +115,7 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 
 ## 性能
 
-以下是同机对照（原生 x86_64 服务器容器，稠密向量为 128 维 FLAT，稀疏与 BM25 为 `SPARSE_INVERTED_INDEX`，各记录中的数据集与轮次），只适用于各自记录中的测量场景，不保证任意负载都优于官方 2.5.1 或 3.x。
+以下是同机对照（原生 x86_64 服务器容器，稠密向量为 128 维（集合 `p` 为 8 维）FLAT，稀疏与 BM25 为 `SPARSE_INVERTED_INDEX`，各记录中的数据集与轮次），只适用于各自记录中的测量场景，不保证任意负载都优于官方 2.5.1 或 3.x。
 
 | 场景 | 本实现 | 2.5.1 | 3.x | 记录 |
 | --- | --- | --- | --- | --- |
@@ -124,11 +124,13 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 | 百万行写入并 flush 后的服务端内存（Linux） | 约 742 MiB | 约 930 MiB | — | [分配器保留内存](testing/allocator-retention.md) |
 | 百万行写入期间的进程内存峰值 | 约 1229–1309 MiB | 约 940 MiB | — | [Parquet 行组上限](testing/parquet-row-group-memory.md) |
 | 百万行 nq1000、limit 1000 检索，不含客户端构造结果 / 全程 | 1.8–1.9 s / 4.4–4.5 s | 2.55 s / 5.35 s | 单次约 200 s，未完成测量 | [大 limit 检索](testing/large-limit-search-performance.md) |
-| 百万行过滤计数：`like` 前缀 / 后缀 | 2.98–3.02 / 1.93–2.43 ms | 13.2–13.5 / 126–127 ms | 2142 ms / 未测 | [过滤性能](testing/filter-performance.md#块粒度统一0047) |
-| 百万行过滤计数：`$meta["k"] > 500` | 24.2–26.3 ms | 103–105 ms | 29234 ms | 同上 |
-| 百万行过滤计数：`(tag > 10 and tag < 300) or name == "n42"` | 1.53–1.66 ms | 5.26–5.45 ms | 未测 | 同上 |
+| 百万行过滤计数：`score > 10.5 and score <= 60.25` / `id in [1..5]` | 1.27 / 1.03 ms | 2.36 / 1.94 ms | 26.3 / 1.51 s | [0050 性能对照](testing/0050-filter-closure-performance.md) |
+| 百万行过滤计数：`like` 前缀 / 后缀 | 2.38 / 2.13 ms | 11.78 / 126.71 ms | 2.14 / 2.09 s | 同上 |
+| 百万行过滤计数：`$meta["k"] > 500` / `j["k"] > 500 and tag > 700` | 22.83 / 16.13 ms | 103.19 / 38.90 ms | 28.6 / 24.4 s | 同上 |
+| 百万行过滤计数：`(tag > 10 and tag < 300) or name == "n42"` | 1.17 ms | 6.04 ms | 15.7 s | 同上 |
 | 30 万行未 flush 稀疏检索：`nq1` / `nq32` | 2.50 / 28.88 ms | 19.59 / 62.63 ms | 10 万行已达 7.9 / 14.9 s | [0048 性能对照](testing/0048-memtable-sparse-cache-performance.md) |
-| 30 万行未 flush BM25 检索：`nq1` / `nq32` | 1.50 / 5.75 ms | 2.35 / 12.69 ms | 10 万行已达 4.4 / 9.6 s | [0049 性能对照](testing/0049-bm25-batch-search-performance.md)（3.x 见 [0048 性能对照](testing/0048-memtable-sparse-cache-performance.md)） |
+| 30 万行未 flush BM25 检索：`nq1` / `nq32`（无过滤） | 1.60 / 7.16 ms | 2.48 / 12.18 ms | 10 万行已达 4.4 / 9.6 s | [0050 性能对照](testing/0050-filter-closure-performance.md)（3.x 见 [0048 性能对照](testing/0048-memtable-sparse-cache-performance.md)） |
+| 30 万行未 flush BM25 带过滤检索：`nq1` / `nq32`（`n < 150000`） | 2.07 / 6.82 ms | 2.47 / 10.02 ms | 10 万行 `nq1` 已达 3.8 s | 同上 |
 | 50 万行已提交 BM25 检索：`nq1` / `nq32` / `nq64` | 1.31 / 6.48 / 11.00 ms | 3.13 / 15.02 / 26.53 ms | 1.38 / 33.8 / 67.4 s | [0049 性能对照](testing/0049-bm25-batch-search-performance.md) |
 
 写入期间的峰值仍高于 2.5.1，见上文「后台维护与内存」。批量检索的对照见[批量检索记录](testing/batch-search-performance.md)，只在原生 x86_64 上测得。

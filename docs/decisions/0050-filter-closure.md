@@ -1,6 +1,6 @@
 # 0050：过滤全路径性能收口与未 Flush 稀疏/BM25 列式过滤
 
-- 状态：**设计中**（待评审后按步骤实施并经服务器 10 轮验收）。
+- 状态：**已实现并验收通过（2026-12-15）**，见[性能对照与验收](../testing/0050-filter-closure-performance.md)。参照版本 `dc96228`。
 - 日期：2026-12-15。
 - 前置：[0045 过滤求值并行](0045-filter-parallel.md)、[0046 Python 后端过滤](0046-python-backend-filter.md)（含第 2 步逐行零堆操作、第 3 步按节奏提交、残余风险第 2 层与第 4 步组合条件先筛）、[0047 块粒度统一](0047-chunk-granularity.md)、[0048 memtable 的稀疏/BM25 缓存](0048-memtable-sparse-cache.md)、[0049 BM25 批量与单条检索加速](0049-bm25-batch-search.md)、[过滤表达式性能](../testing/filter-performance.md)。
 

@@ -34,3 +34,4 @@
 | 2026-12-14 | 49362287078 | 1 | rust (ubuntu-24.04) | deep_string_json_limits_do_not_depend_on_serdes_storage_limit | 3d88723 按 #385 停止解码动态字段字符串，但该集成测试仍将 blob 存于动态字段 | 缺陷，bac2a9b 修复 |
 | 2026-12-14 | 49362287078 | 1 | rust (ubuntu-24.04-arm) | deep_string_json_limits_do_not_depend_on_serdes_storage_limit | 3d88723 按 #385 停止解码动态字段字符串，但该集成测试仍将 blob 存于动态字段 | 缺陷，bac2a9b 修复 |
 | 2026-12-14 | 49362287078 | 1 | rust (macos-15) | deep_string_json_limits_do_not_depend_on_serdes_storage_limit | 3d88723 按 #385 停止解码动态字段字符串，但该集成测试仍将 blob 存于动态字段 | 缺陷，bac2a9b 修复 |
+| 2026-12-14 | 49407650224 | 1 | rust (ubuntu-24.04) | presorted_query_early_stop_matches_full_query_and_preserves_errors | 504d058 新增单测通过 Db 建 5 个小段，后台 compaction 在取快照前将 5 段合并为 2 段导致下标 4 越界 | 缺陷，09c3e03 修复 |

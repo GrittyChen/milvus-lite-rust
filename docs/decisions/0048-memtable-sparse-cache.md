@@ -106,7 +106,7 @@ N 为 0 时不打分，与现在相同。df 按不同的查询词在计算池上
 
 ### 逐行过滤分段并行
 
-memtable 的过滤仍走 Python 路线逐行求值，这是 3.x 的语义，不改成列式。`python::evaluate_tree` 没有跨行状态，按块序切段在计算池上求值，结果清掉各块的有效位。任何一段出错就回到原路线，由它按行位次串行求值并报出第一个错误，所以这里不需要排序。
+memtable 的过滤仍走 Python 路线逐行求值，这是 3.x 的语义，不改成列式。`python::evaluate_tree` 没有跨行状态，按块序切段在计算池上求值，结果清掉各块的有效位。任何一段出错就回到原路线，由它按行位次串行求值并报出第一个错误，所以这里不需要排序。后续 [0050](0050-filter-closure.md#支柱-4未-flush-memtable-稀疏bm25-列式快路径过滤) 在严格满足与 Python 逐位等价的白名单子树（`PythonEquiv`）上为 `RecordFilter` 增加块级列式快路径，遇到不满足白名单的表达式、可空 `in` 含 null 块或 `int64 > 2^53` 与浮点比较时无缝落回本节的 Python 分段并行路径（[0050 验收记录](../testing/0050-filter-closure-performance.md#3-30-万行未-flush-memtable-bm25关口-3)）。
 
 段长、并行门槛、按节奏提交与并发准入沿用 [0045](0045-filter-parallel.md)、[0046](0046-python-backend-filter.md) 的 `FilterGrain`；取不到名额时在调用线程上求值，并沿用 `Compute::serial_filter()` 计数。
 
