@@ -8,7 +8,7 @@
 
 - **pymilvus 代码不用改**：与官方相同的 `milvus_lite` 模块和 `milvus-lite` 命令，支持 pymilvus 2.6 与 3.0；对外行为以官方 3.x 为准，差异逐项登记。
 - **与官方 3.x 的数据目录双向互通**：沿用 3.x 的文件格式，两边可以交替打开同一个目录。
-- **更快**：服务端不受 GIL 与 Python 解释器开销限制；与 2.5.1、3.x 的同机对照（含内存，以及建 HNSW 时内存高于 2.5.1 的情形）见[性能](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/usage.md#性能)与[已知限制](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/compatibility.md#已知限制)。
+- **更快**：服务端不受 GIL 与 Python 解释器开销限制；与 2.5.1、3.x 的同机对照（含内存，以及建 HNSW / AUTOINDEX 时内存高于 2.5.1 的情形）见[性能](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/usage.md#性能)与[已知限制](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/compatibility.md#已知限制)。
 - **只依赖 Rust**：不需要 FAISS、CMake 或系统 protoc。
 
 ## 安装
@@ -71,7 +71,7 @@ milvus-lite dump -d ./demo.db -c docs -p ./dump
 
 ## 支持范围
 
-覆盖 pymilvus 的常用功能：数据增删改查与 flush、标量与向量字段、向量检索与过滤、全文检索与混合检索、分区与多数据库管理等。各类索引定义都可以创建：HNSW 在后台建图检索，其余索引按精确检索与扫描执行。不支持的功能返回 `UNIMPLEMENTED`，不会静默成功。完整的支持范围、与 3.x 的差异、未实现清单与降级影响见[兼容性说明](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/compatibility.md)。
+覆盖 pymilvus 的常用功能：数据增删改查与 flush、标量与向量字段、向量检索与过滤、全文检索与混合检索、分区与多数据库管理等。各类索引定义都可以创建：HNSW 与 AUTOINDEX 在后台建图检索，其余索引按精确检索与扫描执行。不支持的功能返回 `UNIMPLEMENTED`，不会静默成功。完整的支持范围、与 3.x 的差异、未实现清单与降级影响见[兼容性说明](https://github.com/GrittyChen/milvus-lite-rust/blob/main/docs/compatibility.md)。
 
 ## 平台
 

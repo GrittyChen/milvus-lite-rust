@@ -1,6 +1,6 @@
 # 0053：AUTOINDEX 启用 HNSW 索引
 
-- 状态：设计待实施（参照实现 `dc96228`）。
+- 状态：已实现并完成服务器验收（待推送补录远端 CI 与 Compare 运行链接；验收记录：[0053 验收记录](../testing/0053-autoindex-hnsw-acceptance.md)；参照实现 `dc96228`）。
 - 日期：2026-12-16。
 - 依据：[0002 数据目录互通](0002-data-dir-compat.md)、[0014 索引定义、DropIndex 与过滤表达式](0014-index-definitions-and-filter-expressions.md)、[0041 HNSW 向量索引](0041-hnsw.md)、[0043 版本与兼容承诺](0043-version-and-compatibility-commitments.md)、[0052 多桶分区 Flush 峰值收敛、HNSW 建图检索加速与紧凑 CSR 图格式](0052-hnsw-and-partition-flush.md)。
 
@@ -80,7 +80,7 @@ pub(crate) fn uses_hnsw_graph(index_type: &str) -> bool {
 - **升级（旧版 `0.1.0rc1`–`1.2.0` → 本实现）**：旧版写出的 `AUTOINDEX` 目录无 `.hnsw.mlrs`；升级打开并 `load` 后，单段 `≥ 10_000` 行的段在后台构建 `.hnsw.mlrs`（格式版本 2），构建完成前按 FLAT 检索，无数据迁移、零报错。
 - **降级（本实现 → 旧版）**：
   - 降级到 `< 0.8.0rc1`：`AUTOINDEX` 按 FLAT 检索，`.hnsw.mlrs` 原样保留、不读取；
-  - 降级到 `0.8.0rc1`–`1.2.0`：旧版 `AUTOINDEX` 同样按 FLAT 检索、不读 `.hnsw.mlrs`；若旧版发生 compaction 合并旧段、重开清理孤儿、`truncate_collection` 或 `CreateIndex(HNSW)`，旧版 `is_graph_file` / `parse_sidecar_name` / 预检仍识别并清理 `.hnsw.mlrs`；**唯一已知残余**：若在 `0.8.0rc1`–`1.2.0` 上对该集合执行 `DropIndex(AUTOINDEX)`，旧版 `index_files.rs` 只对 `spec.index_type == "HNSW"` 匹配 `.mlrs`，不会删除 `AUTOINDEX` 留下的 `.hnsw.mlrs`，该文件将作为无害孤儿留在磁盘，直至后续 compaction、`truncate_collection`、drop 集合、旧版 `CreateIndex(HNSW)`，或升级回本实现后新建 `AUTOINDEX` / `HNSW` 时由预检清理。该行为并入[兼容性说明「降级到旧版本」](../compatibility.md#降级到旧版本)既有 `HNSW 图文件（`.mlrs`）` 行（遵守 `tests/upgrade/test_upgrade_matrix.py` 对降级表行集的约束）；同步更新 `docs/compatibility.md`、`docs/usage.md`、`README.md`、`AGENTS.md` 及 `0002`、`0014`、`0041` 中的相关措辞。
+  - 降级到 `0.8.0rc1`–`1.2.0`：旧版 `AUTOINDEX` 同样按 FLAT 检索、不读 `.hnsw.mlrs`；若旧版发生 compaction 合并旧段、重开清理孤儿、`truncate_collection` 或 `CreateIndex(HNSW)`，旧版 `is_graph_file` / `parse_sidecar_name` / 预检仍识别并清理 `.hnsw.mlrs`；**唯一已知残余**：若在 `0.8.0rc1`–`1.2.0` 上对该集合执行 `DropIndex(AUTOINDEX)`，旧版 `index_files.rs` 只对 `spec.index_type == "HNSW"` 匹配 `.mlrs`，不会删除 `AUTOINDEX` 留下的 `.hnsw.mlrs`，该文件将作为无害孤儿留在磁盘，直至后续 compaction、`truncate_collection`、drop 集合、旧版 `CreateIndex(HNSW)`，或升级回本实现后新建 `AUTOINDEX` / `HNSW` 时由预检清理。该行为并入[兼容性说明「降级到旧版本」](../compatibility.md#降级到旧版本)既有「HNSW 图文件（`.mlrs`）」行（遵守 `tests/upgrade/test_upgrade_matrix.py` 对降级表行集的约束）；同步更新 `docs/compatibility.md`、`docs/usage.md`、`README.md`、`AGENTS.md` 及 `0002`、`0014`、`0041` 中的相关措辞。
 
 ## 正确性测试、变异检查与验收方案
 

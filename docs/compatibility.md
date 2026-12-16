@@ -34,21 +34,21 @@
 - 长期数据文件沿用 3.x 的 `schema.json`、Arrow IPC WAL、Parquet 与 manifest format 2 编码，不增加长期私有格式，与 3.x 双向互通；范围与约束见 [0002](decisions/0002-data-dir-compat.md)。互通受下文各功能的差异与「降级」一节的版本限制约束，不宣称兼容 3.x 的全部功能。
 - 改名与清空过程中各有一个短暂存在的私有意图文件（文件名与格式见 0002），由本实现重开时收尾。**降级到不含该功能的版本之前，须先用本实现正常打开并关闭一次。**
 - `schema.json`、`aliases.json`、`database_properties.json` 等共享 JSON 按与 3.x 相同的键排序格式写出。
-- 索引文件不互通：本实现不写 3.x 的索引侧车，也不读取其内容（只检查是否存在，见「索引」）。HNSW 的图写在 `indexes/<段>.<字段>.hnsw.mlrs`，3.x 会忽略它、按自己的方式重建索引；它只是缓存，丢失或损坏时本实现从数据重建。
+- 索引文件不互通：本实现不写 3.x 的索引侧车，也不读取其内容（只检查是否存在，见「索引」）。HNSW 与 AUTOINDEX 的图写在 `indexes/<段>.<字段>.hnsw.mlrs`，3.x 会忽略它、按自己的方式重建索引；它只是缓存，丢失或损坏时本实现从数据重建。
 - nullable 向量的空值存为 Arrow null，3.x 需要 pyarrow 26 及以上（因此需要 Python 3.11 及以上）才能打开含空值的集合，详见下文「nullable 稠密向量」。
 - Parquet 的行组更小（每组最多 65536 行、约 32 MiB），以限制写入时的内存峰值；两边的读取都不依赖行组数量（[0002 约束 9](decisions/0002-data-dir-compat.md)）。
 
 ## 索引
 
-- **HNSW** 建图检索（[0041](decisions/0041-hnsw.md)），纯 Rust 实现，参数 `M`、`efConstruction`、`ef` 的含义与默认值（16、200、64）与 3.x 相同。结果是近似的：返回的每一行都满足过滤与删除可见性，距离与 FLAT 对同一行算出的值逐位相同，但可能漏掉真正更近的行。与 3.x 的差异：
+- **HNSW 与 AUTOINDEX** 建图检索（[0041](decisions/0041-hnsw.md)、[0053](decisions/0053-autoindex-hnsw.md)），纯 Rust 实现，`AUTOINDEX`（pymilvus 快速建表默认使用）与显式 `HNSW` 共用同一套建图、落盘与检索规则，参数 `M`、`efConstruction`、`ef` 的含义与默认值（16、200、64）与 3.x 相同。结果是近似的：返回的每一行都满足过滤与删除可见性，距离与 FLAT 对同一行算出的值逐位相同，但可能漏掉真正更近的行（需要精确召回时请显式建 `FLAT` 或 `BRUTE_FORCE`）。与 3.x 的差异：
   - 实际束宽取 `max(ef, 候选窗口)`；某段的图返回不足窗口条数时（如过滤后剩下的行在图上走不到），该段改走 FLAT，因此与 FLAT 一样返回足 k 条。3.x 在 k 或窗口大于 ef 时召回明显下降，甚至返回不足 k 条。
   - 行数不足 1 万的段、内存中尚未落盘的数据、尚未建好图的段，以及过滤后有效行不多于实际束宽 800 倍的段，按 FLAT 精确检索；图搜索的距离计算超过该段有效行数时也改走 FLAT。3.x 只在有效行不多于 k 时才精确检索。
-  - 图在后台构建：load 与 CreateIndex 不等待，建好之前按 FLAT 检索，建好后自动切换；3.x 首次 load 与 loaded 状态下的 CreateIndex 会同步建完。构建失败时记录日志并重试，期间按 FLAT 检索，DescribeIndex 照常显示，load 不报错。多核时一张图在段内并行构建，建出的图与线程数、平台无关；新建的图与 1.0.1 及之前版本建出的不同（召回满足同一门槛）。图文件 `.hnsw.mlrs` 为私有缓存，经 [0052](decisions/0052-hnsw-and-partition-flush.md) 升级为紧凑 CSR 布局（格式版本 2），不改变图的边集与召回；打开旧版格式版本 1 的图文件时校验版本不符、静默作废并在后台重建为版本 2，不报错。
+  - 图在后台构建：load 与 CreateIndex 不等待，建好之前按 FLAT 检索，建好后自动切换；3.x 首次 load 与 loaded 状态下的 CreateIndex 会同步建完。构建失败时记录日志并重试，期间按 FLAT 检索，DescribeIndex 照常显示，load 不报错。多核时一张图在段内并行构建，建出的图与线程数、平台无关；新建的图与 1.0.1 及之前版本建出的不同（召回满足同一门槛）。图文件 `.hnsw.mlrs` 为私有缓存，由 `HNSW` 与 `AUTOINDEX` 共用，经 [0052](decisions/0052-hnsw-and-partition-flush.md) 升级为紧凑 CSR 布局（格式版本 2），不改变图的边集与召回；打开旧版格式版本 1 的图文件时校验版本不符、静默作废并在后台重建为版本 2，不报错。
   - `M`、`efConstruction`、`ef` 只接受整数、有限浮点数（截断）、ASCII 十进制整数字符串与布尔；其他写法（包括 Python `int()` 也接受的下划线分隔与非 ASCII 数字）以及 `M` 超过 512、`efConstruction` 超过 100000 时，不建图或不用图，按 FLAT 执行，不报错。3.x 对无法解析的值报错，对合法的大值照常构建。
-- 其余向量索引按 FLAT（精确暴力检索）执行，FLAT 同时是召回与距离口径的正确性基准。新建索引时，FLAT 与 BRUTE_FORCE 原生支持；AUTOINDEX（pymilvus 快速建表使用）、HNSW_SQ、IVF_FLAT、IVF_SQ8 可以创建并原样保存定义，向量仍按 FLAT 执行，召回不低于 ANN，但数据量大时更慢；3.x 的 AUTOINDEX 实际走 HNSW。需要 ANN 时请显式建 HNSW。这五种新建定义只接受 COSINE / L2 / IP；BM25 / NONE 返回 UNIMPLEMENTED，避免写出 3.x 无法 load 的定义。FLAT / BRUTE_FORCE 保持原有的度量校验。
+- 其余向量索引按 FLAT（精确暴力检索）执行，FLAT 同时是召回与距离口径的正确性基准。新建索引时，FLAT 与 BRUTE_FORCE 原生支持；HNSW_SQ、IVF_FLAT、IVF_SQ8 可以创建并原样保存定义，向量仍按 FLAT 执行，召回不低于 ANN，但数据量大时更慢。这五种基于 FAISS 的定义（AUTOINDEX、HNSW、HNSW_SQ、IVF_FLAT、IVF_SQ8）新建时只接受 COSINE / L2 / IP；BM25 / NONE 返回 UNIMPLEMENTED，避免写出 3.x 无法 load 的定义。FLAT / BRUTE_FORCE 保持原有的度量校验。
 - INVERTED 可以在 BOOL、INT8/16/32/64、FLOAT/DOUBLE、VARCHAR、TIMESTAMPTZ 字段上创建（JSON、ARRAY、GEOMETRY 不支持），过滤仍按扫描执行，结果可能与官方在已建索引数据上的结果不同。
 - DropIndex 的名字行为与 3.x 一致：普通字段名或匹配不到的名字删除全部索引；`<字段名>_idx` 或明确传入 field_name 才定向删除。集合需要先 release，删完全部索引后自动变为 Loaded。
-- 打开 3.x 写入的目录时，索引定义原样保留；load 成功后，HNSW 字段在后台建本实现自己的图（不读 3.x 的 `.idx`），其余向量索引按 FLAT、标量仍按扫描执行。3.x 自己也无法构建的索引类型（如 IVF_PQ、DISKANN、向量字段上的 INVERTED），在集合尚未 load 且已有 flush 落盘的数据（包括已删除的行）时，与 3.x 一样 load 报错。
+- 打开 3.x 写入的目录时，索引定义原样保留；load 成功后，HNSW 与 AUTOINDEX 字段在后台建本实现自己的图（不读 3.x 的 `.idx`），其余向量索引按 FLAT、标量仍按扫描执行。3.x 自己也无法构建的索引类型（如 IVF_PQ、DISKANN、向量字段上的 INVERTED），在集合尚未 load 且已有 flush 落盘的数据（包括已删除的行）时，与 3.x 一样 load 报错。
 - 存量的 AUTOINDEX、HNSW、HNSW_SQ、IVF_FLAT、IVF_SQ8 定义配 BM25 / NONE 时，如果集合尚未 load，且至少一个有物理行的当前 segment 缺少匹配的 3.x 侧车，load 与 3.x 一样报错（已删除的行仍计入）；匹配的侧车全有、只有 WAL 或已经 loaded 时不拒绝。侧车内容与构建参数不校验：3.x 因参数无效而 load 失败的目录，这里可能照常 load；参数与度量同时无效时，报错原因也可能不同。设计见 [0014](decisions/0014-index-definitions-and-filter-expressions.md)。
 
 ### 索引变更后的人工恢复
@@ -91,7 +91,7 @@
 以下返回 UNIMPLEMENTED 或不在范围内：
 
 - LoadPartitions / ReleasePartitions、snapshot 相关 RPC、AddCollectionField / AlterCollectionSchema，以及其他不在已实现清单里的 RPC；
-- 除 HNSW 外的其余 ANN 检索（AUTOINDEX、HNSW_SQ、IVF_FLAT、IVF_SQ8 的索引定义只保存、按 FLAT 执行，见「索引」）；
+- 除 HNSW 与 AUTOINDEX 外的其余 ANN 检索（HNSW_SQ、IVF_FLAT、IVF_SQ8 的索引定义只保存、按 FLAT 执行，见「索引」）；
 - TEXT_EMBEDDING function、Search 与 HybridSearch 顶层实际执行的 model rerank（外部 provider；HybridSearch 子请求里的 model 与 3.x 一样被忽略，不报错）、候选真正用到的 boost `random_score`；
 - `ARRAY<TIMESTAMPTZ>`、`ARRAY<GEOMETRY>`；
 - 向量默认值、在向量字段上过滤（如 `vec is null`），与 3.x 相同；
@@ -102,7 +102,7 @@
 ## 已知限制
 
 - **写入峰值内存**：Linux 上默认集合百万行写入峰值约 911 MiB，16 桶 partition key 百万行写入峰值经 [0052](decisions/0052-hnsw-and-partition-flush.md) 也已降至约 918 MiB，均低于 2.5.1 的约 937 MiB；macOS 默认系统分配器缓存下的内存占用仍较高，见[使用说明](usage.md#后台维护与内存)、[0051 验收](testing/0051-flush-peak-memory-performance.md)与 [0052 验收](testing/0052-hnsw-and-partition-flush-performance.md)。
-- **HNSW 的内存**：建了 HNSW 时，经 [0052](decisions/0052-hnsw-and-partition-flush.md) 改用紧凑 CSR 图格式（`.hnsw.mlrs` 版本 2）并释放建图临时堆后，百万行（M=16）图结构常驻内存与 `.hnsw.mlrs` 磁盘文件均由约 135 MiB 降至约 92 MiB（-32%），`benchmarks/hnsw/bench.py`（`id + v + tag(INT64)`）下百万行就绪 RSS 为约 808–841 MiB、重开 RSS 为约 841–844 MiB（[0052 验收](testing/0052-hnsw-and-partition-flush-performance.md)）。此前不同基准记录中 `2.5.1` 百万行 FLAT RSS 分别录得约 722 MiB（[0041](testing/0041-hnsw-performance.md)）与约 937 MiB（[0051](testing/0051-flush-peak-memory-performance.md)），同机受控对照已证实差异来自两份基准的 schema 不同（含标量 `cat + tag(VARCHAR 32)` 比仅 `id + vec` 在 25 万行上多占约 102–108 MiB，见 [0052 验收](testing/0052-hnsw-and-partition-flush-performance.md#5-关口-5251-内存口径标定3-轮)）。
+- **HNSW 与 AUTOINDEX 的内存**：建了 HNSW 或 AUTOINDEX（快速建表默认，单段达到 1 万行触发）时，经 [0052](decisions/0052-hnsw-and-partition-flush.md) 与 [0053](decisions/0053-autoindex-hnsw.md) 改用紧凑 CSR 图格式（`.hnsw.mlrs` 版本 2）并释放建图临时堆后，百万行（M=16）图结构常驻内存与 `.hnsw.mlrs` 磁盘文件均由约 135 MiB 降至约 92 MiB（-32%），`benchmarks/hnsw/bench.py`（`id + v + tag(INT64)`）下百万行就绪 RSS 为约 808–841 MiB、重开 RSS 为约 841–844 MiB（[0052 验收](testing/0052-hnsw-and-partition-flush-performance.md)；快速建表 `AUTOINDEX` 默认开启 `$meta` 动态列时百万行就绪/重开 RSS 为约 887–921 / 898–918 MiB，见 [0053 验收](testing/0053-autoindex-hnsw-acceptance.md)）。此前不同基准记录中 `2.5.1` 百万行 FLAT RSS 分别录得约 722 MiB（[0041](testing/0041-hnsw-performance.md)）与约 937 MiB（[0051](testing/0051-flush-peak-memory-performance.md)），同机受控对照已证实差异来自两份基准的 schema 不同（含标量 `cat + tag(VARCHAR 32)` 比仅 `id + vec` 在 25 万行上多占约 102–108 MiB，见 [0052 验收](testing/0052-hnsw-and-partition-flush-performance.md#5-关口-5251-内存口径标定3-轮)）。
 - **JSON 写入优化**：收益限于 [0018 已审的同机工况](testing/0018-json-write-acceptance.md)，不外推为任意 JSON、并发吞吐或全部写入路径。
 - **稀疏与 BM25 检索**：50 万行已提交数据上，稀疏与 BM25 的 `nq1` 及无过滤批量检索（`nq4`–`nq64`）均已快于 2.5.1（BM25 `nq32` 为 6.48 对 15.02 ms，`nq32` `limit=1000` 为 122.15 对 122.06 ms、与 2.5.1 持平）；未 flush 数据上，10 万与 30 万行稀疏 `nq1`/`nq32`（0048）、10 万行 BM25 `nq1`（0048）、30 万行 BM25 `nq1`/`nq32`（0049，5.75 对 12.69 ms）以及满足列式等价条件的 30 万行未 flush BM25 带过滤检索（0050：`nq1` 带过滤 2.07 对 2.47 ms、`nq32` 带过滤 6.82 对 10.02 ms）均已快于 2.5.1（10 万行未 flush BM25 `nq32` 未在 0049/0050 重测，0048 实测为 10.81 对 10.18 ms、区间重叠；未 flush 下不满足列式白名单的 JSON / 动态字段 / 数组等复杂过滤仍回退 Python 逐行过滤）（[0048 性能对照](testing/0048-memtable-sparse-cache-performance.md)、[0049 性能对照](testing/0049-bm25-batch-search-performance.md)、[0050 性能对照](testing/0050-filter-closure-performance.md)）。
 - **过滤**：百万行已提交数据上，基准集合 `f`（17 式）与 `p`（23 式）中全部 90/90 组与 2.5.1 可比的 count / Query / 带过滤检索项均已快于 2.5.1（包括 S1 范围/等值/主键 `in`、组合预筛如 `j["k"] > 500 and tag > 700` 与 `j["k"] > 500 and tag == 3`、以及 `array_contains*`，[0050 性能对照](testing/0050-filter-closure-performance.md)）；结果与 2.5.1、3.x 相同；存活行稀疏（大量删除且尚未合并）的场景没有测量。
@@ -128,6 +128,6 @@
 | `text_match` 分析器属性、稀疏向量、BM25 function、多向量字段 | 0.5.0rc1 | 明确拒绝（UNIMPLEMENTED） | 保留 |
 | GEOMETRY 字段 | 0.6.0rc1 | 明确拒绝（UNIMPLEMENTED） | 保留 |
 | jieba 分词器、nullable 稠密向量字段 | 0.7.0rc1 | load 时明确返回 UNIMPLEMENTED，可以 drop；升级回来后照常可用 | 保留 |
-| HNSW 图文件（`.mlrs`） | 0.8.0rc1 | 降级到 0.8.0rc1 之前版本时，HNSW 字段按 FLAT 精确检索，图文件原样保留、不读取（被合并段的图成为孤儿，升级回来时清理并在后台重建）；降级到 0.8.0rc1–1.2.0 时，因图文件升级为格式版本 2，旧版校验版本不符并静默作废、在后台按版本 1 重建，升级回来后同样按版本 2 重建 | 保留 |
+| HNSW 图文件（`.mlrs`） | 0.8.0rc1 | 降级到 0.8.0rc1 之前版本时，HNSW 与 AUTOINDEX 字段均按 FLAT 精确检索，图文件原样保留、不读取（被合并段的图成为孤儿，升级回来时清理并在后台重建）；降级到 0.8.0rc1–1.2.0 时，因图文件升级为格式版本 2，HNSW 集合旧版校验版本不符并静默作废、在后台按版本 1 重建（升级回来后按版本 2 重建）；AUTOINDEX 集合在旧版按 FLAT 检索、不读取 `.hnsw.mlrs`（旧版 compaction、重开孤儿清理、`truncate_collection` 或 `CreateIndex(HNSW)` 仍可清理该文件；若在旧版执行 `DropIndex(AUTOINDEX)`，`.hnsw.mlrs` 会作为无害孤儿留盘直至上述清理、drop 集合或升级后重建 `AUTOINDEX` / `HNSW` 时清除） | 保留 |
 
 各版本实测的降级边界见对应的[发行说明](releases/)。
