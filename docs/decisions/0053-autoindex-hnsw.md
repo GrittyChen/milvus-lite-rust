@@ -1,6 +1,6 @@
 # 0053：AUTOINDEX 启用 HNSW 索引
 
-- 状态：已实现并完成服务器验收（待推送补录远端 CI 与 Compare 运行链接；验收记录：[0053 验收记录](../testing/0053-autoindex-hnsw-acceptance.md)；参照实现 `dc96228`）。
+- 状态：已实现并完成服务器与远端全平台验收（验收记录：[0053 验收记录](../testing/0053-autoindex-hnsw-acceptance.md)；参照实现 `dc96228`）。
 - 日期：2026-12-16。
 - 依据：[0002 数据目录互通](0002-data-dir-compat.md)、[0014 索引定义、DropIndex 与过滤表达式](0014-index-definitions-and-filter-expressions.md)、[0041 HNSW 向量索引](0041-hnsw.md)、[0043 版本与兼容承诺](0043-version-and-compatibility-commitments.md)、[0052 多桶分区 Flush 峰值收敛、HNSW 建图检索加速与紧凑 CSR 图格式](0052-hnsw-and-partition-flush.md)。
 

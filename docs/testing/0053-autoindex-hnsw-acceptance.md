@@ -11,7 +11,7 @@
 
 ## 结论
 
-**本地/服务器 Rust 全量测试（默认、`fault-injection`、`filter-parallel-test`）、`tests/python/test_hnsw.py` 端到端测试、工具与降级表自检、3 项变异检查（6/6 目标用例）与服务器 100 万行快速建表端到端验证均已通过（全量 Python 775 项、3.x 互通 339 项、compaction 与差分回归待推送后由远端 CI 与 Compare 执行并补录）。真实 `MilvusClient.create_collection(name, dimension=128, metric_type="L2", auto_id=False)` 默认路径自动建出与显式 `HNSW` 逐字节同体积的 4 份 `.vector.hnsw.mlrs`（91.99 MiB），`recall@10 = 0.9760`（976/976 命中距离与 `FLAT` 逐位一致），较同机 `FLAT` 单条 `nq1` p50 快 5.3–7.1×（`1.23–1.65` 对 `8.73 ms`）、`nq100` 快 5.2–6.9×（`17.19–22.85` 对 `118.85 ms`）、8 客户端并发吞吐提升 44×（`6068–6129` 对 `137.0 QPS`），重开同步读入 0 重建且 `drop_index` 彻底清理全部图文件。**
+**本地/服务器 Rust 全量测试（默认、`fault-injection`、`filter-parallel-test`）、3 项变异检查（6/6 目标用例）、服务器 100 万行快速建表端到端验证，以及远端全平台 `CI`、`Compare`（含真实 3.x `AUTOINDEX` 共存与双清理互通 339 项、全量 Python 775 项与差分回归）和 `release.yml` 演练均已一次全绿通过。真实 `MilvusClient.create_collection(name, dimension=128, metric_type="L2", auto_id=False)` 默认路径自动建出与显式 `HNSW` 逐字节同体积的 4 份 `.vector.hnsw.mlrs`（91.99 MiB），`recall@10 = 0.9760`（976/976 命中距离与 `FLAT` 逐位一致），较同机 `FLAT` 单条 `nq1` p50 快 5.3–7.1×（`1.23–1.65` 对 `8.73 ms`）、`nq100` 快 5.2–6.9×（`17.19–22.85` 对 `118.85 ms`）、8 客户端并发吞吐提升 44×（`6068–6129` 对 `137.0 QPS`），重开同步读入 0 重建且 `drop_index` 彻底清理全部图文件。**
 
 ## 正确性测试与变异检查
 
@@ -77,4 +77,7 @@
 
 - **仓库内可重跑**：全部 Rust 单元/集成/故障注入测试、`tests/python/test_hnsw.py`、`tests/storage_interop/test_index_storage_interop.py`、`tests/ci` / `tests/release` / `tests/sharding` / `tests/upgrade/test_upgrade_matrix.py`；
 - **由负责人本地留存**：服务器 100 万行快速建表 E2E 脚本与原始 `results.jsonl` 输出、3 项变异检查日志与离线构建产物；上述 100 万行服务器性能与内存数字仅由本地留存证据支撑；
-- **远端 CI 与 Compare**：本分支将在提交后推送至远端执行全平台 `CI`（Linux x86_64/ARM64、macOS ARM64，覆盖 `pymilvus 2.6.19` 与 `3.0.5`）与 `Compare`（含真实 3.x Arrow 15/25/26 互通，覆盖新增 `test_rust_autoindex_graph_files_coexist_with_reference_and_drop_cleans_both`），通过后补录运行链接并合入 `main`。
+- **远端 CI、Compare 与演练（均于提交 `1076a9c` 首次运行全绿，0 失败、0 重试）**：
+  - 全平台 `CI`（Linux x86_64 / ARM64、macOS ARM64，含 Rust 默认与完整 FI、`pymilvus 2.6.19` 与 `3.0.5` 全量 775 项、dump E2E、MSRV 1.89 与 Windows 交叉检查）：[49713037199](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/49713037199)（12/12 `success`）；
+  - 全平台 `Compare`（Linux x86_64 / ARM64、macOS ARM64 `diff-2.6` / `diff-3.0` 与 Arrow 15/25/26 3.x 存储互通 339 项，含新增 `test_rust_autoindex_graph_files_coexist_with_reference_and_drop_cleans_both`）：[49713037093](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/49713037093)（12/12 `success`）；
+  - 发行工作流演练（因 `0c7c2aa` 更新 `tests/release/scorecard.py`，按 [0044 第 8 条](../decisions/0044-release-and-iteration-process.md#8-演练不再是发版步骤) 执行 `release.yml dry_run=true`）：[49716998532](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/49716998532)（28/28 `success`，含四平台构建、真实 wheel/FI 验收、`candidate` 与演练 `attest`）。
