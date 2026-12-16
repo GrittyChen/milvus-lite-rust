@@ -555,3 +555,67 @@ def test_rust_hnsw_graph_files_are_ignored_by_reference_and_reused_by_rust(tmp_p
     assert [g.read_bytes() for g in sorted(indexes.glob("*.hnsw.mlrs"))] == before
     run([sys.executable, "-c", GRAPH_READ, str(root)], cwd=tmp_path)
     assert [g.read_bytes() for g in sorted(indexes.glob("*.hnsw.mlrs"))] == before
+
+
+AUTOINDEX_GRAPH_SETUP = """
+import sys, time
+from pathlib import Path
+from pymilvus import MilvusClient
+from milvus_lite.server_manager import server_manager_instance as manager
+
+path = sys.argv[1]
+c = MilvusClient(path, dedicated=True)
+c.create_collection("c", dimension=2, metric_type="L2", auto_id=False)
+assert c.describe_index("c", "vector")["index_type"] == "AUTOINDEX"
+c.insert("c", [{"id": i, "vector": [i % 97 / 10.0, i % 89 / 10.0]} for i in range(12000)])
+c.flush("c")
+deadline = time.monotonic() + 120
+while not list(Path(path).glob("collections/c/partitions/_default/indexes/*.vector.hnsw.mlrs")):
+    assert time.monotonic() < deadline, "no autoindex graph file"
+    time.sleep(0.2)
+c.close()
+manager.release_server(path)
+"""
+
+AUTOINDEX_DROP = """
+import sys
+from pymilvus import MilvusClient
+from milvus_lite.server_manager import server_manager_instance as manager
+
+path = sys.argv[1]
+c = MilvusClient(path, dedicated=True)
+try:
+    c.release_collection("c")
+    c.drop_index("c", "vector_idx")
+finally:
+    c.close()
+    manager.release_server(path)
+"""
+
+
+def test_rust_autoindex_graph_files_coexist_with_reference_and_drop_cleans_both(tmp_path, interpreters):
+    """0053：AUTOINDEX 的 `.hnsw.mlrs` 与 3.x `.autoindex.idx` 共存互通；Rust drop_index 同时清理两者。"""
+    root = tmp_path / "auto_g.db"
+    indexes = root / "collections/c/partitions/_default/indexes"
+    run([sys.executable, "-c", AUTOINDEX_GRAPH_SETUP, str(root)], cwd=tmp_path)
+    graphs = sorted(indexes.glob("*.vector.hnsw.mlrs"))
+    before = [g.read_bytes() for g in graphs]
+    assert len(graphs) == 1
+
+    # 真实 3.x 打开 AUTOINDEX 集合：建自己的 .autoindex.idx，不读不删 Rust 的 .hnsw.mlrs。
+    run([interpreters[PYTHONS[0]], "-c", GRAPH_READ, str(root)], cwd=tmp_path)
+    ref_sidecars = sorted(indexes.glob("*.vector.autoindex.idx"))
+    assert len(ref_sidecars) == 1, list(indexes.iterdir())
+    ref_before = [f.read_bytes() for f in ref_sidecars]
+    assert [g.read_bytes() for g in sorted(indexes.glob("*.vector.hnsw.mlrs"))] == before
+
+    # 本实现重开：复用原 .hnsw.mlrs 不重建，保留 3.x 侧车。
+    run([sys.executable, "-c", GRAPH_READ, str(root)], cwd=tmp_path)
+    assert [g.read_bytes() for g in sorted(indexes.glob("*.vector.hnsw.mlrs"))] == before
+    assert sorted(indexes.glob("*.vector.autoindex.idx")) == ref_sidecars
+    assert [f.read_bytes() for f in sorted(indexes.glob("*.vector.autoindex.idx"))] == ref_before
+
+    # 本实现 drop_index：同时清理 .autoindex.idx 与 .hnsw.mlrs。
+    run([sys.executable, "-c", AUTOINDEX_DROP, str(root)], cwd=tmp_path)
+    assert not list(indexes.glob("*.autoindex.idx")), list(indexes.iterdir())
+    assert not list(indexes.glob("*.hnsw.mlrs")), list(indexes.iterdir())

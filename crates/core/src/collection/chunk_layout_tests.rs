@@ -832,6 +832,63 @@ fn graph_plan_skips_segments_whose_layout_fails_the_check() {
     }
 }
 
+/// 0053：graph_plan 同样为 AUTOINDEX 走图，且对其余非 HNSW 定义（FLAT / HNSW_SQ / IVF_FLAT）保持不走图。
+#[test]
+fn graph_plan_accepts_autoindex_and_rejects_flat() {
+    use crate::index::Metric;
+    let n = (CHUNK_ROWS + 300).max(10 * GRAPH_FLAT_FACTOR + 100);
+    let (schema, batch) = two_vector_batch(n);
+    let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let task = graph_task(Metric::L2, &epoch);
+    let regular = source_chunks(decode_pieces(&schema, &batch).unwrap());
+    let graph = Arc::new(build_graph(&task, &regular).unwrap().expect("built"));
+    assert!(regular[0].data.graphs.publish(2, graph, &epoch, 0));
+    let params: Map<String, Value> = [("ef".to_owned(), json!(10))].into_iter().collect();
+
+    for (kind, uses_graph) in [
+        ("AUTOINDEX", true),
+        ("HNSW", true),
+        ("FLAT", false),
+        ("HNSW_SQ", false),
+        ("IVF_FLAT", false),
+    ] {
+        let indexes = [IndexSpec {
+            field_name: "v".into(),
+            index_type: kind.into(),
+            metric_type: "L2".into(),
+            params: Map::new(),
+            search_params: Map::new(),
+        }];
+        let plan = graph_plan(
+            &indexes,
+            &regular,
+            &schema.fields[2],
+            2,
+            2,
+            Metric::L2,
+            &params,
+            10,
+        );
+        assert_eq!(
+            plan.segments.len(),
+            usize::from(uses_graph),
+            "kind={kind} segments={}",
+            plan.segments.len()
+        );
+        if uses_graph {
+            assert!(
+                plan.excluded.iter().all(|&e| e),
+                "kind={kind} should exclude all chunks of the graph segment"
+            );
+        } else {
+            assert!(
+                !plan.excluded.iter().any(|&e| e),
+                "kind={kind} should not exclude any chunks"
+            );
+        }
+    }
+}
+
 fn vector_schema(partition_key: bool) -> CollectionSchema {
     let mut id = FieldSchema::new("id", DataType::Int64);
     id.is_primary = true;

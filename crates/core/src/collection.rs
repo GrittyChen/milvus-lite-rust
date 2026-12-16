@@ -5912,7 +5912,11 @@ impl Collection {
         }
         let seen = self.graph_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let mut tasks = Vec::new();
-        for spec in self.indexes.iter().filter(|s| s.index_type == "HNSW") {
+        for spec in self
+            .indexes
+            .iter()
+            .filter(|s| crate::index::uses_hnsw_graph(&s.index_type))
+        {
             let Some(field_pos) =
                 self.schema.fields.iter().position(|f| {
                     f.name == spec.field_name && f.data_type == DataType::FloatVector
@@ -7802,7 +7806,7 @@ fn graph_plan(
     let mut plan = GraphPlan::default();
     if !indexes
         .iter()
-        .any(|s| s.field_name == field.name && s.index_type == "HNSW")
+        .any(|s| s.field_name == field.name && crate::index::uses_hnsw_graph(&s.index_type))
     {
         return plan;
     }

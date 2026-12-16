@@ -7269,5 +7269,458 @@ mod tests {
             drop(reopened);
             assert!(!indexes(root.path()).iter().any(|n| n.contains(".tmp-")));
         }
+
+        fn high_dim_schema(dim: usize) -> CollectionSchema {
+            let mut id = FieldSchema::new("id", DataType::Int64);
+            id.is_primary = true;
+            let mut v = FieldSchema::new("v", DataType::FloatVector);
+            v.dim = Some(dim as i64);
+            CollectionSchema {
+                functions: Vec::new(),
+                fields: vec![id, v],
+                enable_dynamic_field: false,
+                properties: vec![],
+            }
+        }
+
+        fn prng_vectors(rows: usize, dim: usize, mut seed: u64) -> Vec<f32> {
+            let mut out = Vec::with_capacity(rows * dim);
+            for _ in 0..(rows * dim) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                out.push(((seed >> 40) as f32) / ((1u64 << 24) as f32));
+            }
+            out
+        }
+
+        fn search_vec(
+            handle: &CollectionHandle,
+            db: &Db,
+            q: Vec<f32>,
+            limit: usize,
+            ef: Option<&str>,
+        ) -> Vec<(i64, u32)> {
+            let mut params = serde_json::Map::new();
+            if let Some(ef) = ef {
+                params.insert("ef".into(), serde_json::Value::String(ef.into()));
+            }
+            let req = crate::collection::SearchRequest {
+                anns_field: None,
+                vectors: crate::collection::QueryVectors::Dense(vec![q]),
+                metric_type: Some("L2".into()),
+                limit,
+                offset: 0,
+                output_fields: vec![],
+                params,
+                negative_top_k: false,
+            };
+            let hits = handle
+                .read()
+                .search(req, db.compute())
+                .unwrap()
+                .hits
+                .remove(0);
+            hits.rows
+                .pks
+                .iter()
+                .zip(&hits.scores)
+                .map(|(pk, s)| match pk {
+                    Pk::Int64(i) => (*i, s.to_bits()),
+                    _ => unreachable!(),
+                })
+                .collect()
+        }
+
+        /// 0053：AUTOINDEX 与显式 HNSW 产出逐字节相同的图文件、重开同步读入不重建、走图检索与 HNSW 逐条一致，
+        /// 且在 16 维小 ef 下与 FLAT 存在确定性近似差异（免疫全局计数器并发干扰）。
+        #[test]
+        fn autoindex_builds_reopens_and_searches_with_graph_matching_hnsw() {
+            const DIM: usize = 16;
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let values = prng_vectors(ROWS, DIM, 0x9e37_79b9_7f4a_7c15);
+            let ids: Vec<i64> = (0..ROWS as i64).collect();
+            for (name, kind) in [
+                ("auto_c", "AUTOINDEX"),
+                ("hnsw_c", "HNSW"),
+                ("flat_c", "FLAT"),
+            ] {
+                db.create_collection("", name, high_dim_schema(DIM))
+                    .unwrap();
+                db.create_index(
+                    "",
+                    name,
+                    "v",
+                    IndexRequest {
+                        index_type: kind.into(),
+                        metric_type: Some("L2".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                db.insert(
+                    "",
+                    name,
+                    InsertBatch {
+                        num_rows: ROWS,
+                        columns: vec![
+                            ("id".into(), InputValues::Int(ids.clone())),
+                            (
+                                "v".into(),
+                                InputValues::FloatVector {
+                                    dim: DIM,
+                                    values: values.clone(),
+                                },
+                            ),
+                        ],
+                    },
+                )
+                .unwrap();
+                db.flush_collection("", name).unwrap();
+                let handle = db.collection("", name).unwrap();
+                db.schedule_graphs(&handle);
+            }
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+
+            let auto_h = db.collection("", "auto_c").unwrap();
+            let hnsw_h = db.collection("", "hnsw_c").unwrap();
+            let flat_h = db.collection("", "flat_c").unwrap();
+            assert_eq!(auto_h.read().graph_count(), 1);
+            assert_eq!(hnsw_h.read().graph_count(), 1);
+            assert_eq!(flat_h.read().graph_count(), 0);
+
+            let read_mlrs = |col: &str| {
+                let dir = root
+                    .path()
+                    .join(format!("collections/{col}/partitions/_default/indexes"));
+                let mut found: Vec<_> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.ends_with(".v.hnsw.mlrs"))
+                    })
+                    .collect();
+                found.sort();
+                assert_eq!(found.len(), 1, "{col}: {found:?}");
+                (found[0].clone(), std::fs::read(&found[0]).unwrap())
+            };
+            let (auto_path, auto_bytes) = read_mlrs("auto_c");
+            let (_, hnsw_bytes) = read_mlrs("hnsw_c");
+            assert_eq!(auto_bytes, hnsw_bytes);
+
+            // 10,000 行 > 800 * ef (ef=4 → 3,200)，检索走图。
+            let query_vals = prng_vectors(40, DIM, 0xbf58_476d_1ce4_e5b9);
+            let mut differed_from_flat = 0usize;
+            for q in query_vals.as_chunks::<DIM>().0 {
+                let auto_hits = search_vec(&auto_h, &db, q.to_vec(), 4, Some("4"));
+                let hnsw_hits = search_vec(&hnsw_h, &db, q.to_vec(), 4, Some("4"));
+                let flat_hits = search_vec(&flat_h, &db, q.to_vec(), 4, None);
+                assert_eq!(auto_hits, hnsw_hits);
+                for (pk, bits) in &auto_hits {
+                    if let Some((_, want)) = flat_hits.iter().find(|(p, _)| p == pk) {
+                        assert_eq!(bits, want);
+                    }
+                }
+                if auto_hits != flat_hits {
+                    differed_from_flat += 1;
+                }
+            }
+            assert!(
+                differed_from_flat > 0,
+                "16-dim ef=4 HNSW search must exhibit approximate difference from FLAT"
+            );
+
+            drop((auto_h, hnsw_h, flat_h));
+            db.close();
+            drop(db);
+
+            // 重开后 load 同步读入已有 .hnsw.mlrs，不重写。
+            let db = test_db(root.path());
+            let auto_h = db.collection("", "auto_c").unwrap();
+            auto_h.write().release();
+            db.load_collection(&auto_h).unwrap();
+            assert_eq!(auto_h.read().graph_count(), 1);
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert_eq!(std::fs::read(&auto_path).unwrap(), auto_bytes);
+            db.close();
+        }
+
+        /// 0053：AUTOINDEX 透传 M / efConstruction 参数；非法参数时跳过建图回退 FLAT 且不报错。
+        #[test]
+        fn autoindex_forwards_params_and_falls_back_on_invalid_params() {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let ids: Vec<i64> = (0..ROWS as i64).collect();
+            let values: Vec<f32> = (0..ROWS)
+                .flat_map(|i| [(i as f32 * 0.37) % 7.0, (i as f32 * 1.13) % 5.0])
+                .collect();
+            let make =
+                |name: &str, kind: &str, params: serde_json::Map<String, serde_json::Value>| {
+                    db.create_collection("", name, basic_schema()).unwrap();
+                    db.create_index(
+                        "",
+                        name,
+                        "v",
+                        IndexRequest {
+                            index_type: kind.into(),
+                            metric_type: Some("L2".into()),
+                            params,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    db.insert(
+                        "",
+                        name,
+                        InsertBatch {
+                            num_rows: ROWS,
+                            columns: vec![
+                                ("id".into(), InputValues::Int(ids.clone())),
+                                (
+                                    "v".into(),
+                                    InputValues::FloatVector {
+                                        dim: 2,
+                                        values: values.clone(),
+                                    },
+                                ),
+                            ],
+                        },
+                    )
+                    .unwrap();
+                    db.flush_collection("", name).unwrap();
+                    let handle = db.collection("", name).unwrap();
+                    db.schedule_graphs(&handle);
+                    handle
+                };
+            let custom: serde_json::Map<_, _> = [
+                ("M".to_owned(), serde_json::json!(8)),
+                ("efConstruction".to_owned(), serde_json::json!(40)),
+            ]
+            .into_iter()
+            .collect();
+            let invalid: serde_json::Map<_, _> = [("M".to_owned(), serde_json::json!("abc"))]
+                .into_iter()
+                .collect();
+
+            let default_auto = make("default_auto", "AUTOINDEX", serde_json::Map::new());
+            let custom_auto = make("custom_auto", "AUTOINDEX", custom.clone());
+            let custom_hnsw = make("custom_hnsw", "HNSW", custom);
+            let bad_auto = make("bad_auto", "AUTOINDEX", invalid);
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+
+            assert_eq!(default_auto.read().graph_count(), 1);
+            assert_eq!(custom_auto.read().graph_count(), 1);
+            assert_eq!(custom_hnsw.read().graph_count(), 1);
+            assert_eq!(bad_auto.read().graph_count(), 0);
+
+            let read_mlrs = |col: &str| {
+                let dir = root
+                    .path()
+                    .join(format!("collections/{col}/partitions/_default/indexes"));
+                let mut found: Vec<_> = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries
+                        .map(|e| e.unwrap().path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| n.ends_with(".v.hnsw.mlrs"))
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                found.sort();
+                found
+            };
+            assert!(read_mlrs("bad_auto").is_empty());
+            let default_bytes = std::fs::read(&read_mlrs("default_auto")[0]).unwrap();
+            let custom_auto_bytes = std::fs::read(&read_mlrs("custom_auto")[0]).unwrap();
+            let custom_hnsw_bytes = std::fs::read(&read_mlrs("custom_hnsw")[0]).unwrap();
+            assert_eq!(custom_auto_bytes, custom_hnsw_bytes);
+            assert_ne!(custom_auto_bytes, default_bytes);
+
+            // 非法参数集合仍可正常按 FLAT 检索。
+            let hits = search(&bad_auto, &db, [1.0, 2.0], 5, None);
+            assert_eq!(hits.len(), 5);
+            db.close();
+        }
+
+        /// 0053：DropIndex(AUTOINDEX) 同时删除 3.x `.autoindex.idx` 与本实现 `.hnsw.mlrs`，
+        /// 且多向量字段定向删除不误删其他 HNSW 字段的图。
+        #[test]
+        fn drop_index_on_autoindex_deletes_both_reference_sidecar_and_mlrs_and_isolates_fields() {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let mut id = FieldSchema::new("id", DataType::Int64);
+            id.is_primary = true;
+            let mut v1 = FieldSchema::new("v1", DataType::FloatVector);
+            v1.dim = Some(2);
+            let mut v2 = FieldSchema::new("v2", DataType::FloatVector);
+            v2.dim = Some(2);
+            let schema = CollectionSchema {
+                functions: Vec::new(),
+                fields: vec![id, v1, v2],
+                enable_dynamic_field: false,
+                properties: vec![],
+            };
+            db.create_collection("", "c", schema).unwrap();
+            db.create_index(
+                "",
+                "c",
+                "v1",
+                IndexRequest {
+                    index_type: "AUTOINDEX".into(),
+                    metric_type: Some("L2".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.create_index(
+                "",
+                "c",
+                "v2",
+                IndexRequest {
+                    index_type: "HNSW".into(),
+                    metric_type: Some("L2".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ids: Vec<i64> = (0..ROWS as i64).collect();
+            let values: Vec<f32> = (0..ROWS)
+                .flat_map(|i| [(i as f32 * 0.37) % 7.0, (i as f32 * 1.13) % 5.0])
+                .collect();
+            db.insert(
+                "",
+                "c",
+                InsertBatch {
+                    num_rows: ROWS,
+                    columns: vec![
+                        ("id".into(), InputValues::Int(ids)),
+                        (
+                            "v1".into(),
+                            InputValues::FloatVector {
+                                dim: 2,
+                                values: values.clone(),
+                            },
+                        ),
+                        ("v2".into(), InputValues::FloatVector { dim: 2, values }),
+                    ],
+                },
+            )
+            .unwrap();
+            db.flush_collection("", "c").unwrap();
+            let handle = db.collection("", "c").unwrap();
+            db.schedule_graphs(&handle);
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert_eq!(handle.read().graph_count(), 2);
+
+            let idx_dir = root
+                .path()
+                .join("collections/c/partitions/_default/indexes");
+            let v1_mlrs = idx_dir.join(
+                indexes(root.path())
+                    .into_iter()
+                    .find(|n| n.ends_with(".v1.hnsw.mlrs"))
+                    .unwrap(),
+            );
+            let v2_mlrs = idx_dir.join(
+                indexes(root.path())
+                    .into_iter()
+                    .find(|n| n.ends_with(".v2.hnsw.mlrs"))
+                    .unwrap(),
+            );
+            let stem = v1_mlrs
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim_end_matches(".v1.hnsw.mlrs");
+            let v1_ref = idx_dir.join(format!("{stem}.v1.autoindex.idx"));
+            let v2_ref = idx_dir.join(format!("{stem}.v2.hnsw.idx"));
+            std::fs::write(&v1_ref, b"3x autoindex").unwrap();
+            std::fs::write(&v2_ref, b"3x hnsw").unwrap();
+            let v2_bytes = std::fs::read(&v2_mlrs).unwrap();
+
+            handle.write().release();
+            db.drop_index("", "c", "v1", "").unwrap();
+            assert!(!v1_mlrs.exists(), "AUTOINDEX .hnsw.mlrs must be deleted");
+            assert!(!v1_ref.exists(), "3.x .autoindex.idx must be deleted");
+            assert!(v2_mlrs.exists(), "other field HNSW .hnsw.mlrs must survive");
+            assert!(v2_ref.exists(), "other field .hnsw.idx must survive");
+
+            // 重开后 v2 照常复用原图，不重建。
+            db.load_collection(&handle).unwrap();
+            assert_eq!(handle.read().graph_count(), 1);
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert_eq!(std::fs::read(&v2_mlrs).unwrap(), v2_bytes);
+            db.close();
+        }
+
+        /// 0053：磁盘残留该字段的旧 `.hnsw.mlrs`（如降级或 3.x DropIndex 后残留）时，
+        /// CreateIndex(AUTOINDEX) 在提交前将其清理。
+        #[test]
+        fn create_index_autoindex_cleans_stale_mlrs_left_on_disk() {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            db.create_collection("", "c", basic_schema()).unwrap();
+            db.insert(
+                "",
+                "c",
+                InsertBatch {
+                    num_rows: 2,
+                    columns: vec![
+                        ("id".into(), InputValues::Int(vec![1, 2])),
+                        (
+                            "v".into(),
+                            InputValues::FloatVector {
+                                dim: 2,
+                                values: vec![0.0, 1.0, 1.0, 0.0],
+                            },
+                        ),
+                    ],
+                },
+            )
+            .unwrap();
+            db.flush_collection("", "c").unwrap();
+            let handle = db.collection("", "c").unwrap();
+            handle.write().release();
+
+            let data_dir = root.path().join("collections/c/partitions/_default/data");
+            let data_file = std::fs::read_dir(&data_dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name()
+                .into_string()
+                .unwrap();
+            let stem = data_file.trim_end_matches(".parquet");
+            let idx_dir = root
+                .path()
+                .join("collections/c/partitions/_default/indexes");
+            std::fs::create_dir_all(&idx_dir).unwrap();
+            let stale = idx_dir.join(format!("{stem}.v.hnsw.mlrs"));
+            std::fs::write(&stale, b"stale graph left after downgrade").unwrap();
+
+            db.create_index(
+                "",
+                "c",
+                "v",
+                IndexRequest {
+                    index_type: "AUTOINDEX".into(),
+                    metric_type: Some("L2".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                !stale.exists(),
+                "CreateIndex(AUTOINDEX) must delete stale .hnsw.mlrs before commit"
+            );
+            db.close();
+        }
     }
 }

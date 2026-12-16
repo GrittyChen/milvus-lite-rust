@@ -94,11 +94,13 @@ fn preflight_partition(
                 "INVERTED" => ".sidx",
                 _ => ".idx",
             };
-            // 本实现的 HNSW 图（0041）随同字段、同类型的定义一起删除。
-            parsed.field_name == spec.field_name
-                && parsed.index_type == spec.index_type.to_lowercase()
-                && (parsed.extension == expected
-                    || (parsed.extension == ".mlrs" && spec.index_type == "HNSW"))
+            // 本实现的 HNSW 图（0041、0053）由 HNSW 与 AUTOINDEX 共用，随同字段定义一起清理。
+            let is_ref_sidecar =
+                parsed.extension == expected && parsed.index_type == spec.index_type.to_lowercase();
+            let is_own_graph = parsed.extension == ".mlrs"
+                && parsed.index_type == "hnsw"
+                && crate::index::uses_hnsw_graph(&spec.index_type);
+            parsed.field_name == spec.field_name && (is_ref_sidecar || is_own_graph)
         }) else {
             continue;
         };

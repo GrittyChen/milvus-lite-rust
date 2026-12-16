@@ -449,6 +449,52 @@ fn malformed_and_unknown_markers_only_block_index_changes() {
     }
 }
 
+#[test]
+fn autoindex_drop_keeps_pinned_ref_sidecar_while_deleting_mlrs_and_rejects_conflicting_recreate() {
+    let _case = CASE_LOCK.lock();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("autoindex_snap.db");
+    let db = open(&path);
+    db.create_collection("", "c", schema()).unwrap();
+    db.create_index("", "c", "v", req("AUTOINDEX", "L2"))
+        .unwrap();
+    for id in [1, 2] {
+        db.insert("", "c", batch(id)).unwrap();
+        db.flush_collection("", "c").unwrap();
+    }
+    db.collection("", "c").unwrap().write().release();
+
+    let ref_files = sidecars(&path, "AUTOINDEX");
+    let dir = col(&path);
+    let m = Manifest::read(&dir.join("manifest.json")).unwrap();
+    let idx = dir.join("partitions/_default/indexes");
+    let mlrs_files: Vec<PathBuf> = m.partitions["_default"]
+        .data_files
+        .iter()
+        .map(|f| {
+            let file = idx.join(format!(
+                "{}.v.hnsw.mlrs",
+                Path::new(f).file_stem().unwrap().to_str().unwrap()
+            ));
+            fs::write(&file, b"rust hnsw graph").unwrap();
+            file
+        })
+        .collect();
+    snapshot(&path, &ref_files);
+
+    db.drop_index("", "c", "v", "").unwrap();
+    assert!(ref_files.iter().all(|f| f.exists()));
+    assert!(mlrs_files.iter().all(|f| !f.exists()));
+    assert!(!dir.join(INTENT_FILE).exists());
+
+    let err = db
+        .create_index("", "c", "v", req("AUTOINDEX", "IP"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("conflicts with pinned file"), "{err}");
+    db.close();
+}
+
 #[cfg(feature = "fault-injection")]
 mod faults {
     use super::*;
@@ -803,6 +849,59 @@ mod faults {
                 .to_string()
                 .contains("blocked")
         );
+    }
+
+    #[test]
+    fn autoindex_drop_with_mlrs_persists_intent_and_blocks_on_reopen() {
+        let _case = CASE_LOCK.lock();
+        let _reset = Reset;
+        known(BOOT);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("autoindex_fi.db");
+        let db = open(&path);
+        db.create_collection("", "c", schema()).unwrap();
+        db.create_index("", "c", "v", req("AUTOINDEX", "L2"))
+            .unwrap();
+        for id in [1, 2] {
+            db.insert("", "c", batch(id)).unwrap();
+            db.flush_collection("", "c").unwrap();
+        }
+        db.collection("", "c").unwrap().write().release();
+
+        let dir = col(&path);
+        let m = Manifest::read(&dir.join("manifest.json")).unwrap();
+        let idx = dir.join("partitions/_default/indexes");
+        fs::create_dir_all(&idx).unwrap();
+        let mlrs_files: Vec<PathBuf> = m.partitions["_default"]
+            .data_files
+            .iter()
+            .map(|f| {
+                let file = idx.join(format!(
+                    "{}.v.hnsw.mlrs",
+                    Path::new(f).file_stem().unwrap().to_str().unwrap()
+                ));
+                fs::write(&file, b"rust hnsw graph").unwrap();
+                file
+            })
+            .collect();
+        let before = manifest(&path);
+        index_intent::inject_fault(P::AfterLastDelete, K::Error);
+        assert!(db.drop_index("", "c", "v", "").is_err());
+        assert_eq!(manifest(&path), before);
+        assert!(mlrs_files.iter().all(|f| !f.exists()));
+        let intent_text = fs::read_to_string(dir.join(INTENT_FILE)).unwrap();
+        assert!(intent_text.contains(".v.hnsw.mlrs"), "{intent_text}");
+        db.close();
+        drop(db);
+
+        let db = open(&path);
+        assert!(
+            db.drop_index("", "c", "v", "")
+                .unwrap_err()
+                .to_string()
+                .contains("blocked")
+        );
+        db.close();
     }
 }
 

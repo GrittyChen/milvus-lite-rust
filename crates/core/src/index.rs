@@ -172,8 +172,8 @@ const KNOWN_VECTOR_INDEX_TYPES: [&str; 9] = [
 const KNOWN_SCALAR_INDEX_TYPES: [&str; 5] = ["INVERTED", "BITMAP", "STL_SORT", "TRIE", "NGRAM"];
 const SPEC_METRICS: [&str; 5] = ["COSINE", "L2", "IP", "BM25", "NONE"];
 const FAISS_DENSE_TYPES: [&str; 5] = ["AUTOINDEX", "HNSW", "HNSW_SQ", "IVF_FLAT", "IVF_SQ8"];
-/// 接受 3.x 可构建的稠密向量定义；实际检索保持 FLAT（0014）。稠密字段上的 SPARSE_INVERTED_INDEX
-/// 在 3.x 中按字段类型走稠密检索、load 时不建任何索引，同样接受（0030）。
+/// 接受 3.x 可构建的稠密向量定义；HNSW 与 AUTOINDEX 按 HNSW 建图检索（0041、0053），其余保持 FLAT（0014）。
+/// 稠密字段上的 SPARSE_INVERTED_INDEX 在 3.x 中按字段类型走稠密检索、load 时不建任何索引，同样接受（0030）。
 const ACCEPTED_DENSE_INDEX_TYPES: [&str; 8] = [
     "FLAT",
     "BRUTE_FORCE",
@@ -185,6 +185,11 @@ const ACCEPTED_DENSE_INDEX_TYPES: [&str; 8] = [
     SPARSE_INDEX,
 ];
 pub(crate) const SPARSE_INDEX: &str = "SPARSE_INVERTED_INDEX";
+
+/// 是否启用本实现的 HNSW 建图与图检索（0041、0053）。
+pub(crate) fn uses_hnsw_graph(index_type: &str) -> bool {
+    matches!(index_type, "HNSW" | "AUTOINDEX")
+}
 
 /// 3.x `_validate_sparse_index_config` 与 `resolve_search_metric` 的 `expected`：BM25 function 的输出字段要求
 /// BM25，其余稀疏字段要求 IP。本实现只接受 BM25 这一种函数，稀疏的函数输出字段一定由它产出（0031）。
@@ -903,5 +908,26 @@ mod tests {
             build_spec(&t, req("INVERTED", None)).unwrap().metric_type,
             "NONE"
         );
+    }
+
+    #[test]
+    fn uses_hnsw_graph_matches_only_hnsw_and_autoindex() {
+        for kind in ["HNSW", "AUTOINDEX"] {
+            assert!(uses_hnsw_graph(kind), "{kind} should use HNSW graph");
+        }
+        for kind in [
+            "FLAT",
+            "BRUTE_FORCE",
+            "HNSW_SQ",
+            "IVF_FLAT",
+            "IVF_SQ8",
+            "INVERTED",
+            "SPARSE_INVERTED_INDEX",
+            "hnsw",
+            "autoindex",
+            "",
+        ] {
+            assert!(!uses_hnsw_graph(kind), "{kind} should not use HNSW graph");
+        }
     }
 }
