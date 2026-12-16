@@ -244,7 +244,7 @@ def main():
     assert args.tables > 0 and args.per_table > 0
     assert milvus_lite.__version__ == "3.2.2"
     assert Path(milvus_lite.__file__).resolve().is_relative_to(ROOT / "references/milvus-lite")
-    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "dc96228"
+    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "c2f532b"
     rng = random.Random(args.seed)
     coverage = Counter()
     compiled_schema = schema()
@@ -280,7 +280,7 @@ def main():
     required = ["mode_arrow", "mode_hybrid", "mode_python", "backend_arrow", "backend_hybrid", "backend_python",
                 "hits", "no_hits", "error", "memory_error"]
     missing = [key for key in required if not coverage[key]]
-    report = {"reference": "3.2.2+5 / dc96228", "arrow": pa.__version__, "seed": args.seed, "checked": checked,
+    report = {"reference": "3.2.2+6 / c2f532b", "arrow": pa.__version__, "seed": args.seed, "checked": checked,
               "coverage": dict(sorted(coverage.items())), "missing_coverage": missing, "mismatches": mismatches}
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k != "mismatches"}), flush=True)

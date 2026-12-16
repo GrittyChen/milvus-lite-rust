@@ -1,4 +1,4 @@
-"""真实 3.x / dc96228 的切片 B 组件真值；--verify 不改写语料。"""
+"""真实 3.x / c2f532b 的切片 B 组件真值；--verify 不改写语料。"""
 
 import argparse
 import json
@@ -219,8 +219,8 @@ def main():
     args = parser.parse_args()
     assert milvus_lite.__version__ == "3.2.2"
     assert Path(milvus_lite.__file__).resolve().is_relative_to(ROOT / "references/milvus-lite")
-    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "dc96228"
-    payload = {"reference": "3.2.2+5 / dc96228", "fields": [list(field) for field in FIELDS], "cases": [run_case(case) for case in cases()]}
+    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "c2f532b"
+    payload = {"reference": "3.2.2+6 / c2f532b", "fields": [list(field) for field in FIELDS], "cases": [run_case(case) for case in cases()]}
     if args.dump_results:
         print(json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
         return

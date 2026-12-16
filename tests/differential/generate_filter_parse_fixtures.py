@@ -14,7 +14,7 @@ from milvus_lite.search.filter.parser import parse_expr
 
 assert milvus_lite.__version__ == "3.2.2"
 root = Path(__file__).resolve().parents[2]
-assert subprocess.check_output(['git', '-C', str(root / 'references/milvus-lite'), 'rev-parse', '--short=7', 'HEAD'], text=True).strip() == 'dc96228'
+assert subprocess.check_output(['git', '-C', str(root / 'references/milvus-lite'), 'rev-parse', '--short=7', 'HEAD'], text=True).strip() == 'c2f532b'
 assert Path(milvus_lite.__file__).resolve().is_relative_to(root / 'references/milvus-lite')
 reference = root / "references/milvus-lite/tests/search/filter/test_parser.py"
 sources = {
@@ -101,7 +101,7 @@ for source in sorted(sources):
         result = None
     cases.append({"source": source, "error": result})
 target = root / "crates/core/tests/fixtures/filter_parse_v321.json"
-payload = json.dumps({"reference": "v3.2.2+5 / dc96228", "cases": cases}, ensure_ascii=False, indent=2) + "\n"
+payload = json.dumps({"reference": "v3.2.2+6 / c2f532b", "cases": cases}, ensure_ascii=False, indent=2) + "\n"
 if "--verify" in sys.argv:
     assert target.read_text() == payload
 else:

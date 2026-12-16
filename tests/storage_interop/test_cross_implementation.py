@@ -219,7 +219,7 @@ def interpreters():
         raise pytest.UsageError(f"storage interop requires: {', '.join(missing)}")
     result = {name: os.environ[name] for name in REQUIRED}
     commit = run(["git", "-C", str(REPO / "references" / "milvus-lite"), "rev-parse", "--short", "HEAD"])
-    assert commit == "dc96228", f"reference checkout is {commit}, expected dc96228"
+    assert commit == "c2f532b", f"reference checkout is {commit}, expected c2f532b"
     for name, python in result.items():
         expected = "3.2.2" if name == PYTHONS[0] else {PYTHONS[1]: "15.", PYTHONS[2]: "25.", ARROW26: "26."}[name]
         expression = (

@@ -47,7 +47,7 @@ env:
   UV_VERSION: "0.12.23"
   # tag 推送没有 inputs，按正式运行处理。版本号由前置检查从 tag 名或输入得出，各 job 经 needs.precheck.outputs 取得。
   MODE: ${{ inputs.dry_run && 'dry-run' || 'release' }}
-  REFERENCE_COMMIT: dc962283f5a860e2220ed2755e532c30c451b26d
+  REFERENCE_COMMIT: c2f532b220f96645f1f12d43ed3a3ace3227eabe
   # 参照环境的 jieba 只有 sdist：固定哈希后在 jieba job 中构建一次（0036 决策 G，哈希在 .github/ci/jieba_wheel.py）。
   JIEBA_SDIST_URL: https://files.pythonhosted.org/packages/source/j/jieba/jieba-0.42.1.tar.gz
 

@@ -28,7 +28,7 @@ env:
   CARGO_TERM_COLOR: never
   UV_VERSION: "0.12.23"
   UV_CACHE_DIR: ${{ github.workspace }}-uv-cache
-  REFERENCE_COMMIT: dc962283f5a860e2220ed2755e532c30c451b26d
+  REFERENCE_COMMIT: c2f532b220f96645f1f12d43ed3a3ace3227eabe
   # 参照环境的 jieba 只有 sdist：固定哈希后在 jieba job 中构建一次（0036 决策 G，哈希在 .github/ci/jieba_wheel.py）。
   JIEBA_SDIST_URL: https://files.pythonhosted.org/packages/source/j/jieba/jieba-0.42.1.tar.gz
 

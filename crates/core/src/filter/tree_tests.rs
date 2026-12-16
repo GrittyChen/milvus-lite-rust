@@ -61,7 +61,7 @@ fn nullable_typed_columns_match_reference_all_routes() {
     .unwrap();
     assert_eq!(
         fixture["reference"],
-        "dc962283f5a860e2220ed2755e532c30c451b26d"
+        "c2f532b220f96645f1f12d43ed3a3ace3227eabe"
     );
     let mut failures = Vec::new();
     for (index, case) in fixture["cases"].as_array().unwrap().iter().enumerate() {

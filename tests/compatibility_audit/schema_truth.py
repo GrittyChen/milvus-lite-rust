@@ -10,7 +10,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-REF = "dc962283f5a860e2220ed2755e532c30c451b26d"
+REF = "c2f532b220f96645f1f12d43ed3a3ace3227eabe"
 SCALARS = {"BOOL": (True, False), "INT8": (7, 0), "INT16": (7, 0), "INT32": (7, 0),
            "INT64": (7, 0), "FLOAT": (1.5, 0.0), "DOUBLE": (1.5, 0.0),
            "VARCHAR": ("abc", ""), "JSON": ({"k": 1}, {})}

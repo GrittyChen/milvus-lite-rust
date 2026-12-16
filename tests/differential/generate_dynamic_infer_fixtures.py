@@ -1,4 +1,4 @@
-"""真实 3.x / dc96228 的 hybrid 动态列推断与转换组件真值（0033）；--verify 不改写语料。
+"""真实 3.x / c2f532b 的 hybrid 动态列推断与转换组件真值（0033）；--verify 不改写语料。
 
 每条语料是一个动态键在一个数据源各行的取值（客户端原始键序）。3.x 一侧经写入函数
 separate_dynamic_fields（sort_keys=True）生成 $meta，再由 hybrid 的 _augment_table 物化，
@@ -114,7 +114,7 @@ def main():
     args = parser.parse_args()
     assert milvus_lite.__version__ == "3.2.2"
     assert Path(milvus_lite.__file__).resolve().is_relative_to(ROOT / "references/milvus-lite")
-    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "dc96228"
+    assert subprocess.check_output(["git", "-C", str(ROOT / "references/milvus-lite"), "rev-parse", "--short=7", "HEAD"], text=True).strip() == "c2f532b"
     mine = results()
     if args.dump_results:
         print(json.dumps(mine, ensure_ascii=True, separators=(",", ":")))
@@ -139,7 +139,7 @@ def main():
             if a15 != a25:
                 case["arrow15"] = a15
             lines.append(json.dumps(case, ensure_ascii=True, separators=(",", ":")))
-        OUTPUT.write_text('{"reference":"3.2.2+5 / dc96228","cases":[\n' + ",\n".join(lines) + "\n]}\n")
+        OUTPUT.write_text('{"reference":"3.2.2+6 / c2f532b","cases":[\n' + ",\n".join(lines) + "\n]}\n")
         print(f"{sum('arrow15' in line for line in lines)} cases differ under Arrow 15")
     print(f"{len(mine)} dynamic inference cases verified with Arrow {pa.__version__}")
 

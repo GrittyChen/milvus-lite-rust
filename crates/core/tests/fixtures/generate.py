@@ -1,4 +1,4 @@
-"""用参照实现 `dc96228`（v3.2.2 之后）重建并核验本目录的小型存储格式样本。
+"""用参照实现 `c2f532b`（v3.2.2 之后）重建并核验本目录的小型存储格式样本。
 
 在参照实现的独立 Python 环境中运行：
     <v3>/bin/python crates/core/tests/fixtures/generate.py --verify
@@ -44,7 +44,7 @@ def check_reference():
     checkout = REPO / "references" / "milvus-lite"
     assert Path(milvus_lite.__file__).resolve().is_relative_to(checkout)
     commit = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "--short", "HEAD"], text=True).strip()
-    assert commit == "dc96228", commit
+    assert commit == "c2f532b", commit
 
 
 def generate(output: Path):
@@ -204,7 +204,7 @@ def main():
             output = Path(directory)
             generate(output)
             verify(output)
-        print("fixtures verified against milvus-lite 3.2.2+5 (dc96228)")
+        print("fixtures verified against milvus-lite 3.2.2+6 (c2f532b)")
     else:
         generate(args.output)
 

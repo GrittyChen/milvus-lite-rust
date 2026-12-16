@@ -2372,32 +2372,72 @@ mod tests {
         assert_eq!(cache_lines(65, 0), (1, 1));
     }
 
-    /// 调用线程自己 panic 时，常驻作用域线程池经 PoolShutdown 唤醒并等其余线程汇合后再传播。
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cond() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    /// 调用线程自己 panic 时，常驻作用域线程池经 PoolShutdown 唤醒活跃与休眠辅助线程并等全部汇合后再传播。
     #[test]
     fn a_panicking_caller_waits_for_the_helpers() {
-        for _ in 0..20 {
-            let finished = AtomicUsize::new(0);
-            let caller = std::thread::current().id();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let work = |_: &(),
-                            next: &AtomicUsize,
-                            aborted: &AtomicBool,
-                            n: usize,
-                            _: &mut Scratch| {
-                    claim_loop(next, aborted, n, |i| {
-                        if std::thread::current().id() == caller && i >= 3 {
+        // 覆盖全员活跃（4/4）与部分辅助线程休眠在 worker_cv（先 4 后 2）两条唤醒路径。
+        for &(warmup_workers, active_workers) in &[(0usize, 4usize), (4usize, 2usize)] {
+            let active_helpers = active_workers - 1;
+            for _ in 0..10 {
+                let entered = AtomicUsize::new(0);
+                let finished = AtomicUsize::new(0);
+                let timed_out = AtomicBool::new(false);
+                let phase = AtomicUsize::new(0);
+                let caller = std::thread::current().id();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let work = |_: &(),
+                                next: &AtomicUsize,
+                                aborted: &AtomicBool,
+                                n: usize,
+                                _: &mut Scratch| {
+                        if phase.load(AtomicOrdering::Acquire) == 0 {
+                            return claim_loop(next, aborted, n, |_| ());
+                        }
+                        if std::thread::current().id() == caller {
+                            if !wait_until(|| {
+                                entered.load(AtomicOrdering::SeqCst) >= active_helpers
+                            }) {
+                                timed_out.store(true, AtomicOrdering::SeqCst);
+                            }
                             panic!("injected caller panic");
                         }
-                        std::thread::sleep(std::time::Duration::from_micros(200));
-                        finished.fetch_add(1, AtomicOrdering::SeqCst);
+                        claim_loop(next, aborted, n, |_| {
+                            entered.fetch_add(1, AtomicOrdering::SeqCst);
+                            if !wait_until(|| {
+                                aborted.load(AtomicOrdering::Acquire)
+                                    || timed_out.load(AtomicOrdering::Acquire)
+                            }) {
+                                timed_out.store(true, AtomicOrdering::SeqCst);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            finished.fetch_add(1, AtomicOrdering::SeqCst);
+                        })
+                    };
+                    with_scoped_pool(&work, |pool| {
+                        if warmup_workers > 0 {
+                            let _ = pool.run(warmup_workers, 16, 1, ());
+                        }
+                        phase.store(1, AtomicOrdering::Release);
+                        pool.run(active_workers, 64, 1, ())
                     })
-                };
-                with_scoped_pool(&work, |pool| pool.run(4, 64, 1, ()))
-            }));
-            assert!(outcome.is_err());
-            let settled = finished.load(AtomicOrdering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            assert_eq!(finished.load(AtomicOrdering::SeqCst), settled);
+                }));
+                assert!(outcome.is_err());
+                assert!(!timed_out.load(AtomicOrdering::SeqCst));
+                assert_eq!(finished.load(AtomicOrdering::SeqCst), active_helpers);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                assert_eq!(finished.load(AtomicOrdering::SeqCst), active_helpers);
+            }
         }
     }
 
@@ -2420,26 +2460,53 @@ mod tests {
             }));
             assert!(outcome.is_err(), "{bad}");
         }
-        // 确定性强制由非调用线程（辅助工作线程）触发 panic，验证 pool_worker 捕获并经主线程传播。
-        let caller = std::thread::current().id();
-        let fired = AtomicBool::new(false);
-        let worker_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let work =
-                |_: &(), next: &AtomicUsize, aborted: &AtomicBool, n: usize, _: &mut Scratch| {
+        // 确定性强制由非调用线程（辅助工作线程）触发 panic，验证 pool_worker 捕获、唤醒同伴并经主线程传播。
+        for _ in 0..10 {
+            let caller = std::thread::current().id();
+            let fired = AtomicBool::new(false);
+            let other_entered = AtomicUsize::new(0);
+            let other_finished = AtomicUsize::new(0);
+            let timed_out = AtomicBool::new(false);
+            let worker_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let work = |_: &(),
+                            next: &AtomicUsize,
+                            aborted: &AtomicBool,
+                            n: usize,
+                            _: &mut Scratch| {
+                    if std::thread::current().id() == caller {
+                        if !wait_until(|| aborted.load(AtomicOrdering::Acquire)) {
+                            timed_out.store(true, AtomicOrdering::SeqCst);
+                        }
+                        return Vec::new();
+                    }
                     claim_loop(next, aborted, n, |i| {
-                        if std::thread::current().id() != caller
-                            && !fired.swap(true, AtomicOrdering::AcqRel)
-                        {
+                        if !fired.swap(true, AtomicOrdering::AcqRel) {
+                            if !wait_until(|| other_entered.load(AtomicOrdering::SeqCst) >= 2) {
+                                timed_out.store(true, AtomicOrdering::SeqCst);
+                            }
                             panic!("forced helper worker panic at {i}");
                         }
-                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        other_entered.fetch_add(1, AtomicOrdering::SeqCst);
+                        if !wait_until(|| {
+                            aborted.load(AtomicOrdering::Acquire)
+                                || timed_out.load(AtomicOrdering::Acquire)
+                        }) {
+                            timed_out.store(true, AtomicOrdering::SeqCst);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        other_finished.fetch_add(1, AtomicOrdering::SeqCst);
                         i
                     })
                 };
-            with_scoped_pool(&work, |pool| pool.run(4, 64, 1, ()))
-        }));
-        assert!(fired.load(AtomicOrdering::Acquire));
-        assert!(worker_outcome.is_err());
+                with_scoped_pool(&work, |pool| pool.run(4, 64, 1, ()))
+            }));
+            assert!(fired.load(AtomicOrdering::Acquire));
+            assert!(!timed_out.load(AtomicOrdering::SeqCst));
+            assert!(worker_outcome.is_err());
+            assert_eq!(other_finished.load(AtomicOrdering::SeqCst), 2);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert_eq!(other_finished.load(AtomicOrdering::SeqCst), 2);
+        }
         let work = |_: &(), next: &AtomicUsize, aborted: &AtomicBool, n: usize, _: &mut Scratch| {
             claim_loop(next, aborted, n, |i| i * i)
         };

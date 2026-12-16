@@ -1,4 +1,4 @@
-{"reference":"3.2.2+5 / dc96228","cases":[
+{"reference":"3.2.2+6 / c2f532b","cases":[
 {"values":[null],"arrow25":{"kind":"ok","shape":"null","values":[null]}},
 {"values":[true],"arrow25":{"kind":"ok","shape":"bool","values":[true]}},
 {"values":[false],"arrow25":{"kind":"ok","shape":"bool","values":[false]}},

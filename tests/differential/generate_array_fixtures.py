@@ -1,4 +1,4 @@
-"""固定参照 dc96228 的 ARRAY 元素转换与完整过滤路线真值；离线显式执行。"""
+"""固定参照 c2f532b 的 ARRAY 元素转换与完整过滤路线真值；离线显式执行。"""
 
 import argparse
 import hashlib
@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-REF = "dc962283f5a860e2220ed2755e532c30c451b26d"
+REF = "c2f532b220f96645f1f12d43ed3a3ace3227eabe"
 TYPES = {"bool": True, "int8": 7, "int16": 7, "int32": 7, "int64": 7,
          "float": 1.5, "double": 1.5, "varchar": "abc"}
 

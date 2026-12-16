@@ -1,6 +1,6 @@
 # 参照实现 tests/adapter 用例清单
 
-对照版本：以 milvus-lite v3.2.1（`43d1257`）的 [tests/adapter/](https://github.com/milvus-io/milvus-lite/tree/v3.2.1/tests/adapter) 为原表，加上当前参照 `dc96228`（v3.2.2+5，在 `1320d26` 基础上含 `#385` 的 3 组参数化断言增量）的增量，49 个文件共 665 条用例函数（v3.2.1 的 637 条，加 0027 盘点的 3 条与 0030 盘点的稀疏用例 25 条）。原表条目链接到 v3.2.1，增量条目链接到对应提交并逐条注明来源。复用规则见 [0004「验收」第 2 项](../../../docs/decisions/0004-m1-scope.md#验收)及 [0006 第 25 项](../../../docs/decisions/0006-m2-scope.md#决策项)。本目录的用例复制自上游，Apache-2.0 许可；各文件保留上游的用例本体，文件头的注释写明改动。
+对照版本：以 milvus-lite v3.2.1（`43d1257`）的 [tests/adapter/](https://github.com/milvus-io/milvus-lite/tree/v3.2.1/tests/adapter) 为原表，加上当前参照 `c2f532b`（v3.2.2+6，在 `1320d26` 基础上含 `#385` 的 3 组参数化断言增量；`#384` 仅改动 `tests/test_dump_tool.py`，见文末 CLI 入口说明）的增量，49 个文件共 665 条用例函数（v3.2.1 的 637 条，加 0027 盘点的 3 条与 0030 盘点的稀疏用例 25 条）。原表条目链接到 v3.2.1，增量条目链接到对应提交并逐条注明来源。复用规则见 [0004「验收」第 2 项](../../../docs/decisions/0004-m1-scope.md#验收)及 [0006 第 25 项](../../../docs/decisions/0006-m2-scope.md#决策项)。本目录的用例复制自上游，Apache-2.0 许可；各文件保留上游的用例本体，文件头的注释写明改动。
 
 ## 状态
 
@@ -822,7 +822,7 @@
 
 ## CLI 入口用例（独立来源）
 
-[test_cli_entrypoints.py](../test_cli_entrypoints.py) 另原样复制参照 tests/test_dump_tool.py 的 test_main_dispatches_server 和 test_package_module_main_delegates_to_cmdline，共 2 条。它们不属于 tests/adapter 的 637 条统计，起服务/信号与参数的真实验证见 test_cli.py 和差分的 test_cli_server.py。该文件其余 5 条 dump 用例改后复制在 [test_cli_dump.py](../test_cli_dump.py)：本实现改用 MilvusClient，fake 对象随之改写，用例主体保持原意（[0037](../../../docs/decisions/0037-dump.md)）。
+[test_cli_entrypoints.py](../test_cli_entrypoints.py) 另原样复制参照 tests/test_dump_tool.py 的 test_main_dispatches_server 和 test_package_module_main_delegates_to_cmdline，共 2 条。它们不属于 tests/adapter 的 637 条统计，起服务/信号与参数的真实验证见 test_cli.py 和差分的 test_cli_server.py。该文件其余 5 条 dump 用例改后复制在 [test_cli_dump.py](../test_cli_dump.py)：本实现改用 MilvusClient，fake 对象随之改写，用例主体保持原意（[0037](../../../docs/decisions/0037-dump.md)）；上游 `c2f532b`（`#384`）亦已迁至 MilvusClient 并新增 1 条真实 `MilvusClient` 端到端用例，该场景已由 `tests/dump/e2e` 与 `tests/dump/diff` 完整覆盖。
 
 0014 切片 B 原样恢复 8 个函数、参数化 23 条：CRUD LIKE、动态路径/数组及零命中投影、VARCHAR 主键 LIKE、JSON 路径、VARCHAR in/not in。nullable、分区、ARRAY 字段、算术等其他阻断仍保留，不因新增过滤能力扩大复制范围。
 
