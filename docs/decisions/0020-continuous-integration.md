@@ -66,7 +66,7 @@ CI 分快速层与对照层，在三个标准平台的托管机器上运行：Li
 ## 安全
 
 - 工作流权限只给 `contents: read`，不使用任何 secret；触发器只用 `push`、`pull_request`、`schedule` 与 `workflow_dispatch`，不用 `pull_request_target`。fork PR 只拿到只读 token，其缓存写在 PR 的 merge ref 下，不会污染 main 的缓存；保留仓库「首次贡献者的工作流须批准」设置。
-- 只使用 GitHub 官方 action（checkout、setup-python、cache、upload-artifact），按完整 commit 哈希固定。Rust 工具链由 [rust-toolchain.toml](../../rust-toolchain.toml) 经托管机器自带的 rustup 安装。
+- 只使用 GitHub 官方 action（checkout、setup-python、cache、upload-artifact、download-artifact），按完整 commit 哈希固定；产物的上传与下载经仓库内带重试的组合动作调用（[0021](0021-release-build-in-ci.md) 第 11 条）。Rust 工具链由 [rust-toolchain.toml](../../rust-toolchain.toml) 经托管机器自带的 rustup 安装。
 - 工作分支的新推送取消该分支仍在运行的旧运行；main 上的运行不取消，每个提交都得到结果。
 - 外部 PR 的代码会在托管机器上执行，Linux 上还以 root 运行权限用例；这依赖托管机器每次一次性隔离、只读 token、不使用 secret 与首次贡献者审批。将来引入任何 secret 或改用自托管机器时，须重新评估。
 

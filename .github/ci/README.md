@@ -35,11 +35,12 @@ uv 不经 PyPI 索引安装：索引响应可能被截断，而 pip 不重试响
 
 ## 传输层有限重试
 
-按 0021 第 11 条，判定层不重试；传输层只对内容固定或只读的操作有限重试，间隔 5 / 15 / 45 秒，每次输出 `transport-retry` 警告注解，用尽即失败：
+按 0021 第 11 条，判定层不重试；传输层只对内容固定或只读的操作以及工作流产物的上传有限重试，间隔 5 / 15 / 45 秒，每次输出 `transport-retry` 警告注解，用尽即失败：
 
 - [fetch.py](fetch.py) `file`：内容由 sha256 固定的下载（uv wheel、jieba sdist、上一版本 wheel），任何下载失败都重试，哈希不符立即失败；
 - [tests/release/runs.py](../../tests/release/runs.py) 的 `Gh(retry=True)`：只读 GET 只在暂时性传输错误（连接失败、超时、HTTP 500/502/503/504、HTTP/2 stream 错误如 `stream CANCEL`）或成功响应的 JSON 无法解析时重试，任何 HTTP 4xx 原样失败（429 也不重试：gh api 的错误输出不含 `Retry-After`）；前置检查与签发前复核（含失败登记核对，[0044](../../docs/decisions/0044-release-and-iteration-process.md) 第 6 条；其中 PyPI 与 TestPyPI 的查询不经 gh，对 5xx 与连接错误按同样的间隔重试，只有 404 算不存在）与演练对正式附件摘要的证明来源检查（`runs.py not-signed`）使用它；
-- [Dockerfile.pid1](../../tests/platform/Dockerfile.pid1) 的 SDK 安装：完整 constraints 固定版本、只用 wheel，失败时整体重试；镜像构建输出不进入 job 日志，由 [linux_pid1_probe.py](../../tests/platform/linux_pid1_probe.py) 检索重试行后转发为注解，次数写入 `identity.json`。
+- [Dockerfile.pid1](../../tests/platform/Dockerfile.pid1) 的 SDK 安装：完整 constraints 固定版本、只用 wheel，失败时整体重试；镜像构建输出不进入 job 日志，由 [linux_pid1_probe.py](../../tests/platform/linux_pid1_probe.py) 检索重试行后转发为注解，次数写入 `identity.json`；
+- [upload-artifact](../actions/upload-artifact/action.yml) 与 [download-artifact](../actions/download-artifact/action.yml)：工作流产物的上传与下载。官方动作自带的重试不覆盖 `ENOTFOUND`、`ECONNRESET`、`ETIMEDOUT`、`ECONNREFUSED`、`EHOSTUNREACH`，遇到即失败，因此在外层整步重试；动作的结果不区分原因，路径不存在一类确定的失败也会等完约一分钟再失败。上传不覆盖同名产物：传输中途或完成之前断网可以重新上传，只有完成请求已被接受而响应丢失时，重试才会因重名而失败。官方动作在步骤运行时才下载，这一步由执行机自己重试。五个工作流一律经这两个组合动作使用产物，由 [test_workflow_paths.py](../../tests/ci/test_workflow_paths.py) 核对。
 
 另有一类等待，不是重试（[0042](../../docs/decisions/0042-pypi-prerelease.md) 决策 5）：[pypi_release.py](pypi_release.py) `wait-visible` 在上传后 10 分钟内每 15 秒查询一次索引，等它恰好列出这五个文件；还没看到与连接失败继续等，出现本组以外的文件或哈希不同立即失败，判定只在看到完整集合时执行一次。
 

@@ -114,7 +114,7 @@ jobs:
           gh attestation verify "$RUNNER_TEMP/previous/$wheel" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
           { echo "version=$version"; echo "wheel=$wheel"; echo "sha256=$sha256"; } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: meta
           path: ${{ runner.temp }}/meta.json
@@ -134,7 +134,7 @@ jobs:
           persist-credentials: false
       - name: 冻结身份
         run: python3 tests/release/source_identity.py generate --commit "$GITHUB_SHA" --version "$VERSION" --out "$RUNNER_TEMP/identity"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: identity
           path: |
@@ -166,7 +166,7 @@ jobs:
           "$DEV_PY" .github/ci/fetch.py file --url "$JIEBA_SDIST_URL" --sha256 "$sha" --out "$RUNNER_TEMP/jieba-0.42.1.tar.gz"
           "$DEV_PY" .github/ci/jieba_wheel.py build --sdist "$RUNNER_TEMP/jieba-0.42.1.tar.gz" --uv "$(command -v uv)" \
             --python "$PY312" --out "$RUNNER_TEMP/jieba"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: jieba
           path: ${{ runner.temp }}/jieba
@@ -215,7 +215,7 @@ jobs:
             3.14
             3.15
             3.12
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: identity
           path: ${{ runner.temp }}/identity
@@ -241,7 +241,7 @@ jobs:
           "$DEV_PY" tests/release/stage.py --dir "$RUNNER_TEMP/dist" --scope "${{ matrix.scope }}" --build-env "$maturin"
           "$DEV_PY" tests/release/sums.py write "$RUNNER_TEMP/dist" "$RUNNER_TEMP/dist/build.sha256"
           cat "$RUNNER_TEMP/dist/build.sha256"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: build-${{ matrix.scope }}
           path: ${{ runner.temp }}/dist
@@ -278,7 +278,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: build-*
           path: ${{ runner.temp }}/builds
@@ -317,7 +317,7 @@ jobs:
           python3 tests/release/sums.py write "$RUNNER_TEMP/formal" "$RUNNER_TEMP/formal.sha256"
           python3 tests/release/sums.py write "$RUNNER_TEMP/fi" "$RUNNER_TEMP/fi.sha256"
           cat "$RUNNER_TEMP/formal.sha256" "$RUNNER_TEMP/fi.sha256"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: formal
           path: |
@@ -325,7 +325,7 @@ jobs:
             ${{ runner.temp }}/formal.sha256
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: fi
           path: |
@@ -333,7 +333,7 @@ jobs:
             ${{ runner.temp }}/fi.sha256
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: build-env
           path: ${{ runner.temp }}/build-env
@@ -410,15 +410,15 @@ jobs:
             ${{ matrix.part == 'python' && '3.15' || '' }}
             3.12
       # 直接取构建产物，不等装配：本平台的正式与 FI wheel，以及 Linux x86_64 构建的 sdist（0039 第 8 条）。
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: build-${{ matrix.platform.scope }}
           path: ${{ runner.temp }}/build-own
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: build-linux-x86_64
           path: ${{ runner.temp }}/build-sdist
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         if: matrix.part == 'diff-3.0'
         with:
           name: jieba
@@ -554,7 +554,7 @@ jobs:
             "$DEV_PY" tests/sharding/shard.py run --plan "$RUNNER_TEMP/fi-$sdk-plan/plan.json" --out "$RUNNER_TEMP/fi-$sdk-run"
             record --stage "fi-recovery-$sdk" --summary "$RUNNER_TEMP/fi-$sdk-run/summary.json"
           done
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: stages-tests-${{ matrix.platform.scope }}-${{ matrix.part }}
           path: ${{ runner.temp }}/stages
@@ -565,7 +565,7 @@ jobs:
         run: bash .github/ci/collect_records.sh '*-plan' '*-run' '*.log' 'acc-*/*.log' 'smoke-*/*.log'
       - name: 保存运行记录
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact
         with:
           name: failure-tests-${{ matrix.platform.scope }}-${{ matrix.part }}
           # 只给一个路径：容器 job 的多行 path 只有第一行会换算成容器内路径（见 collect_records.sh）。
@@ -663,7 +663,7 @@ jobs:
           path: references/milvus-lite
           fetch-depth: 1
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: formal
           path: ${{ runner.temp }}/artifacts
@@ -698,7 +698,7 @@ jobs:
             "$bin" inherited_and_new_files_are_synced_before_replace_and_wal_unlinks_stay_ordered --exact --test-threads=1
           calls=$("$DEV_PY" tests/platform/check_strace.py "$RUNNER_TEMP/strace/fs.trace" | "$DEV_PY" -c 'import json,sys; print(json.load(sys.stdin)["successful_calls"])')
           record --stage strace --counts "{\"successful_calls\": $calls}"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: stages-system-${{ matrix.scope }}
           path: ${{ runner.temp }}/stages
@@ -709,7 +709,7 @@ jobs:
         run: bash .github/ci/collect_records.sh lock strace
       - name: 保存运行记录
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact
         with:
           name: failure-system-${{ matrix.scope }}
           path: ${{ runner.temp }}/failure-records
@@ -754,11 +754,11 @@ jobs:
             3.14
             3.15
             3.12
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: formal
           path: ${{ runner.temp }}/artifacts
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: fi
           path: ${{ runner.temp }}/fi-artifact
@@ -778,13 +778,13 @@ jobs:
           # 阶段环境的 pid1_image 取自探针实际记录的镜像与镜像 ID，不取自工作流文本。
           PID1_IDENTITY="$RUNNER_TEMP/pid1/identity.json" "$DEV_PY" tests/release/stage.py --dir "$RUNNER_TEMP/stages" \
             --scope "$SCOPE" --stage pid1
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: stages-pid1-${{ matrix.scope }}
           path: ${{ runner.temp }}/stages
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: pid1-identity-${{ matrix.scope }}
           path: ${{ runner.temp }}/pid1/identity.json
@@ -792,7 +792,7 @@ jobs:
           retention-days: 30
       - name: 保存运行记录
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-artifact
         with:
           name: failure-pid1-${{ matrix.scope }}
           path: ${{ runner.temp }}/pid1
@@ -817,11 +817,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: formal
           path: ${{ runner.temp }}/artifacts
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: identity
           path: ${{ runner.temp }}/identity
@@ -838,7 +838,7 @@ jobs:
             --stage-dir "$RUNNER_TEMP/stages" --tool-python "$DEV_PY" --constraints .github/ci/requirements/dev.txt \
             --build-constraints .github/ci/requirements/dev.txt \
             --free-threaded-python /opt/python/cp314-cp314t/bin/python --pypy-python /opt/python/pp311-pypy311_pp73/bin/python
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: stages-sdist
           path: ${{ runner.temp }}/stages
@@ -875,7 +875,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: formal
           path: ${{ runner.temp }}/artifacts
@@ -902,7 +902,7 @@ jobs:
             | tee "$RUNNER_TEMP/previous.json"
           cases=$("$DEV_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["cases"])' "$RUNNER_TEMP/previous.json")
           "$DEV_PY" tests/release/stage.py --dir "$RUNNER_TEMP/stages" --scope linux-x86_64 --stage previous-reader --counts "{\"cases\": $cases}"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: stages-previous-reader
           path: ${{ runner.temp }}/stages
@@ -935,28 +935,28 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           pattern: stages-*
           path: ${{ runner.temp }}/stages
           merge-multiple: true
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: meta
           path: ${{ runner.temp }}/meta
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: build-env
           path: ${{ runner.temp }}/build-env
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: identity
           path: ${{ runner.temp }}/identity
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: formal
           path: ${{ runner.temp }}/artifacts
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: fi
           path: ${{ runner.temp }}/fi-artifact
@@ -978,7 +978,7 @@ jobs:
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
           cp "$RUNNER_TEMP"/artifacts/formal/* "$RUNNER_TEMP/candidate/"
           ls -l "$RUNNER_TEMP/candidate"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: ./.github/actions/upload-artifact
         with:
           name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
           path: ${{ runner.temp }}/candidate
@@ -1011,11 +1011,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: meta
           path: ${{ runner.temp }}/meta
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
           path: ${{ runner.temp }}/candidate
@@ -1097,7 +1097,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: ./.github/actions/download-artifact
         with:
           name: ${{ env.MODE }}-candidate-v${{ env.VERSION }}
           path: ${{ runner.temp }}/candidate
