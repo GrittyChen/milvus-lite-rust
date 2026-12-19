@@ -28,7 +28,7 @@ pymilvus 允许过滤条件带占位符，把值另外传入：`filter="age > {a
 **错误先后**：
 
 - Query：集合不存在 → 模板 → 其余一切（投影、分区、load、解析）。
-- Delete：集合不存在 → 模板 → 解析。
+- Delete：集合不存在 → 分区不存在（[0055](0055-partition-scoped-delete.md)）→ 模板 → 解析。
 - Search 与 HybridSearch 子请求：集合不存在 → 查询向量 → `topk` → `metric_type` → 模板 → 范围、分组、`function_score` 等其余参数。
 
 ## 实现
@@ -47,3 +47,11 @@ pymilvus 允许过滤条件带占位符，把值另外传入：`filter="age > {a
 - 端到端：原样复制上游 [test_grpc_expr_template.py](../../tests/python/adapter/test_grpc_expr_template.py) 的 9 条用例。
 - 差分：[test_expr_template.py](../../tests/differential/test_expr_template.py) 对 30 组有效、14 组无效的表达式与值，在 Query、count、Search、HybridSearch 上逐条比对结果与错误，无效的另比对 Delete；SDK 发不出的值与错误先后用原始 gRPC 比对。
 - 基线升级：固定真值全部重新核验，内容不变，只更新基线标识。
+
+### 执行结果
+
+2026-12-19 在 Linux x86_64 上对同时包含 [0055](0055-partition-scoped-delete.md) 的代码执行（MSRV 与 Windows 交叉检查在 macOS 上执行）。原始日志由负责人本地留存，各项都可从仓库重跑：
+
+- Rust 全量单测在默认、故障注入、故障注入加最小过滤粒度三种构建下全部通过，没有忽略的用例；clippy、MSRV 1.89 与 Windows 交叉检查通过。
+- `tests/python`（784 条）与 `tests/differential`（886 条）在 pymilvus 3.0.5 与 2.6.19 上通过，`tests/dump` 在 3.0.5 上通过。差分整轮执行时有 4 条（0055 的 `test_partitioned_delete_keeps_other_partitions`）因测试自身一处断言写错而失败，改正后在两个 SDK 上单独重跑通过。
+- 固定真值的 `--verify`：过滤、动态列、ARRAY、空值过滤、分词、GEOMETRY、Unicode 与存储样本在 Linux 上通过（需要两套 Arrow 的各执行一次）。时区与公共 function chain 两份真值在 macOS 上逐字节一致；在 Linux 上重新生成时，公元 1 年的年份不补零（`strftime` 的平台差异），4 个衰减值差 1 ULP（数学库差异），与本次改动无关。

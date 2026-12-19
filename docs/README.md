@@ -65,6 +65,7 @@
 | [0052](decisions/0052-hnsw-and-partition-flush.md) | 多桶分区 Flush 峰值收敛、HNSW 建图检索加速与紧凑 CSR 图格式：消除分区发布临时分配与 compaction B1→B2 错峰、`flat::score_candidates` 4 路非 FMA 打分、`Vec<u8>` 访问表与段内常驻作用域线程池、`GraphBuilder` 单段满预算调度、紧凑 CSR 图（`.hnsw.mlrs` 格式版本 2）与 `2.5.1` 内存口径标定 | [性能对照与验收](testing/0052-hnsw-and-partition-flush-performance.md) |
 | [0053](decisions/0053-autoindex-hnsw.md) | `AUTOINDEX` 启用 HNSW 索引：修订 0041 保留差异以对齐 3.x 快速建表体验，统一 `uses_hnsw_graph` 判定、共用 `.hnsw.mlrs` 图缓存与侧车清理预检、降级边界与验收方案 | [验收](testing/0053-autoindex-hnsw-acceptance.md) |
 | [0054](decisions/0054-filter-expression-templates.md) | 过滤表达式模板（`filter_params` / `expr_template_values`）的替换规则、报错与先后；对照基线升级到 `b9de7db` | 见决策「验收」 |
+| [0055](decisions/0055-partition-scoped-delete.md) | 指定分区的删除只删该分区的行：修订 0017，与 3.x 的差异，跨分区同主键的限制 | 见决策「验收」 |
 
 不依附某个决策的记录：[恢复内存与冷启动](testing/recovery-performance.md)、[批量检索性能](testing/batch-search-performance.md)、[大 limit 检索](testing/large-limit-search-performance.md)（top-k 的范围随 limit 放大、按段打分与代码布局）、[过滤表达式性能](testing/filter-performance.md)（Query limit 取前 k、按块求值、类型化内核与动态字段单遍收集，三方对照；0045 过滤并行与 0046 Python 后端过滤的三方对照与并发关口；0047 块粒度统一后过滤、稀疏与 BM25 的同场对照）、[分配器保留内存](testing/allocator-retention.md)（Linux 上维护轮次后的 `malloc_trim`）、[Parquet 行组上限与写入峰值](testing/parquet-row-group-memory.md)、[关闭时显式解锁](testing/explicit-unlock.md)、[存量 FAISS 定义的 load 度量检查](testing/index-load-metric-investigation.md)（rc2 的 load 修复合同）、[子进程与关闭重开用例的隔离](testing/process-test-isolation.md)、[JSON 数字私有键修复](testing/json-private-number-key-fix.md)（`json_text` 唯一入口的来由）。
 

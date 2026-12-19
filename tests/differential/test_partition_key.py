@@ -82,7 +82,7 @@ def test_partition_key_full_read_chain_and_upsert_request_base(pair,varchar_pk,v
             raise AssertionError('search iterator did not end')
         finally:it.close()
     d.step('search-iterator-v1',search_pages)
-    d.step('delete',lambda c:c.delete('c',ids=[pk(1)],partition_name=bucket(key(0))))
+    d.step('delete',lambda c:c.delete('c',ids=[pk(1)],partition_name=bucket(key(1))))
     d.step('flush-delete',lambda c:c.flush('c'))
     d.step('deleted',lambda c:c.get('c',ids=[pk(1)],output_fields=['id']))
     # 标量索引/范围与 A 相同；手动分区拒绝必须在 unknown/default 分派之前。

@@ -498,7 +498,7 @@ def partition_key_buckets(c, rec):
 
 @scenario
 def partition_scoped_pending_delete(c, rec):
-    """指定其他分区、尚未 flush 的删除：3.x 稀疏检索仍返回该行（已登记差异），flush 后两边一致。"""
+    """按主键删除时指定了别的分区：3.x 把它当作全局删除（稀疏检索在 flush 之后才生效），本实现不删除（0055）。"""
     s = MilvusClient.create_schema(auto_id=False)
     s.add_field("id", DataType.INT64, is_primary=True)
     s.add_field("v", DataType.SPARSE_FLOAT_VECTOR)
@@ -569,14 +569,10 @@ def dense(step):
             or step.endswith(("/decay_sp", "/hybrid_decay_sp", "/d")))
 
 
-# 0030「与 3.x 的差异」：指定其他分区、尚未 flush 的删除。
+# 0055：主键不在指定分区时不删除；3.x flush 之后按主键全局隐藏该行。
+_KEPT = ("ok", [[(2, 2.0, {"v": {1: 2.0}}), (1, 1.0, {"v": {1: 1.0}})]])
+_HIDDEN = ("ok", [[(2, 2.0, {"v": {1: 2.0}})]])
 REGISTERED = {
-    ("partition_scoped_pending_delete", "pending/all"): {
-        "rust": ("ok", [[(2, 2.0, {"v": {1: 2.0}})]]),
-        "ref": ("ok", [[(2, 2.0, {"v": {1: 2.0}}), (1, 1.0, {"v": {1: 1.0}})]]),
-    },
-    ("partition_scoped_pending_delete", "pending/p2"): {
-        "rust": ("ok", [[(2, 2.0, {"v": {1: 2.0}})]]),
-        "ref": ("ok", [[(2, 2.0, {"v": {1: 2.0}}), (1, 1.0, {"v": {1: 1.0}})]]),
-    },
+    ("partition_scoped_pending_delete", "flushed/all"): {"rust": _KEPT, "ref": _HIDDEN},
+    ("partition_scoped_pending_delete", "flushed/p2"): {"rust": _KEPT, "ref": _HIDDEN},
 }

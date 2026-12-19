@@ -85,7 +85,7 @@ def test_matrix_shape():
         diffs = sorted(s for s in stages_ if s.startswith(("differential-", "dump-diff-", "interop")))
         assert diffs == (["differential-3.0.5", "dump-diff-3.0.5"] if platform == "linux-x86_64" else []), platform
     x86 = scorecard.MATRIX["linux-x86_64"]
-    assert x86["differential-3.0.5"] == {"collected": 882, "executed": 882, "group": 413}
+    assert x86["differential-3.0.5"] == {"collected": 886, "executed": 886, "group": 413}
     assert x86["dump-diff-3.0.5"] == {"collected": 20, "executed": 20, "group": 0}
     assert "previous-reader" not in scorecard.MATRIX["linux-aarch64"]
     assert x86["previous-reader"] == {"cases": 7}

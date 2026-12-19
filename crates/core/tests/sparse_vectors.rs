@@ -1118,8 +1118,8 @@ fn partition_selection_resolves_versions_across_all_partitions() {
     db.close();
 }
 
-/// 已登记的差异（0030）：指定其他分区、尚未 flush 的删除，3.x 的稀疏检索在 flush 前仍返回该行；
-/// 本实现与稠密检索、与 flush 之后一样按主键全局屏蔽。
+/// 已登记的差异（0030）：主键同时在两个分区、从其中一个删除且尚未 flush 时，3.x 的稀疏检索在 flush 前仍返回
+/// 另一个分区的行；本实现与稠密检索、与 flush 之后一样按主键全局屏蔽。
 #[test]
 fn partition_scoped_pending_deletes_hide_the_key_everywhere() {
     let root = tempfile::tempdir().unwrap();
@@ -1128,6 +1128,18 @@ fn partition_scoped_pending_deletes_hide_the_key_everywhere() {
         .unwrap();
     db.create_partition("", "c", "p1").unwrap();
     db.create_partition("", "c", "p2").unwrap();
+    db.insert_partition_with_pk_type(
+        "",
+        "c",
+        batch(
+            &[1],
+            false,
+            InputValues::SparseFloatVector(vec![vec![(1, 3.0)]]),
+        ),
+        "p1",
+    )
+    .unwrap();
+    db.flush_collection("", "c").unwrap();
     db.insert_partition_with_pk_type(
         "",
         "c",

@@ -57,6 +57,9 @@ fn drop_preserves_global_deletes_and_old_snapshots_and_allows_safe_recreation() 
     for part in ["p1", "p2"] {
         db.create_partition("", "c", part).unwrap();
     }
+    // 两个分区都有这个主键，p1 的删除记录才会同时屏蔽 p2 的行（0055）；先 flush，否则活跃表里后写的覆盖先写的。
+    put(&db, "p1", 1, 0.);
+    db.flush_collection("", "c").unwrap();
     put(&db, "p2", 1, 1.);
     db.flush_collection("", "c").unwrap();
     let old = db
@@ -82,6 +85,130 @@ fn drop_preserves_global_deletes_and_old_snapshots_and_allows_safe_recreation() 
     assert_eq!(db.collection("", "c").unwrap().read().count(), 1);
     db.close();
 }
+fn query_ids(db: &Db, part: &str) -> Vec<Pk> {
+    let names: Vec<String> = (!part.is_empty())
+        .then(|| part.to_owned())
+        .into_iter()
+        .collect();
+    let compute = Compute::new(std::num::NonZeroUsize::MIN).unwrap();
+    let parsed = milvus_lite_core::filter::ParsedFilter::parse("").unwrap();
+    let handle = db.collection("", "c").unwrap();
+    let snapshot = handle.read().read_named_snapshot(&names).unwrap();
+    let mut pks = snapshot
+        .query_parallel(&parsed, &["id".into()], None, 0, &compute)
+        .unwrap()
+        .rows
+        .pks;
+    pks.sort_by_key(|pk| format!("{pk:?}"));
+    pks
+}
+
+/// 0055：指定分区的删除只删该分区里的行，按主键与按条件相同，活跃、已 flush 与重开后都成立。
+#[test]
+fn partitioned_delete_leaves_other_partitions_alone() {
+    let ints = |ids: &[i64]| ids.iter().copied().map(Pk::Int64).collect::<Vec<_>>();
+    for flushed in [false, true] {
+        for expr in ["id in [1, 3, 1, 9]", "id < 4 and id != 2"] {
+            let root = tempfile::tempdir().unwrap();
+            let db = open(root.path());
+            db.create_collection("", "c", schema()).unwrap();
+            for part in ["p1", "p2"] {
+                db.create_partition("", "c", part).unwrap();
+            }
+            put(&db, "p1", 1, 1.);
+            put(&db, "p1", 2, 2.);
+            put(&db, "p2", 3, 3.);
+            put(&db, "_default", 4, 4.);
+            if flushed {
+                db.flush_collection("", "c").unwrap();
+            }
+            let (deleted, _) = db.delete_expr("", "c", expr, "p1").unwrap();
+            assert_eq!(deleted, ints(&[1]), "{expr}");
+            // 已经删除、类型不符与超出范围的主键都查不到，不写删除记录。
+            for none in [
+                "id in [1]",
+                "id in [3]",
+                "id in ['1']",
+                "id in [9223372036854775808]",
+                "id in []",
+            ] {
+                assert!(
+                    db.delete_expr("", "c", none, "p1").unwrap().0.is_empty(),
+                    "{none}"
+                );
+            }
+            let check = |db: &Db| {
+                assert_eq!(query_ids(db, "p1"), ints(&[2]));
+                assert_eq!(query_ids(db, "p2"), ints(&[3]));
+                assert_eq!(query_ids(db, "_default"), ints(&[4]));
+                assert_eq!(query_ids(db, ""), ints(&[2, 3, 4]));
+            };
+            check(&db);
+            db.flush_collection("", "c").unwrap();
+            check(&db);
+            db.close();
+            drop(db);
+            let db = open(root.path());
+            check(&db);
+            assert_eq!(
+                db.delete_expr("", "c", "id in [4, 3]", "_default")
+                    .unwrap()
+                    .0,
+                ints(&[4])
+            );
+            assert_eq!(query_ids(&db, ""), ints(&[2, 3]));
+            // 不指定分区时仍按请求的主键全局删除并原样返回。
+            assert_eq!(
+                db.delete_expr("", "c", "id in [3, 9, 3]", "").unwrap().0,
+                ints(&[3, 9, 3])
+            );
+            assert_eq!(query_ids(&db, ""), ints(&[2]));
+            db.close();
+        }
+    }
+}
+
+/// 同一主键在多个分区时，删除记录按主键全局生效（3.x 的文件语义），各分区的版本一起消失。
+#[test]
+fn partitioned_delete_of_a_key_stored_in_two_partitions_removes_both() {
+    for expr in ["id in [1]", "id == 1"] {
+        let root = tempfile::tempdir().unwrap();
+        let db = open(root.path());
+        db.create_collection("", "c", schema()).unwrap();
+        for part in ["p1", "p2"] {
+            db.create_partition("", "c", part).unwrap();
+            put(&db, part, 1, 1.);
+            db.flush_collection("", "c").unwrap();
+        }
+        assert_eq!(
+            db.delete_expr("", "c", expr, "p1").unwrap().0,
+            [Pk::Int64(1)]
+        );
+        assert!(query_ids(&db, "").is_empty());
+        assert!(query_ids(&db, "p2").is_empty());
+        db.close();
+    }
+}
+
+#[test]
+fn deleting_from_an_unknown_partition_fails_before_the_expression_is_read() {
+    let root = tempfile::tempdir().unwrap();
+    let db = open(root.path());
+    db.create_collection("", "c", schema()).unwrap();
+    put(&db, "_default", 1, 1.);
+    for expr in ["id in [1]", "id in []", "id > 5", "", "not a filter ("] {
+        assert!(
+            matches!(
+                db.delete_expr("", "c", expr, "ghost"),
+                Err(milvus_lite_core::EngineError::PartitionNotFound(name)) if name == "ghost"
+            ),
+            "{expr}"
+        );
+    }
+    assert_eq!(query_ids(&db, ""), [Pk::Int64(1)]);
+    db.close();
+}
+
 #[test]
 fn drop_new_winner_restores_other_partition_and_get_keeps_order_and_duplicates() {
     let root = tempfile::tempdir().unwrap();
@@ -141,6 +268,8 @@ fn partition_compaction_retains_local_versions_and_delta_gc_uses_every_partition
     for part in ["p1", "p2"] {
         db.create_partition("", "c", part).unwrap();
     }
+    put(&db, "p2", 1, 0.);
+    db.flush_collection("", "c").unwrap();
     put(&db, "p1", 1, 1.);
     db.flush_collection("", "c").unwrap();
     db.delete_expr("", "c", "id in [1]", "p2").unwrap();
@@ -274,6 +403,8 @@ fn partition_delta_copy_failures_leave_old_manifest_readable_and_retry_without_r
         let db = open(root.path());
         db.create_collection("", "c", schema()).unwrap();
         db.create_partition("", "c", "p").unwrap();
+        put(&db, "p", 1, 0.);
+        db.flush_collection("", "c").unwrap();
         put(&db, "_default", 1, 1.);
         db.flush_collection("", "c").unwrap();
         db.delete_expr("", "c", "id in [1]", "p").unwrap();
@@ -319,6 +450,8 @@ fn partition_drop_crash_reopens_exactly_old_or_new_manifest_and_retains_deletion
         let db = open(root.path());
         db.create_collection("", "c", schema()).unwrap();
         db.create_partition("", "c", "p").unwrap();
+        put(&db, "p", 1, 0.);
+        db.flush_collection("", "c").unwrap();
         put(&db, "_default", 1, 1.);
         db.flush_collection("", "c").unwrap();
         db.delete_expr("", "c", "id in [1]", "p").unwrap();
@@ -603,6 +736,8 @@ fn retained_partition_wal_process_child() {
     if mode.starts_with("seed-") {
         db.create_collection("", "c", schema()).unwrap();
         db.create_partition("", "c", "p").unwrap();
+        put(&db, "p", 1, 0.);
+        db.flush_collection("", "c").unwrap();
         put(&db, "_default", 9, 9.);
         put(&db, "_default", 1, 1.);
         db.flush_collection("", "c").unwrap();

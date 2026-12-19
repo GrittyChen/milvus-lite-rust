@@ -2,7 +2,7 @@
 //! 列式读快照：稳定块引用与源映射、小块合并、主键读取准备。
 //! 语义以 3.x 的 memtable 路径为准；与 3.x 不同之处见 0004「决策」与「阶段性差异」。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -6507,6 +6507,12 @@ impl Collection {
             return Ok(Vec::new());
         }
         let target = self.resolve_delete_partition(partition)?;
+        if let Some(target) = target {
+            // 删除记录按主键全局生效，所以指定分区时只能删除该分区里可见的主键，否则会删掉其他分区的行（0055）。
+            let pks = self.literal_pks_in_partition(literals, target);
+            self.delete_partition_from_db(&pks, partition)?;
+            return Ok(pks);
+        }
         let seq = self.next_seq;
         self.next_seq = seq
             .checked_add(1)
@@ -6559,7 +6565,20 @@ impl Collection {
         self.insert_partition_inner(batch, "_default")
     }
 
-    fn resolve_delete_partition(&self, name: &str) -> Result<Option<u32>> {
+    /// 指定分区中可见的主键，去重并保持请求次序；类型不符的字面量查不到，与按主键读取相同。
+    fn literal_pks_in_partition(&self, literals: &[PkLiteral], partition: u32) -> Vec<Pk> {
+        let mut seen = HashSet::new();
+        self.literal_pks(literals)
+            .filter(|pk| match self.partition_visibility() {
+                Some(visibility) => visibility.visible_data(pk, Some(&[partition])).is_some(),
+                None => partition == 0 && self.pk_index.get(pk).is_some(),
+            })
+            .filter(|pk| seen.insert(pk.clone()))
+            .collect()
+    }
+
+    /// 没有指定分区时为 `None`。
+    pub(crate) fn resolve_delete_partition(&self, name: &str) -> Result<Option<u32>> {
         if name.is_empty() {
             Ok(None)
         } else {
@@ -7073,16 +7092,17 @@ impl Collection {
         output_fields: &[String],
         names: &[String],
     ) -> Result<GetSnapshot> {
-        let int_pk = self.schema.fields[self.pk_pos].data_type == DataType::Int64;
-        let pks: Vec<Pk> = literals
-            .iter()
-            .filter_map(|lit| match lit {
-                PkLiteral::Int(v) if int_pk => Some(Pk::Int64(*v)),
-                PkLiteral::Str(v) if !int_pk => Some(Pk::VarChar(v.clone())),
-                _ => None,
-            })
-            .collect();
+        let pks: Vec<Pk> = self.literal_pks(literals).collect();
         self.prepare_partition_get(&pks, output_fields, names)
+    }
+
+    fn literal_pks<'a>(&self, literals: &'a [PkLiteral]) -> impl Iterator<Item = Pk> + use<'a> {
+        let int_pk = self.schema.fields[self.pk_pos].data_type == DataType::Int64;
+        literals.iter().filter_map(move |lit| match lit {
+            PkLiteral::Int(v) if int_pk => Some(Pk::Int64(*v)),
+            PkLiteral::Str(v) if !int_pk => Some(Pk::VarChar(v.clone())),
+            _ => None,
+        })
     }
 
     pub fn get_literals(

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import grpc
 import pytest
-from pymilvus import DataType, MilvusClient
+from pymilvus import DataType, MilvusClient, MilvusException
 from pymilvus.grpc_gen import milvus_pb2 as rpc, milvus_pb2_grpc
 
 from test_reopen import pair
@@ -91,6 +91,36 @@ def test_partition_delete_reinsert_branch(pair, committed):
     assert result == ('ok', [] if committed else [{'id': 1}])
     pair.close(); d = pair.open(); d.step('load', lambda c: c.load_collection('c'))
     d.step('reopened-local', lambda c: c.query('c', filter='', partition_names=['p1'], output_fields=['id']))
+
+
+@pytest.mark.parametrize('flushed', [False, True])
+@pytest.mark.parametrize('expr', ['id in [1, 3, 1, 9]', 'n in [1, 3]'])
+def test_partitioned_delete_keeps_other_partitions(pair, expr, flushed):
+    """0055 登记的差异：3.x（`b9de7db`）按主键或按条件删除时不看分区，其他分区的行一起消失；本实现只删指定分区的行。"""
+    d = pair.open()
+    d.step('create', lambda c: c.create_collection('c', dimension=2, metric_type='L2'))
+    for part in ['p1', 'p2']: d.step('partition', lambda c: c.create_partition('c', part))
+    row = lambda i: {'id': i, 'vector': [float(i), 0.], 'n': i}
+    d.step('p1', lambda c: c.insert('c', [row(1), row(2)], partition_name='p1'))
+    d.step('p2', lambda c: c.insert('c', [row(3), row(4)], partition_name='p2'))
+    if flushed: d.step('flush', lambda c: c.flush('c'))
+    ids = lambda c: [r['id'] for r in c.query('c', filter='id > 0', output_fields=['id'])]
+    for client, deleted, rest in [(d.rust, [1], [2, 3, 4]), (d.ref, [1, 3, 1, 9] if expr.startswith('id') else [1, 3], [2, 4])]:
+        assert list(client.delete('c', filter=expr, partition_name='p1')) == deleted
+        assert ids(client) == rest
+    # 主键确实在该分区时两边相同。
+    d.step('same', lambda c: c.delete('c', ids=[4], partition_name='p2'))
+    assert (ids(d.rust), ids(d.ref)) == ([2, 3], [2])
+    # 分区不存在：3.x 只在确有主键要删时才报错。
+    d.step('unknown-ids', lambda c: c.delete('c', ids=[2], partition_name='ghost'), error=True)
+    # 本实现先于表达式与模板的错误报告。
+    for bad in ['n == 99', 'n ==', 'n == {missing}']:
+        with pytest.raises(MilvusException, match='ghost') as error:
+            d.rust.delete('c', filter=bad, partition_name='ghost')
+        assert error.value.code == 200
+    assert d.ref.delete('c', filter='n == 99', partition_name='ghost')['delete_count'] == 0
+    pair.close(); d = pair.open(); d.step('load', lambda c: c.load_collection('c'))
+    assert (ids(d.rust), ids(d.ref)) == ([2, 3], [2])
 
 
 def test_partition_rpc_status_fields_and_load_order(pair):

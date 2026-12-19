@@ -191,7 +191,7 @@ jobs:
           . .github/ci/crash_capture.sh
           .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite tests/differential \
             --out "$RUNNER_TEMP/plan" --shards "$SHARDS" \
-            --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect 882 --expect-group 413
+            --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect 886 --expect-group 413
           .venv/bin/python tests/sharding/shard.py run --plan "$RUNNER_TEMP/plan/plan.json" --out "$RUNNER_TEMP/run"
           .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite tests/dump/diff \
             --out "$RUNNER_TEMP/dump-plan" --shards 1 --order round-robin --expect 20 --expect-group 0
@@ -205,7 +205,7 @@ jobs:
           mkdir "$RUNNER_TEMP/outside"
           .venv/bin/python tests/sharding/shard.py plan --python "$RUNNER_TEMP/v26/bin/python" --suite "$PWD/tests/differential" \
             --cwd "$RUNNER_TEMP/outside" --out "$RUNNER_TEMP/plan" --shards "$SHARDS" \
-            --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect 882 --expect-group 413
+            --group-fixture diff --group-fixture rust_uri --group-fixture ref_uri --expect 886 --expect-group 413
           .venv/bin/python tests/sharding/shard.py run --plan "$RUNNER_TEMP/plan/plan.json" --out "$RUNNER_TEMP/run"
           .venv/bin/python tests/sharding/shard.py plan --python "$RUNNER_TEMP/v26/bin/python" --suite "$PWD/tests/dump/diff" \
             --cwd "$RUNNER_TEMP/outside" --out "$RUNNER_TEMP/dump-plan" --shards 1 --order round-robin --expect 20 --expect-group 0

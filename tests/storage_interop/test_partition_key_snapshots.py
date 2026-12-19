@@ -26,7 +26,7 @@ d=MilvusLite(sys.argv[1]);c=d.get_collection('c');c.create_index('k',{'index_typ
 import sys
 from pymilvus import MilvusClient
 from milvus_lite.server_manager import server_manager_instance as m
-c=MilvusClient(sys.argv[1],dedicated=True);c.load_collection('c');c.delete('c',ids=[2],partition_name='_pk_10');c.flush('c')
+c=MilvusClient(sys.argv[1],dedicated=True);c.load_collection('c');c.delete('c',ids=[2],partition_name='_pk_11');c.flush('c')
 for i in range(10,19):
  c.insert('c',[{'id':i,'k':0,'vector':[float(i),0.],'a':[i],'j':{'i':i},'extra':i}]);c.flush('c')
 c.release_collection('c');c.drop_index('c','k_idx');c.close();m.release_server(sys.argv[1]);print('ok')

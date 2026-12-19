@@ -604,8 +604,17 @@ impl Service for MilvusService {
             let expr = match expr_template::render(&req.expr, &req.expr_template_values) {
                 Ok(expr) => expr,
                 Err(error) => {
-                    // 集合不存在的错误先于模板错误（0054）。
+                    // 集合与分区不存在的错误先于模板错误（0054、0055）。
                     db.collection(&database, &req.collection_name)?;
+                    if !req.partition_name.is_empty()
+                        && !db.has_partition(
+                            &database,
+                            &req.collection_name,
+                            &req.partition_name,
+                        )?
+                    {
+                        return Err(EngineError::PartitionNotFound(req.partition_name));
+                    }
                     return Err(error);
                 }
             };

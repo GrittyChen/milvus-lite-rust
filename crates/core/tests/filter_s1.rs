@@ -413,13 +413,11 @@ fn rejected_filter_delete_never_changes_sequence_wal_or_rows() {
             0
         );
     }
-    assert!(
-        engine
-            .delete_expr("", "c", "age<0", "p1")
-            .unwrap()
-            .0
-            .is_empty()
-    );
+    // 没有行可删时也报告分区不存在（0055）。
+    assert!(matches!(
+        engine.delete_expr("", "c", "age<0", "p1"),
+        Err(EngineError::PartitionNotFound(name)) if name == "p1"
+    ));
     engine.delete_expr("", "c", "age>=2", "").unwrap();
     engine.close();
     let reopened = db(root.path());

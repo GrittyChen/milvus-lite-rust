@@ -2154,6 +2154,8 @@ impl Db {
                 self.flush_handle(&handle, false)?;
                 continue;
             }
+            // 分区不存在先于表达式的一切错误，没有行可删时也报告（0055）。
+            collection.resolve_delete_partition(partition)?;
             break if partition.is_empty() {
                 collection.read_snapshot()
             } else {

@@ -27,7 +27,7 @@ LoadPartitions / ReleasePartitions 仍与参照一样 UNIMPLEMENTED；不新增�
 ## 必须保留的行为
 
 1. **先选分区，再在候选中去重，再过滤。** 同一主键在同一个活跃 MemTable 跨分区写入，后者全局覆盖前者；但 p1 的旧值已在 segment、p2 写新值时，只选 p1 仍可看到旧值。全集只见新值，分区计数之和可以大于全集。合并不能按全集有效位丢弃 p1 旧值。
-2. **删除按主键全局生效，但活跃 tombstone 可以被后续插入移除。** 指定 p1 删除仅存在于 p2 的主键，参照仍返回删除 1 并隐藏 p2。分区参数决定删除记录落点，不把删除变成分区隔离。`p1 旧行 Flush → Delete 未 Flush → p2 同键重插` 会移除 MemTable 的该键 tombstone，使 p1 旧行重新可见；若 Delete 已 Flush，committed-delete 继续隐藏旧行。不能把两者合为只增不减的删除上限。保留严格 `delete_seq > data_seq` 和故障目录中的既有平局规则；两支固定为 [组件真值](../../tests/compatibility_audit/fixtures/partition_visibility_v321.json)。
+2. **删除按主键全局生效，但活跃 tombstone 可以被后续插入移除。** 指定 p1 删除仅存在于 p2 的主键，参照仍返回删除 1 并隐藏 p2。分区参数决定删除记录落点，不把删除变成分区隔离。（这一条已由 [0055](0055-partition-scoped-delete.md) 修订：指定分区时只对该分区可见的主键写删除记录；记录本身仍按主键全局生效。）`p1 旧行 Flush → Delete 未 Flush → p2 同键重插` 会移除 MemTable 的该键 tombstone，使 p1 旧行重新可见；若 Delete 已 Flush，committed-delete 继续隐藏旧行。不能把两者合为只增不减的删除上限。保留严格 `delete_seq > data_seq` 和故障目录中的既有平局规则；两支固定为 [组件真值](../../tests/compatibility_audit/fixtures/partition_visibility_v321.json)。
 3. **顺序来自数据源。** 普通 Query 及等距离 Search 保留参照 segment 缓存的遍历顺序，既不是请求中的分区顺序，也不是每次按分区名排序。运行中新增 segment 追加到缓存；重开按 manifest JSON 的分区键序及各文件列表重建。参照保存 JSON 会排序键，所以重开可以改变普通 Query 和等距离顺序。交错写 z、a、z 的补测已覆盖；稳定 SourceId 与展示顺序必须分开。Get 的请求顺序、重复主键及 iterator 的主键排序继续沿用 0016。
 4. **保留失败副作用和分派顺序。** Drop unknown 在 Flush 前报错；Drop `_default` 先 Flush 待写数据，再报 code 6。空表达式 count(*) 继续忽略分区和 load；其余 load、表达式、投影、原始列解码的错误优先级不提前。未知分区统计为 200/200，未知集合为 100/4；Show 按名称排序并过滤未知请求名，百分比来自 collection 的 load 状态。
 5. Upsert 的全局旧值查找、partial 合并、nullable / ARRAY、三条过滤路线、已登记的 JSON 拒绝边界、range 候选窗和误差预算均沿用已收口合同。实现前对这些与分区交叉的输入补差分，不能只测新 RPC。
