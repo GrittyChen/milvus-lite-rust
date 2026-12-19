@@ -55,3 +55,4 @@ pymilvus 允许过滤条件带占位符，把值另外传入：`filter="age > {a
 - Rust 全量单测在默认、故障注入、故障注入加最小过滤粒度三种构建下全部通过，没有忽略的用例；clippy、MSRV 1.89 与 Windows 交叉检查通过。
 - `tests/python`（784 条）与 `tests/differential`（886 条）在 pymilvus 3.0.5 与 2.6.19 上通过，`tests/dump` 在 3.0.5 上通过。差分整轮执行时有 4 条（0055 的 `test_partitioned_delete_keeps_other_partitions`）因测试自身一处断言写错而失败，改正后在两个 SDK 上单独重跑通过。
 - 固定真值的 `--verify`：过滤、动态列、ARRAY、空值过滤、分词、GEOMETRY、Unicode 与存储样本在 Linux 上通过（需要两套 Arrow 的各执行一次）。时区与公共 function chain 两份真值在 macOS 上逐字节一致；在 Linux 上重新生成时，公元 1 年的年份不补零（`strftime` 的平台差异），4 个衰减值差 1 ULP（数学库差异），与本次改动无关。
+- 远端运行，均在同时包含两项改动的提交 `925bcf6` 上首次运行通过：CI [50479598752](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/50479598752)，Compare [50479598791](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/50479598791)；用例数变化改动了 `tests/release`，按 [0044 第 8 条](0044-release-and-iteration-process.md#8-演练不再是发版步骤)执行发行演练 [50482714480](https://github.com/GrittyChen/milvus-lite-rust/actions/runs/50482714480)。
