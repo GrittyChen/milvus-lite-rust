@@ -1,4 +1,4 @@
-"""从真实 3.x v3.2.2+6/c2f532b 生成顶层动态字段的组件真值。"""
+"""从真实 3.x v3.2.2+7/b9de7db 生成顶层动态字段的组件真值。"""
 
 import argparse
 import json
@@ -88,7 +88,7 @@ def generate():
         except Exception as error:
             outcome = {'error':str(error)}
         result.append({**case,**outcome})
-    return {'reference':'3.2.2+6/c2f532b','cases':result}
+    return {'reference':'3.2.2+7/b9de7db','cases':result}
 
 
 def main():
@@ -97,7 +97,7 @@ def main():
     args = parser.parse_args()
     assert __version__ == '3.2.2'
     assert Path(milvus_lite.__file__).resolve() == (REPO/'references/milvus-lite/milvus_lite/__init__.py').resolve()
-    assert subprocess.check_output(['git','-C',str(REPO/'references/milvus-lite'),'rev-parse','--short','HEAD'],text=True).strip() == 'c2f532b'
+    assert subprocess.check_output(['git','-C',str(REPO/'references/milvus-lite'),'rev-parse','--short','HEAD'],text=True).strip() == 'b9de7db'
     value = generate()
     if args.verify:
         assert json.loads(OUTPUT.read_text()) == value

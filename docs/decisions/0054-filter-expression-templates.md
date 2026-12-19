@@ -1,0 +1,49 @@
+# 0054：过滤表达式模板，对照基线升级到 `b9de7db`
+
+- 状态：已实施，验收见下文「验收」。
+- 日期：2026-12-19。
+- 参照：milvus-lite `b9de7db9a7b8261b1cbede0fe50434eba62bdcaa`（v3.2.2+7，含 [#382](https://github.com/milvus-io/milvus-lite/pull/382)）；此前为 `c2f532b`。
+- 前置：[0004](0004-m1-scope.md)、[0014](0014-index-definitions-and-filter-expressions.md)、[0043](0043-version-and-compatibility-commitments.md)。
+
+## 背景
+
+pymilvus 允许过滤条件带占位符，把值另外传入：`filter="age > {age}", filter_params={"age": 25}`（HybridSearch 的子请求用 `expr_params`）。值经请求的 `expr_template_values` 字段发到服务端。此前 3.x 与本实现都忽略这个字段，表达式在解析时报 `unexpected character '{'`（0004 把它列为与 3.x 一样忽略的参数）。上游 #382 加入支持，本实现随对照基线一起跟进，按 [0043](0043-version-and-compatibility-commitments.md#承诺) 属次版本。
+
+`c2f532b` 到 `b9de7db` 只有 #382 这一个提交，没有其他行为变化。
+
+## 行为
+
+用在 Search、Query（含 `count(*)`）、Delete 与 HybridSearch 的每个子请求，规则与 3.x 相同：
+
+| 项目 | 规则 |
+| --- | --- |
+| 占位符 | `{名字}`，名字由 ASCII 字母、数字、下划线组成且不以数字开头；单引号或双引号内的不算；其他形状的花括号原样交给解析器，由它报错 |
+| 能替换的位置 | 只替换值。字段名、运算符与函数名不能用占位符 |
+| 标量 | 布尔写成 `true` / `false`；整数原样；浮点按 Python `repr` 的最短往返形式；字符串加单引号，并转义 `\`、`'`、换行、回车与制表符 |
+| 数组 | `[v1, v2]`，元素规则同上，可嵌套；不带元素类型的空数组写成 `[]` |
+| 报错（code 6） | 缺值时一次列出全部缺失的名字（去重、排序）；值未设置、二进制值、JSON 数组、NaN 与无穷大分别报错；没有用到的值不检查 |
+
+替换只做一遍：值里的花括号和引号都是内容，不会再被替换，也不会改变表达式的结构。
+
+**错误先后**：
+
+- Query：集合不存在 → 模板 → 其余一切（投影、分区、load、解析）。
+- Delete：集合不存在 → 模板 → 解析。
+- Search 与 HybridSearch 子请求：集合不存在 → 查询向量 → `topk` → `metric_type` → 模板 → 范围、分组、`function_score` 等其余参数。
+
+## 实现
+
+[expr_template.rs](../../crates/grpc/src/expr_template.rs) 在 gRPC 层把请求的表达式与模板值换成普通表达式，引擎不变：模板值是协议类型，引擎层不引用 protobuf；替换后的文本走同一个解析器与同样的求值路线，`id in {ids}` 因此照常进入按主键读取和删除的快路径。没有占位符时直接借用原字符串，不复制。
+
+没有选择「让解析器认识占位符、直接绑定类型化的值」：它能省去大数组转文本再解析的开销，但要另外保证字面量类型、报错列号与 3.x 的文本替换一致，而报错文案正是按替换后的文本给出的。
+
+## 与 3.x 的差异
+
+没有新增差异。pymilvus 的 `query_iterator` 收下 `filter_params` 却不发给服务端，用占位符时报缺少值，两边相同。
+
+## 验收
+
+- 单元测试：[expr_template.rs](../../crates/grpc/src/expr_template.rs) 覆盖上游 `test_expr_template.py` 的全部规则，另加多字节字符、未闭合字符串与形状不符的花括号。
+- 端到端：原样复制上游 [test_grpc_expr_template.py](../../tests/python/adapter/test_grpc_expr_template.py) 的 9 条用例。
+- 差分：[test_expr_template.py](../../tests/differential/test_expr_template.py) 对 30 组有效、14 组无效的表达式与值，在 Query、count、Search、HybridSearch 上逐条比对结果与错误，无效的另比对 Delete；SDK 发不出的值与错误先后用原始 gRPC 比对。
+- 基线升级：固定真值全部重新核验，内容不变，只更新基线标识。

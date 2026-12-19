@@ -26,7 +26,7 @@ def test_write_stage_and_merge(tmp_path):
 @pytest.mark.parametrize("scope, name, counts, message", [
     ("linux-x86_64", "dump-diff-3.0.5", {"collected": 19, "executed": 19, "group": 0}, "do not match"),
     ("linux-x86_64", "dump-diff-3.0.5", {"collected": 20, "executed": 20}, "do not match"),
-    ("macos-arm64", "differential-3.0.5", {"collected": 877, "executed": 877, "group": 408}, "unknown stage"),
+    ("macos-arm64", "differential-3.0.5", {"collected": 882, "executed": 882, "group": 413}, "unknown stage"),
     ("macos-arm64", "pid1", {}, "unknown stage"),
     ("nowhere", "x", {}, "unknown stage"),
 ])

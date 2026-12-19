@@ -1,21 +1,21 @@
 # 参照实现 tests/adapter 用例清单
 
-对照版本：以 milvus-lite v3.2.1（`43d1257`）的 [tests/adapter/](https://github.com/milvus-io/milvus-lite/tree/v3.2.1/tests/adapter) 为原表，加上当前参照 `c2f532b`（v3.2.2+6，在 `1320d26` 基础上含 `#385` 的 3 组参数化断言增量；`#384` 仅改动 `tests/test_dump_tool.py`，见文末 CLI 入口说明）的增量，49 个文件共 665 条用例函数（v3.2.1 的 637 条，加 0027 盘点的 3 条与 0030 盘点的稀疏用例 25 条）。原表条目链接到 v3.2.1，增量条目链接到对应提交并逐条注明来源。复用规则见 [0004「验收」第 2 项](../../../docs/decisions/0004-m1-scope.md#验收)及 [0006 第 25 项](../../../docs/decisions/0006-m2-scope.md#决策项)。本目录的用例复制自上游，Apache-2.0 许可；各文件保留上游的用例本体，文件头的注释写明改动。
+对照版本：以 milvus-lite v3.2.1（`43d1257`）的 [tests/adapter/](https://github.com/milvus-io/milvus-lite/tree/v3.2.1/tests/adapter) 为原表，加上当前参照 `b9de7db`（v3.2.2+7，在 `1320d26` 基础上含 `#385` 的 3 组参数化断言增量与 `#382` 的两个表达式模板文件；`#384` 仅改动 `tests/test_dump_tool.py`，见文末 CLI 入口说明）的增量，51 个文件共 696 条用例函数（v3.2.1 的 637 条，加 0027 盘点的 3 条、0030 盘点的稀疏用例 25 条与 0054 盘点的 31 条）。原表条目链接到 v3.2.1，增量条目链接到对应提交并逐条注明来源。复用规则见 [0004「验收」第 2 项](../../../docs/decisions/0004-m1-scope.md#验收)及 [0006 第 25 项](../../../docs/decisions/0006-m2-scope.md#决策项)。本目录的用例复制自上游，Apache-2.0 许可；各文件保留上游的用例本体，文件头的注释写明改动。
 
 ## 状态
 
 | 状态 | 含义 | 条数 |
 | --- | --- | --- |
-| 已复制 | 原样复制到本目录 | 325 |
+| 已复制 | 原样复制到本目录 | 334 |
 | 改后复制 | 仅按 0004「验收」第 2 项、0006 第 25 项、0035 决策 D 与 0038 授权的条件替换，逐条说明改动 | 20 |
 | 范围外 | 用到当前切片不支持的功能，或断言 3.x 自身也不满足的上游契约，不复制；未实现能力的代表性入口见「范围外功能的 `UNIMPLEMENTED` 断言」 | 31 |
 | 待复用 | 原功能阻断已解除，尚未复制到本地默认套件；0015 的条目已通过固定外部套件验收 | 53 |
 | 依赖内部模块 | 导入或使用 3.x 的内部模块、内部对象，换成本实现后无法运行 | 48 |
 | 不运行 | 上游被同名定义覆盖，上游自己也不运行 | 1 |
 
-以上是逐条列出的 36 个文件中的 478 条（含 0027 从 `1320d26` 盘点的 3 条、0030 盘点的 18 条、0031 按 `1320d26` 逐条列出的 4 个文件 35 条，0032 从 test_milvus_compat_v2.py 拆出的 4 条，以及 0034 复制的 test_grpc_geometry.py 8 条），其余 14 个文件的 187 条整个文件记一行原因，见「整个文件不复用的文件」（test_milvus_compat_v2.py 拆出 4 条后其余 20 条仍记在那里，所以它在两处都出现）。
+以上是逐条列出的 37 个文件中的 487 条（含 0054 的 9 条、0027 从 `1320d26` 盘点的 3 条、0030 盘点的 18 条、0031 按 `1320d26` 逐条列出的 4 个文件 35 条，0032 从 test_milvus_compat_v2.py 拆出的 4 条，以及 0034 复制的 test_grpc_geometry.py 8 条），其余 15 个文件的 209 条整个文件记一行原因，见「整个文件不复用的文件」（test_milvus_compat_v2.py 拆出 4 条后其余 20 条仍记在那里，所以它在两处都出现）。
 
-「已复制」与「改后复制」共 345 个用例函数，参数化展开后 419 条（`dc96228` / `#385` 在 `test_dynamic_path_and_array_filters_through_grpc` 新增 3 组动态字段字符串断言 × query/search 共 6 条；0038 新增 1 个函数、1 条：nullable 稠密向量上的删除，改后复制；0035 新增 19 个函数、21 条：公共 function chain，全部为改后复制；0034 新增 8 个函数、8 条：GEOMETRY 字段与几何谓词；0032 新增 4 个函数、4 条：过滤中的算术；0031 新增 39 个函数、46 条：BM25 / 全文检索的 4 个文件 30 个函数、HybridSearch 中依赖 BM25 的 9 个函数，均取自 `1320d26`；0030 新增 15 个函数、27 条：稀疏向量的上游 Milvus 场景；0029 新增 4 个函数、4 条：`text_match`；0028 新增 1 个函数、1 条：多向量字段；0027 新增 2 个函数、6 条，取自 `1320d26`：Search 的主键投影与带分区的 count(*)；上游同批新增的 `test_hybrid_search_honors_primary_key_projection` 依赖 BM25，随 0031 复制；0026 第 3 步新增 4 个函数、4 条：HybridSearch 的顶层 decay、TIMESTAMPTZ 时区与 `time_fields`、顶层 boost，以及动态字段 `["*"]` 随 Hybrid 分组返回；0026 第 2 步新增 1 个函数、1 条：Search 的 decay；0026 第 1 步新增 8 个函数、10 条：Search 的 boost 7 个函数 9 条，动态字段 `["*"]` 随 boost 返回 1 条；0025 新增 22 个函数、22 条：TIMESTAMPTZ 的 16 个与数据库 `timezone` 属性的 6 个；0024 新增 6 个函数、6 条：分组检索 5 个与动态字段 `["*"]` 随分组返回 1 个；0023 B 新增 19 个函数、31 条：数据库用例 17 个函数 29 条，加两个按数据库隔离的用例）。S1 恢复 [test_grpc_crud.py](test_grpc_crud.py) 中的原过滤表达式，并纳入除 LIKE 外的全部 19 条；它们在本实现与真实 3.x 上的两条客户端线均作为 S1 验收。随后迁移全部 40 条待复用用例，恢复此前为绕过过滤限制而替换的原表达式；顶层动态字段切片另加入原样的 TestDynamicField 用例。0014 已恢复原 HNSW 定义，并新增创建 HNSW、DropIndex 和 describe 参数的原用例；检索仍按 FLAT 执行。
+「已复制」与「改后复制」共 354 个用例函数，参数化展开后 428 条（0054 新增 9 个函数、9 条：过滤表达式模板，取自 `b9de7db`；`dc96228` / `#385` 在 `test_dynamic_path_and_array_filters_through_grpc` 新增 3 组动态字段字符串断言 × query/search 共 6 条；0038 新增 1 个函数、1 条：nullable 稠密向量上的删除，改后复制；0035 新增 19 个函数、21 条：公共 function chain，全部为改后复制；0034 新增 8 个函数、8 条：GEOMETRY 字段与几何谓词；0032 新增 4 个函数、4 条：过滤中的算术；0031 新增 39 个函数、46 条：BM25 / 全文检索的 4 个文件 30 个函数、HybridSearch 中依赖 BM25 的 9 个函数，均取自 `1320d26`；0030 新增 15 个函数、27 条：稀疏向量的上游 Milvus 场景；0029 新增 4 个函数、4 条：`text_match`；0028 新增 1 个函数、1 条：多向量字段；0027 新增 2 个函数、6 条，取自 `1320d26`：Search 的主键投影与带分区的 count(*)；上游同批新增的 `test_hybrid_search_honors_primary_key_projection` 依赖 BM25，随 0031 复制；0026 第 3 步新增 4 个函数、4 条：HybridSearch 的顶层 decay、TIMESTAMPTZ 时区与 `time_fields`、顶层 boost，以及动态字段 `["*"]` 随 Hybrid 分组返回；0026 第 2 步新增 1 个函数、1 条：Search 的 decay；0026 第 1 步新增 8 个函数、10 条：Search 的 boost 7 个函数 9 条，动态字段 `["*"]` 随 boost 返回 1 条；0025 新增 22 个函数、22 条：TIMESTAMPTZ 的 16 个与数据库 `timezone` 属性的 6 个；0024 新增 6 个函数、6 条：分组检索 5 个与动态字段 `["*"]` 随分组返回 1 个；0023 B 新增 19 个函数、31 条：数据库用例 17 个函数 29 条，加两个按数据库隔离的用例）。S1 恢复 [test_grpc_crud.py](test_grpc_crud.py) 中的原过滤表达式，并纳入除 LIKE 外的全部 19 条；它们在本实现与真实 3.x 上的两条客户端线均作为 S1 验收。随后迁移全部 40 条待复用用例，恢复此前为绕过过滤限制而替换的原表达式；顶层动态字段切片另加入原样的 TestDynamicField 用例。0014 已恢复原 HNSW 定义，并新增创建 HNSW、DropIndex 和 describe 参数的原用例；检索仍按 FLAT 执行。
 
 历史的 HNSW→FLAT 授权替换按 0014 恢复原定义；`== N` 换成 `in [N]` 的条件见 0004「验收」第 2 项及 0006 第 25 项。已接通 S1 的 CRUD 副本不再替换表达式或读回方式。其余副本只删去随范围外用例一起不再使用的 import、helper 与空的分节标题；上游用于跳过的 `importorskip` 改为直接导入（本仓不允许因缺依赖静默跳过），上游因 HNSW 需要 faiss 而加的 `skipif` 随 HNSW 一起去掉。起服务的 fixture 与清理见 [conftest.py](conftest.py)。
 
@@ -778,6 +778,22 @@
 | GetCompactionPlans | [test_server_manager.py](../test_server_manager.py) 的 `test_unimplemented_rpc_reason` |
 | snapshot 等其余未列出的 RPC 与 service | `test_unimplemented_rpc_reason`（未实现的 RPC 统一由 [guard.rs](../../../crates/grpc/src/guard.rs) 处理） |
 
+### [test_grpc_expr_template.py](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py)（0054）
+
+9 条：已复制 9，取自 `b9de7db`。
+
+| 用例 | 状态 | 说明 |
+| --- | --- | --- |
+| [`test_query_scalar_and_array_templates`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L82) | 已复制 |  |
+| [`test_search_with_template_filter`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L93) | 已复制 |  |
+| [`test_float_and_bool_templates`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L105) | 已复制 |  |
+| [`test_string_values_are_quoted_not_injected`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L115) | 已复制 |  |
+| [`test_delete_with_template`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L133) | 已复制 |  |
+| [`test_get_by_pk_fast_path_with_array_template`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L143) | 已复制 |  |
+| [`test_count_star_with_template`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L153) | 已复制 |  |
+| [`test_hybrid_search_per_route_template`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L163) | 已复制 |  |
+| [`test_missing_template_value_is_an_error`](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_grpc_expr_template.py#L182) | 已复制 |  |
+
 ## 整个文件不复用的文件
 
 以下文件没有 M1 范围内的用例，整个文件记一行原因。
@@ -787,6 +803,7 @@
 | [test_against_milvus.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_against_milvus.py) | 17 | 连接真实的 Milvus 服务（`MILVUS_URI`），不针对 milvus-lite |
 | [test_array_field.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_array_field.py) | 9 | 0015 B 后 gRPC 用例待复用；其中 7 条依赖内部模块，仍不直接复制 |
 | [test_array_milvus.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_array_milvus.py) | 22 | 0015 B 已通过固定外部套件，待复用 |
+| [test_expr_template.py](https://github.com/milvus-io/milvus-lite/blob/b9de7db/tests/adapter/test_expr_template.py) | 22 | 取自 `b9de7db`；直接调用内部模块 `translators.expr_template`，规则改写为 [expr_template.rs](../../../crates/grpc/src/expr_template.rs) 的单元测试（0054） |
 | [test_grpc_partition_key.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_partition_key.py) | 6 | partition key |
 | [test_grpc_snapshot.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_snapshot.py) | 10 | snapshot；全部依赖内部模块：经 fixture 返回的 3.x `db` 对象创建 snapshot，[L11](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_snapshot.py#L11) 顶层导入 |
 | [test_grpc_translators_records.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_translators_records.py) | 26 | 全部依赖内部模块：3.x 翻译层的单元测试，[L21](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_translators_records.py#L21)–28 顶层导入 |

@@ -8,7 +8,7 @@
 改了某个组件就跑对应的核验。`--verify` 只核对、不覆盖已入库的真值；CI 中由 Compare 执行的项目见 [0020](../../docs/decisions/0020-continuous-integration.md)「对照层」第 3 条。
 
 公共前提：
-- `<3.x 的 venv>` 指参照实现以可编辑方式安装、HEAD 为 `c2f532b` 的 CPython 3.12 解释器，按[互通 README](../storage_interop/README.md) 建成 Arrow 25 环境，装有 jieba 0.42.1；`<Arrow 15 的 venv>` 是同一 README 中 Arrow 15 的参照环境。
+- `<3.x 的 venv>` 指参照实现以可编辑方式安装、HEAD 为 `b9de7db` 的 CPython 3.12 解释器，按[互通 README](../storage_interop/README.md) 建成 Arrow 25 环境，装有 jieba 0.42.1；`<Arrow 15 的 venv>` 是同一 README 中 Arrow 15 的参照环境。
 - 标「Arrow 15/25 各执行」的项目，还要用 `<Arrow 15 的 venv>` 再跑一次 `--verify`。其中布尔树、算术与动态列推断重新生成时，须在 Arrow 25 上执行并加 `--arrow15-python <Arrow 15 的 venv>/bin/python`；ARRAY 不接受这个参数，用 Arrow 25 重新生成后，再以 Arrow 15 核验。
 - 本目录的差分测试与 [tests/python](../python/) 分别运行，不能合为同一个 pytest 进程。
 - 模糊对照的报告放在仓库外。

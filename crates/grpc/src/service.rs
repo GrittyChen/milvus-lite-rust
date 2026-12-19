@@ -9,7 +9,7 @@ use tonic::{Request, Response, Status};
 use crate::pb::common::{self, LoadState as PbLoadState};
 use crate::pb::service::{self as svc, milvus_service_server::MilvusService as Service};
 use crate::status::{self as st, Branch, Reply};
-use crate::{MAX_MESSAGE_SIZE, hybrid, index, insert, query, schema, search};
+use crate::{MAX_MESSAGE_SIZE, expr_template, hybrid, index, insert, query, schema, search};
 
 #[cfg(test)]
 #[derive(Clone, Default)]
@@ -601,12 +601,16 @@ impl Service for MilvusService {
         let database = database(&request, |r| &r.db_name);
         let req = request.into_inner();
         self.run(Branch::Engine, move |db| {
-            let (pks, varchar) = db.delete_expr(
-                &database,
-                &req.collection_name,
-                &req.expr,
-                &req.partition_name,
-            )?;
+            let expr = match expr_template::render(&req.expr, &req.expr_template_values) {
+                Ok(expr) => expr,
+                Err(error) => {
+                    // 集合不存在的错误先于模板错误（0054）。
+                    db.collection(&database, &req.collection_name)?;
+                    return Err(error);
+                }
+            };
+            let (pks, varchar) =
+                db.delete_expr(&database, &req.collection_name, &expr, &req.partition_name)?;
             Ok(svc::MutationResult {
                 status: Some(success()),
                 i_ds: Some(insert::ids(&pks, varchar)),

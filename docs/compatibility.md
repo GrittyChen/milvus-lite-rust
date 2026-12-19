@@ -65,7 +65,7 @@
 
 ## 按功能的说明与差异
 
-- **过滤表达式**：按 3.x 的整条表达式路线执行，各路线对缺失值、null、短路与类型错误的处理不同（[0014](decisions/0014-index-definitions-and-filter-expressions.md)）。`%` 与 `**` 与 3.x 一样是解析错误。
+- **过滤表达式**：按 3.x 的整条表达式路线执行，各路线对缺失值、null、短路与类型错误的处理不同（[0014](decisions/0014-index-definitions-and-filter-expressions.md)）。`%` 与 `**` 与 3.x 一样是解析错误。支持表达式模板：`filter="age > {age}", filter_params={"age": 25}`，用于 Query、Search、Delete 与 HybridSearch 的子请求，只能替换值；pymilvus 的 `query_iterator` 不发送模板值，不能用占位符（[0054](decisions/0054-filter-expression-templates.md)）。
 - **过滤中的算术**：`+`、`-`、`*`、`/` 与一元负号，按 3.x 的三条求值路线复刻（只引用 schema 字段时按 pyarrow 的类型提升，含 JSON 路径时按 Python，含动态字段键时先按列、类型不合适时改按 Python）。差异：字符串、列表与大整数的中间结果有上限（单个值与每行累计 64 MiB，整数 2^20 位），超出时报 code 1，3.x 没有上限；已删除的旧行不参与类型推断；动态字段是多键对象时，个别情形与 pyarrow 15 下的 3.x 一个报错、一个改按 Python 计算（[0032](decisions/0032-arithmetic-filters.md)、[0033](decisions/0033-hybrid-dynamic-inference.md)）。
 - **分区**：Create / Drop / Has / Show / statistics，以及写入和读取的分区选择。读取先选分区再判版本，删除按主键全局生效；Drop 保留其他分区仍需要的全局删除记录，避免重开后已删除的行复活（[0017](decisions/0017-partitions.md)）。
 - **partition key**：支持非主键的 INT64 / VARCHAR，按 3.x 的固定哈希路由到 16 个桶，另保留 `_default`。auto_id 按分桶后的行序号生成，返回顺序仍对应原请求，可能得到 `[1,3,2]`。确定性的校验或转换失败在写入任何 WAL 之前整批拒绝，自动 ID 会覆盖可读旧行时整批拒绝；真实 I/O 故障按已校验前缀恢复，不保证整批原子写入。

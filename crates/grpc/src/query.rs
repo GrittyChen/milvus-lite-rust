@@ -47,6 +47,8 @@ pub(crate) fn query(
             pause();
         }
     });
+    // 3.x 在取得集合之后、其余一切检查之前替换模板，失败时不再看 load 状态（0054）。
+    let expr = crate::expr_template::render(&req.expr, &req.expr_template_values)?;
     // 集合的时区属性只读一瞬间的锁；解析本身仍在锁外，load 校验后才传播错误，保持 3.x 的优先级。
     let collection_timezone = handle.read().schema().timezone().map(str::to_owned);
     let timezone = TimezoneSource::new(
@@ -55,7 +57,7 @@ pub(crate) fn query(
         database_timezone,
     );
     // 表达式非空时先校验请求时区再解析（3.x 的过滤编译处）；空表达式的 count 不经过这里。
-    let parsed = ParsedFilter::parse_with(&req.expr, &timezone);
+    let parsed = ParsedFilter::parse_with(&expr, &timezone);
     let c = handle.read();
     if req.output_fields.iter().any(|f| f == COUNT) {
         // 3.x：只要请求了 count(*) 就只返回计数；expr 为空时不查 load 状态，指定分区则按去重后的

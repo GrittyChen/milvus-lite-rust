@@ -73,7 +73,7 @@ M1 的对外行为与 3.x 有阶段性差异，本文按 [AGENTS.md](../../AGENT
   - `partition_names` 为空或只含 `_default`：M1 只有这一个分区，结果与不指定相同。
   - 刚写入的数据立即可见。
   - `search_params` 中的 `metric_type` 与索引度量不一致时，按请求的度量计算，见下文「决策」。
-- **与 3.x 一样忽略的参数**：Search 的 `ignore_growing`、`guarantee_timestamp`、`use_default_consistency`、`nq`、`namespace`、`order_by_fields` 与 `expr_template_values`，CreateCollection 的 `consistency_level`、`shards_num`、`num_partitions`、`description` 与 `is_clustering_key`，Load 系列 RPC 的 `partition_names`、`load_fields` 与 `replica_number`，以及空 `expr` 的 `count(*)` 的 `partition_names`。3.x 不读取这些参数，或读取后不改变结果；单进程内的读写本来就是强一致。这是与 3.x 对齐，不是新的行为差异。
+- **与 3.x 一样忽略的参数**：Search 的 `ignore_growing`、`guarantee_timestamp`、`use_default_consistency`、`nq`、`namespace`、`order_by_fields` 与 `expr_template_values`（后者已由 [0054](0054-filter-expression-templates.md) 支持），CreateCollection 的 `consistency_level`、`shards_num`、`num_partitions`、`description` 与 `is_clustering_key`，Load 系列 RPC 的 `partition_names`、`load_fields` 与 `replica_number`，以及空 `expr` 的 `count(*)` 的 `partition_names`。3.x 不读取这些参数，或读取后不改变结果；单进程内的读写本来就是强一致。这是与 3.x 对齐，不是新的行为差异。
 - **查询**：M1 的 `Query` 只支持下列两种形式；M2 已扩展为 [0006 第 1 项](0006-m2-scope.md#决策项)的 S1、空表达式、分页与带过滤的 count，当前机制以 [0007](0007-m2-storage-engine.md#s1-过滤的当前实现与验收范围)为准：
   - `expr` 为空，且 `output_fields=["count(*)"]`；
   - `expr` 为 `<pk> in [字面量列表]`，`output_fields` 可以是 `['*']`、字段列表或动态字段；`partition_names` 为空或只含 `_default`。这种形式的识别规则见「决策」。

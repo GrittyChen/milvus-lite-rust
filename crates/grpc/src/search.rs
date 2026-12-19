@@ -368,6 +368,7 @@ fn parse_request(req: &svc::SearchRequest, route: bool) -> Result<Parsed, Engine
             ));
         }
     };
+    let expr = crate::expr_template::render(&req.dsl, &req.expr_template_values)?.into_owned();
     let anns_field = match raw.get("anns_field") {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         _ => None,
@@ -459,7 +460,7 @@ fn parse_request(req: &svc::SearchRequest, route: bool) -> Result<Parsed, Engine
         chains,
         group,
         unsupported: unsupported_feature,
-        expr: req.dsl.clone(),
+        expr,
         boost: decoded.boost,
         l2: decoded.l2,
         timezone: non_empty_string(raw.get("timezone")),
