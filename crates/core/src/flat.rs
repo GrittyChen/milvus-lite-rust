@@ -158,6 +158,147 @@ fn tile_body(
     }
 }
 
+/// 转置打分时并排的候选数。
+pub(crate) const PACK: usize = 8;
+
+/// 转置后的一段候选：`values[g * dim + j][r]` 是第 `g` 组第 `r` 个候选的第 `j` 维，末组不足
+/// [`PACK`] 个时补零。一段只转置一次，供一片查询共用。
+#[derive(Default)]
+pub(crate) struct PackedTile {
+    dim: usize,
+    values: Vec<[f32; PACK]>,
+    norms: Vec<[f32; PACK]>,
+}
+
+impl PackedTile {
+    /// 转置是否划算：一片查询足够多、维度足够低时，转置的开销小于省下的逐对归约。界限由两种架构上的
+    /// 微基准定（docs/testing/low-dim-batch-search-performance.md）；没有 AVX2 时收益只剩更低的维度。
+    pub(crate) fn pays_off(dim: usize, queries: usize) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if avx2::available() {
+            return dim <= 128 && dim <= 4 * queries + 8;
+        }
+        dim <= 24 && queries >= 8
+    }
+
+    pub(crate) fn pack(&mut self, dim: usize, rows: &[Candidate]) {
+        let groups = rows.len().div_ceil(PACK);
+        self.dim = dim;
+        self.values.resize(groups * dim, [0.0; PACK]);
+        self.norms.clear();
+        self.norms.extend(
+            rows.chunks(PACK)
+                .map(|g| std::array::from_fn(|r| g.get(r).map_or(0.0, |c| c.norm))),
+        );
+        pack_rows(rows, dim, &mut self.values);
+    }
+}
+
+/// 一条查询对转置后的一段候选打分，`out[g][r]` 对应第 `g * PACK + r` 个候选，补零的位置无意义。
+/// 每个候选的 16 路累加、两两归约与尾部次序都与 [`Query::score`] 相同，结果逐位相同（NaN 只保证仍是
+/// NaN）；不同的只是同时对 [`PACK`] 个候选做同一步，逐对的归约因而摊薄为几分之一。
+pub(crate) fn score_packed(query: &Query<'_>, tile: &PackedTile, out: &mut [[f32; PACK]]) {
+    debug_assert_eq!(tile.norms.len(), out.len());
+    match query.metric {
+        Metric::L2 => diff_sq_packed(query, tile, out),
+        Metric::Ip | Metric::Cosine => product_packed(query, tile, out),
+        Metric::Bm25 => unreachable!("{DENSE_ONLY}"),
+    }
+}
+
+/// 整组候选按 8×8 的小块转置；写成三级洗牌，LLVM 能直接生成向量指令。
+#[inline(always)]
+fn pack_rows_body(rows: &[Candidate], dim: usize, out: &mut [[f32; PACK]]) {
+    for (group, out) in rows.chunks(PACK).zip(out.chunks_exact_mut(dim)) {
+        let mut done = 0;
+        if let Ok(group) = <&[Candidate; PACK]>::try_from(group) {
+            let rows = group.map(|c| c.vector.as_chunks::<PACK>().0);
+            for (k, out) in out.as_chunks_mut::<PACK>().0.iter_mut().enumerate() {
+                *out = transpose(rows.map(|r| r[k]));
+                done += PACK;
+            }
+        }
+        for (j, out) in out.iter_mut().enumerate().skip(done) {
+            *out = std::array::from_fn(|r| group.get(r).map_or(0.0, |c| c.vector[j]));
+        }
+    }
+}
+
+#[inline(always)]
+fn transpose(a: [[f32; PACK]; PACK]) -> [[f32; PACK]; PACK] {
+    let lo2 = |x: [f32; PACK], y: [f32; PACK]| [x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]];
+    let hi2 = |x: [f32; PACK], y: [f32; PACK]| [x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]];
+    let lo4 = |x: [f32; PACK], y: [f32; PACK]| [x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]];
+    let hi4 = |x: [f32; PACK], y: [f32; PACK]| [x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]];
+    let lo8 = |x: [f32; PACK], y: [f32; PACK]| [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]];
+    let hi8 = |x: [f32; PACK], y: [f32; PACK]| [x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]];
+    let half = |a: [[f32; PACK]; 4]| {
+        let (b0, b1) = (lo2(a[0], a[1]), hi2(a[0], a[1]));
+        let (b2, b3) = (lo2(a[2], a[3]), hi2(a[2], a[3]));
+        [lo4(b0, b2), hi4(b0, b2), lo4(b1, b3), hi4(b1, b3)]
+    };
+    let x = half([a[0], a[1], a[2], a[3]]);
+    let y = half([a[4], a[5], a[6], a[7]]);
+    [
+        lo8(x[0], y[0]),
+        lo8(x[1], y[1]),
+        lo8(x[2], y[2]),
+        lo8(x[3], y[3]),
+        hi8(x[0], y[0]),
+        hi8(x[1], y[1]),
+        hi8(x[2], y[2]),
+        hi8(x[3], y[3]),
+    ]
+}
+
+/// [`score_packed`] 的函数体。16 路按每 4 路一轮累加：4 个累加器恰好填满加法的延迟，又都留在寄存器里。
+#[inline(always)]
+fn packed_body(
+    query: &Query<'_>,
+    tile: &PackedTile,
+    out: &mut [[f32; PACK]],
+    op: impl Fn(f32, f32) -> f32 + Copy,
+) {
+    let (q, q_tail) = query.vector.as_chunks::<LANES>();
+    for ((group, norms), out) in tile.values.chunks_exact(tile.dim).zip(&tile.norms).zip(out) {
+        let (c, c_tail) = group.as_chunks::<LANES>();
+        let mut lanes = [[0.0f32; PACK]; LANES];
+        for (b, lanes) in lanes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut acc = [[0.0f32; PACK]; 4];
+            for (x, y) in q.iter().zip(c) {
+                for (l, acc) in acc.iter_mut().enumerate() {
+                    let (x, y) = (x[b * 4 + l], &y[b * 4 + l]);
+                    for r in 0..PACK {
+                        acc[r] += op(x, y[r]);
+                    }
+                }
+            }
+            *lanes = acc;
+        }
+        let mut width = LANES;
+        while width > 1 {
+            width /= 2;
+            for i in 0..width {
+                let high = lanes[i + width];
+                for r in 0..PACK {
+                    lanes[i][r] += high[r];
+                }
+            }
+        }
+        let mut sum = lanes[0];
+        for (x, y) in q_tail.iter().zip(c_tail) {
+            for r in 0..PACK {
+                sum[r] += op(*x, y[r]);
+            }
+        }
+        *out = if query.metric == Metric::Cosine {
+            std::array::from_fn(|r| query.to_score(sum[r], norms[r]))
+        } else {
+            sum
+        };
+    }
+}
+
 /// 单条查询对一段候选逐个打分，`out[r]` 是第 `r` 个候选的分数（0052 支柱 2.1，供 HNSW 束搜索与
 /// 建图热路径复用）。按 4 个候选一组复用查询向量，结果与逐个调用 [`Query::score`] 逐位相同
 /// （NaN 只保证仍是 NaN，见模块说明）：不启用 FMA，16 路累加、两两归约与尾部顺序完全一致。
@@ -375,7 +516,7 @@ fn product_lanes_4_body(q: &[f32], bs: &[&[f32]; BATCH]) -> [Lanes; BATCH] {
 /// 以 AVX2 编译的累加函数副本，函数体与基线副本相同。只在 [`avx2::available`] 为真时调用。
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{BATCH, Candidate, Lanes, Query};
+    use super::{BATCH, Candidate, Lanes, PACK, PackedTile, Query};
 
     /// 标准库缓存检测结果，每次调用只是一次原子读取。
     #[inline(always)]
@@ -431,6 +572,21 @@ mod avx2 {
             super::product_lanes_batch_body,
             super::product,
         )
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn pack_rows(rows: &[Candidate], dim: usize, out: &mut [[f32; PACK]]) {
+        super::pack_rows_body(rows, dim, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn diff_sq_packed(q: &Query<'_>, tile: &PackedTile, out: &mut [[f32; PACK]]) {
+        super::packed_body(q, tile, out, super::diff_sq)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn product_packed(q: &Query<'_>, tile: &PackedTile, out: &mut [[f32; PACK]]) {
+        super::packed_body(q, tile, out, super::product)
     }
 
     #[target_feature(enable = "avx2")]
@@ -507,6 +663,29 @@ fn diff_sq_tile(queries: &[Query; BATCH], rows: &[Candidate], out: &mut [[f32; B
 #[inline(never)]
 fn product_tile(queries: &[Query; BATCH], rows: &[Candidate], out: &mut [[f32; BATCH]]) {
     dispatch!(product_tile, product_tile_portable, queries, rows, out)
+}
+
+#[inline(never)]
+fn pack_rows(rows: &[Candidate], dim: usize, out: &mut [[f32; PACK]]) {
+    dispatch!(pack_rows, pack_rows_body, rows, dim, out)
+}
+
+fn diff_sq_packed_portable(query: &Query<'_>, tile: &PackedTile, out: &mut [[f32; PACK]]) {
+    packed_body(query, tile, out, diff_sq)
+}
+
+fn product_packed_portable(query: &Query<'_>, tile: &PackedTile, out: &mut [[f32; PACK]]) {
+    packed_body(query, tile, out, product)
+}
+
+#[inline(never)]
+fn diff_sq_packed(query: &Query<'_>, tile: &PackedTile, out: &mut [[f32; PACK]]) {
+    dispatch!(diff_sq_packed, diff_sq_packed_portable, query, tile, out)
+}
+
+#[inline(never)]
+fn product_packed(query: &Query<'_>, tile: &PackedTile, out: &mut [[f32; PACK]]) {
+    dispatch!(product_packed, product_packed_portable, query, tile, out)
 }
 
 #[inline(never)]
@@ -881,6 +1060,83 @@ mod tests {
                             assert!(got[i].is_nan(), "{case}: got {}", got[i]);
                         } else {
                             assert_eq!(got[i].to_bits(), expected[i].to_bits(), "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 转置打分与逐条 [`Query::score`] 逐位相同（NaN 只要求同为 NaN），分派后的副本与基线副本都核对：
+    /// 各维度与尾部、不足一组的候选、特殊值；同一缓冲区换维度与行数重用。
+    #[test]
+    fn packed_scores_match_single_scores() {
+        let mut x = 0x00c0_ffee_u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * 2000.0
+        };
+        let specials = [
+            0.0,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            1e30,
+            -1e30,
+            f32::MIN_POSITIVE / 4.0,
+        ];
+        let mut tile = PackedTile::default();
+        for dim in [1, 2, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64, 100, 128, 257] {
+            for count in [0, 1, 7, 8, 9, 63, 64] {
+                for special in [false, true] {
+                    let mut vector = |salt: usize| -> Vec<f32> {
+                        (0..dim)
+                            .map(|j| {
+                                if special && (j + salt).is_multiple_of(5) {
+                                    specials[(j / 5 + salt) % specials.len()]
+                                } else {
+                                    next()
+                                }
+                            })
+                            .collect()
+                    };
+                    let query = vector(1);
+                    let mut data: Vec<Vec<f32>> = (0..count).map(|r| vector(r + 2)).collect();
+                    if let Some(v) = data.get_mut(3) {
+                        v.fill(0.0);
+                    }
+                    let rows: Vec<Candidate> = data
+                        .iter()
+                        .map(|v| Candidate {
+                            vector: v,
+                            norm: norm(v),
+                        })
+                        .collect();
+                    tile.pack(dim, &rows);
+                    for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
+                        let query = Query::new(metric, &query);
+                        let mut got = vec![[0.0; PACK]; count.div_ceil(PACK)];
+                        let mut portable = got.clone();
+                        score_packed(&query, &tile, &mut got);
+                        if metric == Metric::L2 {
+                            diff_sq_packed_portable(&query, &tile, &mut portable);
+                        } else {
+                            product_packed_portable(&query, &tile, &mut portable);
+                        }
+                        for (r, row) in rows.iter().enumerate() {
+                            let want = query.score(row.vector, row.norm);
+                            for (kind, got) in [("分派", &got), ("基线", &portable)] {
+                                let got = got[r / PACK][r % PACK];
+                                let case = format!("{kind} {metric:?} dim={dim} n={count} r={r}");
+                                if want.is_nan() {
+                                    assert!(got.is_nan(), "{case}");
+                                } else {
+                                    assert_eq!(got.to_bits(), want.to_bits(), "{case}");
+                                }
+                            }
                         }
                     }
                 }

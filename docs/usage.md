@@ -135,5 +135,5 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 | 30 万行未 flush BM25 带过滤检索：`nq1` / `nq32`（`n < 150000`） | 2.07 / 6.82 ms | 2.47 / 10.02 ms | 10 万行 `nq1` 已达 3.8 s | 同上 |
 | 50 万行已提交 BM25 检索：`nq1` / `nq32` / `nq64` | 1.31 / 6.48 / 11.00 ms | 3.13 / 15.02 / 26.53 ms | 1.38 / 33.8 / 67.4 s | [0049 性能对照](testing/0049-bm25-batch-search-performance.md) |
 
-批量检索的对照见[批量检索记录](testing/batch-search-performance.md)，只在原生 x86_64 上测得。
+批量检索的对照见[批量检索记录](testing/batch-search-performance.md)（128 维）与[低维批量检索记录](testing/low-dim-batch-search-performance.md)（8–768 维），只在原生 x86_64 上测得。
 

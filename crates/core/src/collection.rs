@@ -535,8 +535,8 @@ impl ReadSnapshot {
             .or(self.vector_pos)
             .map(|pos| &self.schema.fields[pos])
             .filter(|field| field.data_type.is_dense_vector())
-            .map_or(1, field_dim);
-        Blocking::Auto((BLOCK_ELEMS / dim.max(1)).max(1))
+            .map_or(1, |field| field_dim(field).max(DIM_FLOOR));
+        Blocking::Auto((BLOCK_ELEMS / dim).max(1))
     }
 
     /// 在 `compute` 上并行计算（[0005](../../../docs/decisions/0005-search-thread-model.md)），
@@ -2437,14 +2437,31 @@ impl ReadSnapshot {
                         .filter(|(i, _)| !plan.excluded.get(*i).copied().unwrap_or(false))
                         .map(|(_, c)| c.live.len)
                         .sum();
-                    scoped_rows_per_block(base, take, scanned, compute.threads(), queries.len())
+                    even_blocks(
+                        scanned,
+                        scoped_rows_per_block(
+                            base,
+                            take,
+                            scanned,
+                            compute.threads(),
+                            queries.len(),
+                        ),
+                    )
                 }
                 #[cfg(test)]
                 Blocking::Fixed(rows) => rows,
             };
             let blocks = row_blocks(&chunks, rows_per_block, &plan.excluded);
             if take > 0 && !blocks.is_empty() {
-                let per_wave = flat::BATCH * groups_per_wave(compute.threads(), blocks.len(), take);
+                let scanned: usize = blocks.iter().flatten().map(|seg| seg.rows.len()).sum();
+                let most = match blocking {
+                    Blocking::Auto(_) => max_wave_groups(compute.threads(), scanned, dim),
+                    // 测试规模的集合按工作量算不会分波，取下限才覆盖得到多波与末波的余数。
+                    #[cfg(test)]
+                    Blocking::Fixed(_) => MIN_WAVE_GROUPS,
+                };
+                let per_wave =
+                    flat::BATCH * groups_per_wave(compute.threads(), blocks.len(), take, most);
                 for wave in (0..queries.len()).step_by(per_wave) {
                     let wave = wave..queries.len().min(wave + per_wave);
                     let mut leaves: Vec<Leaf> =
@@ -8303,7 +8320,7 @@ fn graph_queries_per_wave(threads: usize, segments: usize, take: usize) -> usize
     fill.max(WAVE_CANDIDATES / segments.saturating_mul(keep))
 }
 
-/// 每个行块的计算量约为这么多个浮点数（0005，初值，由基准调整）。
+/// 每个行块的计算量约为这么多个浮点数，维度至少按 [`DIM_FLOOR`] 计（0005，由基准调整）。
 pub(crate) const BLOCK_ELEMS: usize = 1 << 20;
 
 /// MemTable 尾合并的块行数上限（0048）：不含稀疏字段时保持 `(BLOCK_ELEMS / 维度).max(1)`；
@@ -8373,25 +8390,45 @@ fn row_blocks(chunks: &[Chunk], rows_per_block: usize, excluded: &[bool]) -> Vec
 /// 行块内一次交给各查询组复用的存活行数：128 维时一段 32 KiB，留在 L1 / L2 缓存中。
 const TILE_ROWS: usize = 64;
 
-/// 一波最多的查询组数（0005「查询组分波提交」）：再多时批量检索只快约 5%，后到请求的等待却随之线性增长。
-const MAX_WAVE_GROUPS: usize = 4;
+/// 一波至少允许的查询组数（0005「查询组分波提交」）：一组的工作量已超过 [`WAVE_ELEMS`] 时也照此提交，
+/// 再多时批量检索只快约 5%，后到请求的等待却随之线性增长。
+const MIN_WAVE_GROUPS: usize = 4;
+
+/// 一波中每个线程分到的工作量上限，单位为「查询 × 行 × 维」的元素数。数据少或维度低时一组查询只有
+/// 零点几毫秒，按固定组数分波会把时间花在波末等待上；按工作量放大则一波的时长大致固定，与线程数无关，
+/// 后到请求的等待因此有界。取值是批量耗时与这个等待的折中（0005「查询组分波提交」）。
+const WAVE_ELEMS: usize = 1 << 26;
+
+/// 按工作量切分行块、计算一波的组数时维度的下限：更低的维度上，每对向量的耗时主要是与维度无关的部分。
+const DIM_FLOOR: usize = 32;
+
+/// 一波最多的查询组数。
+fn max_wave_groups(threads: usize, scanned: usize, dim: usize) -> usize {
+    let group = flat::BATCH
+        .saturating_mul(scanned.max(1))
+        .saturating_mul(dim.max(DIM_FLOOR));
+    MIN_WAVE_GROUPS.max(WAVE_ELEMS.saturating_mul(threads) / group)
+}
+
+/// 查询切片时按线程数的几倍凑叶子任务：各任务耗时不一时，先做完的线程还有任务可取。
+const LEAVES_PER_THREAD: usize = 2;
 
 /// 一波中各叶子任务同时持有的候选总数的预算（0005「查询组分波提交」）。
 const WAVE_CANDIDATES: usize = 1 << 19;
 
-/// 每波提交的查询组数：至少填满计算池；在候选预算内再多放几组（不超过 [`MAX_WAVE_GROUPS`]），
+/// 每波提交的查询组数：至少填满计算池；在候选预算内再多放几组（不超过 `most`，见 [`max_wave_groups`]），
 /// 让一个行块读入一次供更多查询使用。同时存活的候选数因此与查询条数无关，
 /// 且不超过 max(填满计算池所需, [`WAVE_CANDIDATES`])。
-fn groups_per_wave(threads: usize, blocks: usize, take: usize) -> usize {
+fn groups_per_wave(threads: usize, blocks: usize, take: usize, most: usize) -> usize {
     let blocks = blocks.max(1);
     let fill = threads.div_ceil(blocks).max(1);
     // TopK 攒到这么多候选才筛一次（见 TopK::push）。
     let keep = take.saturating_mul(2).max(64);
     let budget = WAVE_CANDIDATES / flat::BATCH.saturating_mul(blocks).saturating_mul(keep);
-    fill.max(budget.min(MAX_WAVE_GROUPS))
+    fill.max(budget.min(most))
 }
 
-/// 把一波查询切成连续的几片，片数为 min(组数, ⌈线程数 ÷ 块数⌉)：块数少于线程数时，
+/// 把一波查询切成连续的几片，片数为 min(组数, ⌈[`LEAVES_PER_THREAD`] × 线程数 ÷ 块数⌉)：块数少时，
 /// 「片 × 行块」的叶子任务仍能填满计算池（0005「查询组分波提交」）。每片的起点对齐到
 /// [`flat::BATCH`] 的倍数（`wave.start` 本身对齐），查询的分组与逐组扫描时相同。
 fn wave_slices(
@@ -8400,7 +8437,8 @@ fn wave_slices(
     blocks: usize,
 ) -> impl Iterator<Item = std::ops::Range<usize>> {
     let groups = wave.len().div_ceil(flat::BATCH);
-    let slices = groups.min(threads.div_ceil(blocks.max(1))).max(1);
+    let leaves = threads.saturating_mul(LEAVES_PER_THREAD);
+    let slices = groups.min(leaves.div_ceil(blocks.max(1))).max(1);
     // 各片的组数相差至多 1：第 i 片从第 ⌊i × 组数 ÷ 片数⌋ 组开始。
     let at = move |i: usize| (wave.start + i * groups / slices * flat::BATCH).min(wave.end);
     (0..slices).map(move |i| at(i)..at(i + 1))
@@ -8410,9 +8448,9 @@ fn wave_slices(
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug))]
 enum Blocking {
-    /// 基础行数（[`BLOCK_ELEMS`] ÷ 维度），检索时由 [`scoped_rows_per_block`] 按 take 与查询条数放大。
+    /// 基础行数（[`BLOCK_ELEMS`] ÷ 维度，维度至少按 [`DIM_FLOOR`] 计），检索时由 [`scoped_rows_per_block`] 按 take 与查询条数放大。
     Auto(usize),
-    /// 每块固定行数：测试用来覆盖各种块边界。
+    /// 每块固定行数、每波至多 [`MIN_WAVE_GROUPS`] 组：测试用来覆盖各种块边界与分波。
     #[cfg(test)]
     Fixed(usize),
 }
@@ -8440,6 +8478,12 @@ fn scoped_rows_per_block(
         take.saturating_mul(ROWS_PER_TAKE)
             .min(scanned.div_ceil(min_blocks)),
     )
+}
+
+/// 块数不变，把行数均分到各块：否则末块可能只有零头，扫它的线程早早空转。
+fn even_blocks(scanned: usize, rows_per_block: usize) -> usize {
+    let blocks = scanned.div_ceil(rows_per_block).max(1);
+    scanned.div_ceil(blocks).max(1)
 }
 
 /// 把一波叶子任务的结果并入 `tops`（这一波的查询，第一条的下标为 `start`）。候选多时按查询并行：
@@ -8570,6 +8614,8 @@ fn scan_tiled(
     let mut rows: Vec<usize> = Vec::with_capacity(TILE_ROWS);
     let mut candidates: Vec<flat::Candidate> = Vec::with_capacity(TILE_ROWS);
     let mut scores = [[0.0; flat::BATCH]; TILE_ROWS];
+    let mut packed = flat::PackedTile::default();
+    let mut packed_scores = [[0.0; flat::PACK]; TILE_ROWS.div_ceil(flat::PACK)];
     for seg in block {
         let chunk = &chunks[seg.chunk];
         let (dim, values, valid) = vector_values(&chunk.columns[field_pos]);
@@ -8586,6 +8632,24 @@ fn scan_tiled(
         };
         let mut flush = |rows: &mut Vec<usize>, candidates: &mut Vec<flat::Candidate>| {
             debug_assert_eq!(rows.len(), candidates.len());
+            if flat::PackedTile::pays_off(dim, queries.len()) {
+                packed.pack(dim, candidates);
+                let scores = &mut packed_scores[..rows.len().div_ceil(flat::PACK)];
+                for (query, top) in queries.iter().zip(tops.iter_mut()) {
+                    flat::score_packed(query, &packed, scores);
+                    for (rows, scores) in rows.chunks(flat::PACK).zip(scores.iter()) {
+                        if top.rejects_all(scores) {
+                            continue;
+                        }
+                        for (&row, &score) in rows.iter().zip(scores) {
+                            top.push(score, || at(row));
+                        }
+                    }
+                }
+                rows.clear();
+                candidates.clear();
+                return;
+            }
             for (qs, ts) in queries
                 .chunks(flat::BATCH)
                 .zip(tops.chunks_mut(flat::BATCH))
@@ -9004,6 +9068,20 @@ impl TopK {
             take,
             candidates: Vec::new(),
             bound: None,
+        }
+    }
+
+    /// 一组分数是否全都严格差于已确定的第 `take` 名；NaN 与并列不算，交给 [`Self::push`] 判定。
+    #[inline(always)]
+    fn rejects_all(&self, scores: &[f32; flat::PACK]) -> bool {
+        let Some((bound, _)) = self.bound else {
+            return false;
+        };
+        // 不短路，整组一次比较。
+        if self.metric.higher_is_better() {
+            scores.iter().fold(true, |all, s| all & (*s < bound))
+        } else {
+            scores.iter().fold(true, |all, s| all & (*s > bound))
         }
     }
 
@@ -11909,9 +11987,9 @@ mod tests {
     }
 
     /// 0005「验证」：行块边界落在 chunk 内部、行块中没有存活行、各种查询条数与 limit / offset、
-    /// 并列、±0、±inf 与 NaN 下，各行块划分与线程数的结果与串行逐位相同（含 NaN 位模式，
-    /// 它们走同一扫描代码）。独立参照逐条打分，不按产品的查询分组走批量核，因此只按
-    /// [`nan_equivalent`] 比较。
+    /// 并列、±0、±inf 与 NaN 下，各行块划分与线程数的结果与串行、与逐条打分的独立参照都逐位相同。
+    /// NaN 只要求同为 NaN（[`nan_equivalent`]）：一片查询的条数决定走哪个批量核，随切片而变，
+    /// 而 NaN 的符号与 payload 随代码生成而变，对外不作保证（flat.rs 模块说明）。
     #[test]
     fn parallel_search_matches_serial_reference() {
         let mut rng = Rng(0x1234_5678);
@@ -11921,7 +11999,8 @@ mod tests {
             let dim = [1, 3, 17, 33][case % 4];
             let c = collection(&mut rng, dim);
             let metric = [Metric::L2, Metric::Ip, Metric::Cosine][rng.below(3)];
-            // 70 条：小 limit 时每波 MAX_WAVE_GROUPS 组、分多波，最后一波带不满一组的余数。
+            // 70 条：固定块长时每波 MIN_WAVE_GROUPS 组、分多波，最后一波带不满一组的余数；
+            // Auto 时一波放下全部查询。
             // 70 条配 limit 500 或 offset 500 时，候选数与查询数 × take 达到 PARALLEL_MERGE_MIN，
             // 覆盖并行合并与并行收尾；其余组合走串行合并与收尾。
             let nq = [1, 3, 4, 5, 9, 70][rng.below(6)];
@@ -11953,7 +12032,7 @@ mod tests {
                     .map(|h| {
                         h.scores
                             .iter()
-                            .map(|s| s.to_bits())
+                            .map(|s| nan_equivalent(*s))
                             .zip(h.rows.pks.iter().cloned())
                             .collect()
                     })
@@ -11961,16 +12040,7 @@ mod tests {
             };
             // 单线程、单个行块即串行计算。
             let serial = run(&pools[0], Blocking::Fixed(usize::MAX));
-            let comparable = |hits: &[Vec<(u32, Pk)>]| -> Vec<Vec<(u32, Pk)>> {
-                hits.iter()
-                    .map(|h| {
-                        h.iter()
-                            .map(|(bits, pk)| (nan_equivalent(f32::from_bits(*bits)), pk.clone()))
-                            .collect()
-                    })
-                    .collect()
-            };
-            assert_eq!(comparable(&serial), expected, "case {case}, serial");
+            assert_eq!(serial, expected, "case {case}, serial");
             // Auto 用很小的基础块长，让测试规模的集合也经过 scoped_rows_per_block 的放大与块数下限。
             let blockings = [1, 2, 7, 64, 10_000]
                 .map(Blocking::Fixed)
@@ -12014,17 +12084,114 @@ mod tests {
     #[test]
     fn groups_per_wave_fills_the_pool_without_depending_on_nq() {
         // 小 limit：在候选预算内放到上限。
-        assert_eq!(groups_per_wave(10, 123, 10), MAX_WAVE_GROUPS);
-        assert_eq!(groups_per_wave(10, 13, 10), MAX_WAVE_GROUPS);
-        assert_eq!(groups_per_wave(1, 0, 10), MAX_WAVE_GROUPS);
+        assert_eq!(groups_per_wave(10, 123, 10, 4), 4);
+        assert_eq!(groups_per_wave(10, 13, 10, 4), 4);
+        assert_eq!(groups_per_wave(1, 0, 10, 4), 4);
         // 预算只够几组时按预算。
-        assert_eq!(groups_per_wave(10, 123, 1024), 1);
-        assert_eq!(groups_per_wave(10, 13, 1024), 4);
+        assert_eq!(groups_per_wave(10, 123, 1024, 4), 1);
+        assert_eq!(groups_per_wave(10, 13, 1024, 4), 4);
         // 大 limit：预算不够一组，退回只填满计算池。
-        assert_eq!(groups_per_wave(10, 123, 16384), 1);
-        assert_eq!(groups_per_wave(10, 3, 16384), 4);
-        assert_eq!(groups_per_wave(10, 1, 16384), 10);
-        assert_eq!(groups_per_wave(10, 1, usize::MAX), 10);
+        assert_eq!(groups_per_wave(10, 123, 16384, 4), 1);
+        assert_eq!(groups_per_wave(10, 3, 16384, 4), 4);
+        assert_eq!(groups_per_wave(10, 1, 16384, 4), 10);
+        assert_eq!(groups_per_wave(10, 1, usize::MAX, 4), 10);
+        // 工作量允许更多组时仍受候选预算约束。
+        assert_eq!(groups_per_wave(16, 4, 10, 80), 80);
+        assert_eq!(groups_per_wave(16, 4, 10, usize::MAX), 512);
+    }
+
+    /// 一波的工作量有上限：大集合维持原来的组数，数据少或维度低时放大；维度很低时按下限计。
+    #[test]
+    fn a_wave_grows_until_it_holds_enough_work() {
+        assert_eq!(max_wave_groups(16, 1_000_000, 128), MIN_WAVE_GROUPS);
+        assert_eq!(max_wave_groups(16, 1_000_000, 768), MIN_WAVE_GROUPS);
+        assert_eq!(max_wave_groups(16, 1_000_000, 32), 8);
+        assert_eq!(max_wave_groups(16, 100_000, 32), 83);
+        assert_eq!(max_wave_groups(16, 100_000, 8), 83);
+        // 随线程数成比例：一波的时长不随线程数变化。
+        assert_eq!(max_wave_groups(8, 100_000, 32), 41);
+        assert_eq!(max_wave_groups(1, 100_000, 32), 5);
+        assert_eq!(
+            max_wave_groups(1, 0, 8),
+            WAVE_ELEMS / (flat::BATCH * DIM_FLOOR)
+        );
+        assert_eq!(max_wave_groups(16, usize::MAX, 8), MIN_WAVE_GROUPS);
+    }
+
+    /// 块长按维度定，维度很低时按下限计：否则 10 万行 8 维只有一块，查询少时填不满计算池。
+    #[test]
+    fn low_dimensions_do_not_make_longer_blocks() {
+        let mut rng = Rng(0x5eed_0010);
+        for (dim, rows) in [(1, 32_768), (8, 32_768), (32, 32_768), (33, 31_775)] {
+            let blocking = collection(&mut rng, dim).read_snapshot().blocking(None);
+            assert!(
+                matches!(blocking, Blocking::Auto(r) if r == rows),
+                "{dim}: {blocking:?}"
+            );
+        }
+    }
+
+    /// 均分不改变块数，各块相差不到一块的零头。
+    #[test]
+    fn even_blocks_keep_the_count_and_drop_the_tiny_tail() {
+        assert_eq!(even_blocks(100_000, 32_768), 25_000);
+        assert_eq!(even_blocks(1, 32_768), 1);
+        assert_eq!(even_blocks(0, 32_768), 1);
+        for scanned in [1, 7, 8192, 99_999, 1_000_000] {
+            for rows in [1, 3, 8192, 32_768, usize::MAX] {
+                let even = even_blocks(scanned, rows);
+                assert!(even <= rows.max(1));
+                assert_eq!(
+                    scanned.div_ceil(even),
+                    scanned.div_ceil(rows),
+                    "{scanned} {rows}"
+                );
+            }
+        }
+    }
+
+    /// 整组拒绝只在每个分数都严格更差时成立：并列、NaN、±0 与尚无门槛都交给逐个判定。
+    #[test]
+    fn a_group_is_rejected_only_when_every_score_is_strictly_worse() {
+        for (metric, better, worse) in [(Metric::L2, 1.0, 3.0), (Metric::Ip, 3.0, 1.0)] {
+            let mut top = TopK::new(metric, 1);
+            assert!(!top.rejects_all(&[worse; flat::PACK]));
+            let at = |row| {
+                RankedRow::dense(
+                    0,
+                    RowRef {
+                        order: row as u64,
+                        chunk: 0,
+                        row,
+                    },
+                )
+            };
+            for row in 0..64 {
+                top.push(2.0, || at(row));
+            }
+            assert!(top.rejects_all(&[worse; flat::PACK]));
+            for i in 0..flat::PACK {
+                for odd in [better, 2.0, f32::NAN] {
+                    let mut scores = [worse; flat::PACK];
+                    scores[i] = odd;
+                    assert!(!top.rejects_all(&scores), "{metric:?} {i} {odd}");
+                }
+            }
+        }
+        let mut top = TopK::new(Metric::L2, 1);
+        for row in 0..64 {
+            top.push(0.0, || {
+                RankedRow::dense(
+                    0,
+                    RowRef {
+                        order: row as u64,
+                        chunk: 0,
+                        row,
+                    },
+                )
+            });
+        }
+        assert!(!top.rejects_all(&[-0.0; flat::PACK]));
     }
 
     /// 一波中同时存活的候选数不超过 max(只填满计算池时的数量, WAVE_CANDIDATES)，与 nq 无关。
@@ -12035,9 +12202,8 @@ mod tests {
                 for take in [0usize, 1, 10, 100, 1000, 16384, 1 << 20] {
                     let keep = (take * 2).max(64);
                     let fill = threads.div_ceil(blocks);
-                    let per_wave = groups_per_wave(threads, blocks, take);
+                    let per_wave = groups_per_wave(threads, blocks, take, usize::MAX);
                     assert!(per_wave >= fill, "{threads} {blocks} {take}");
-                    assert!(per_wave <= fill.max(MAX_WAVE_GROUPS));
                     let alive = per_wave * flat::BATCH * blocks * keep;
                     let bound = (fill * flat::BATCH * blocks * keep).max(WAVE_CANDIDATES);
                     assert!(
@@ -12096,7 +12262,7 @@ mod tests {
                     }
                     assert_eq!(next, wave.end);
                     let groups = len.div_ceil(flat::BATCH);
-                    let want = (groups * blocks).min(threads.max(blocks));
+                    let want = (groups * blocks).min((2 * threads).max(blocks));
                     assert!(
                         slices.len() * blocks >= want,
                         "{threads} {blocks} {len}: {} slices",
