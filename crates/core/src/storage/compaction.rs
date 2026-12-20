@@ -65,10 +65,17 @@ impl Output {
 pub(crate) struct Prepared {
     pub partition: String,
     pub inputs: Vec<Input>,
+    /// 普通合并的逐行映射；回收另用紧凑的 [`super::reclaim::Mapping`]，这里为空。
     pub mapping: Vec<Vec<Option<Target>>>,
     pub outputs: Vec<Output>,
     pub input_rows: usize,
+    /// 回收（0056）：唯一的输入在 manifest 与来源次序中原位换成输出（没有剩余行时只移除）；
+    /// 普通合并则移除各输入、把输出追加到末尾。
+    pub in_place: bool,
 }
+
+/// 保留行：`_seq`、输入序号、块序号、块内行号、输入内的物理行号。
+pub(crate) type Retained = (u64, usize, usize, usize, usize);
 
 impl Drop for Prepared {
     fn drop(&mut self) {
@@ -272,16 +279,47 @@ pub(crate) fn prepare(
         .map(|(_, row)| row)
         .collect();
     retained.sort_by_key(|r| (r.0, inputs[r.1].rank, r.4));
+    materialize(
+        dir,
+        schema,
+        inputs,
+        &retained,
+        OUTPUT_ROWS,
+        false,
+        cancelled,
+    )
+}
+
+/// 按 `retained` 的次序写出并构造输出，每个输出至多 `output_rows` 行。
+pub(crate) fn materialize(
+    dir: &Path,
+    schema: &CollectionSchema,
+    inputs: Vec<Input>,
+    retained: &[Retained],
+    output_rows: usize,
+    in_place: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<Prepared> {
+    let partition = inputs
+        .first()
+        .ok_or_else(|| storage("no compaction inputs"))?
+        .partition
+        .clone();
     let input_rows = inputs.iter().map(Input::rows).sum();
     let mut prepared = Prepared {
         partition: partition.clone(),
-        mapping: inputs
-            .iter()
-            .map(|input| vec![None; input.rows()])
-            .collect(),
+        mapping: if in_place {
+            Vec::new()
+        } else {
+            inputs
+                .iter()
+                .map(|input| vec![None; input.rows()])
+                .collect()
+        },
         inputs,
-        outputs: Vec::with_capacity(retained.len().div_ceil(OUTPUT_ROWS)),
+        outputs: Vec::with_capacity(retained.len().div_ceil(output_rows)),
         input_rows,
+        in_place,
     };
     let vectors = schema.vector_count();
     // 每个 FLOAT_VECTOR 字段在源缓冲区中的序号；其余字段为 None。
@@ -299,15 +337,17 @@ pub(crate) fn prepare(
 
     // 阶段 B1（0052 支柱 1.2）：先规划映射并按固定 FLUSH_WRITE_ROWS 流式落盘全部输出 Parquet，
     // 写完立即释放 ArrowWriter，不与阶段 B2 的 Vec<Piece> 同时存活。
-    for (output, rows) in retained.chunks(OUTPUT_ROWS).enumerate() {
+    for (output, rows) in retained.chunks(output_rows).enumerate() {
         if cancelled() {
             return Err(EngineError::Closed);
         }
-        for (target_row, &(_, i, _, _, physical)) in rows.iter().enumerate() {
-            prepared.mapping[i][physical] = Some(Target {
-                output,
-                row: target_row,
-            });
+        if !in_place {
+            for (target_row, &(_, i, _, _, physical)) in rows.iter().enumerate() {
+                prepared.mapping[i][physical] = Some(Target {
+                    output,
+                    row: target_row,
+                });
+            }
         }
         let temp = dir
             .join("partitions")
@@ -340,7 +380,7 @@ pub(crate) fn prepare(
 
     // 阶段 B2（0052 支柱 1.2）：ArrowWriter 全部释放后按 CHUNK_ROWS 构造各输出 Vec<Piece>，
     // 保持同源连续向量布局（0047 第 1b 步）与精确容量预留。
-    for (output, rows) in retained.chunks(OUTPUT_ROWS).enumerate() {
+    for (output, rows) in retained.chunks(output_rows).enumerate() {
         if cancelled() {
             return Err(EngineError::Closed);
         }
@@ -435,7 +475,7 @@ fn write_output_streamed(
     schema: &CollectionSchema,
     inputs: &[Input],
     slots: &[Option<usize>],
-    rows: &[(u64, usize, usize, usize, usize)],
+    rows: &[Retained],
     temp: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -517,16 +557,13 @@ pub(crate) fn sequence_range(relative: &str) -> Result<(u64, u64)> {
 pub(crate) fn promote(dir: &Path, prepared: &mut Prepared, pins: &PinnedFiles) -> Result<()> {
     let partition = dir.join("partitions").join(&prepared.partition);
     for output in &mut prepared.outputs {
-        // 输出按 `_seq` 升序：首块的首行与末块的末行就是整个输出的范围。
-        let min = *output
-            .pieces
-            .first()
-            .and_then(|piece| piece.data.seqs.first())
+        // 回收保持原物理行序，不按 `_seq` 递增，范围须取全部行的最小与最大值（0002 约束 2）。
+        let seqs = || output.pieces.iter().flat_map(|piece| &piece.data.seqs);
+        let min = *seqs()
+            .min()
             .ok_or_else(|| storage("compaction output is empty"))?;
-        let mut max = *output
-            .pieces
-            .last()
-            .and_then(|piece| piece.data.seqs.last())
+        let mut max = *seqs()
+            .max()
             .ok_or_else(|| storage("compaction output is empty"))?;
         let mut chosen = None;
         for _ in 0..10_000 {
@@ -573,6 +610,7 @@ pub(crate) fn candidate(
     current: &Manifest,
     prepared: &Prepared,
     pins: &PinnedFiles,
+    gc: bool,
 ) -> Result<(Manifest, Option<u64>, Vec<PathBuf>)> {
     let mut next = current.clone();
     next.version = next
@@ -589,6 +627,10 @@ pub(crate) fn candidate(
         }
     }
     let mut obsolete = Vec::new();
+    let position = match prepared.inputs.as_slice() {
+        [input] if prepared.in_place => files.data_files.iter().position(|f| *f == input.relative),
+        _ => None,
+    };
     files.data_files.retain(|relative| {
         let remove = prepared
             .inputs
@@ -603,14 +645,18 @@ pub(crate) fn candidate(
         }
         !remove
     });
-    for output in &prepared.outputs {
-        files.data_files.push(
+    let outputs = prepared
+        .outputs
+        .iter()
+        .map(|output| {
             output
                 .relative
                 .clone()
-                .ok_or_else(|| storage("compaction output has no final name"))?,
-        );
-    }
+                .ok_or_else(|| storage("compaction output has no final name"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let at = position.unwrap_or(files.data_files.len());
+    files.data_files.splice(at..at, outputs);
     let threshold = next
         .partitions
         .values()
@@ -619,6 +665,8 @@ pub(crate) fn candidate(
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .min();
+    // 阈值 0 不低于任何序号，什么都不回收。
+    let threshold = if gc { threshold } else { Some(0) };
     for (name, files) in &mut next.partitions {
         let mut delta = Vec::new();
         for relative in &files.delta_files {
@@ -781,6 +829,7 @@ mod tests {
             inputs: Vec::new(),
             mapping: Vec::new(),
             input_rows: 2,
+            in_place: false,
             outputs: vec![
                 Output {
                     pieces: vec![Piece {

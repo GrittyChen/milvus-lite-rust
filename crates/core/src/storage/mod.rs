@@ -9,6 +9,7 @@ pub mod memtable;
 pub mod parquet_file;
 pub(crate) mod partition_drop;
 pub(crate) mod partition_paths;
+pub(crate) mod reclaim;
 pub mod recovery;
 pub(crate) mod rename_intent;
 pub mod runtime;

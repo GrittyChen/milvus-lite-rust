@@ -46,6 +46,22 @@ pub enum Pk {
     VarChar(String),
 }
 
+/// 借用列中主键的查找键：逐行更新大表时不复制字符串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PkRef<'a> {
+    Int64(i64),
+    VarChar(&'a str),
+}
+
+impl PkRef<'_> {
+    pub(crate) fn to_pk(self) -> Pk {
+        match self {
+            Self::Int64(k) => Pk::Int64(k),
+            Self::VarChar(k) => Pk::VarChar(k.to_owned()),
+        }
+    }
+}
+
 /// 写入时一列的原始值。按值的种类区分（对应 3.x 解码后的 Python 值类型），
 /// 字段类型的检查与转换在引擎里做，与 3.x 的 `validate_record` 一致。
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +183,24 @@ impl<V> PkMap<V> {
             Pk::VarChar(k) => self.strings.remove(k.as_str()),
         }
     }
+    pub(crate) fn get_ref(&self, key: PkRef<'_>) -> Option<&V> {
+        match key {
+            PkRef::Int64(k) => self.ints.get(&k),
+            PkRef::VarChar(k) => self.strings.get(k),
+        }
+    }
+    pub(crate) fn get_mut_ref(&mut self, key: PkRef<'_>) -> Option<&mut V> {
+        match key {
+            PkRef::Int64(k) => self.ints.get_mut(&k),
+            PkRef::VarChar(k) => self.strings.get_mut(k),
+        }
+    }
+    pub(crate) fn remove_ref(&mut self, key: PkRef<'_>) -> Option<V> {
+        match key {
+            PkRef::Int64(k) => self.ints.remove(&k),
+            PkRef::VarChar(k) => self.strings.remove(k),
+        }
+    }
     pub(crate) fn len(&self) -> usize {
         self.ints.len() + self.strings.len()
     }
@@ -221,6 +255,15 @@ pub enum ColumnData {
 }
 
 impl ColumnData {
+    /// 主键列第 `row` 行的查找键；不是主键类型或越界时为 `None`。
+    pub(crate) fn pk_ref(&self, row: usize) -> Option<PkRef<'_>> {
+        match self {
+            Self::Int64(v) => v.get(row).copied().map(PkRef::Int64),
+            Self::VarChar(v) => v.get(row).map(|s| PkRef::VarChar(s)),
+            _ => None,
+        }
+    }
+
     pub fn values(&self) -> &Self {
         match self {
             Self::Nullable { values, .. } => values,

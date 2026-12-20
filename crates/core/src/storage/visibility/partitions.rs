@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{RowLocation, SourceBits, SourceId, VisibilitySnapshot};
-use crate::data::{Pk, PkMap};
+use crate::data::{Pk, PkMap, PkRef};
 use crate::schema::DataType;
 
 pub type PartitionId = u32;
@@ -810,6 +810,148 @@ impl PartitionVisibility {
         Ok(())
     }
 
+    /// [`super::Visibility::reclaimed`] 的分区形态。新来源沿用旧来源的名次与行的相对次序，每个主键的
+    /// 各分区赢家因此不变：先按旧来源去掉被回收的行，再整体换名并压缩各位图，不逐主键重新判定。
+    pub(super) fn reclaim_source<'a>(
+        &mut self,
+        old: SourceId,
+        new: Option<SourceId>,
+        rows: impl Iterator<Item = PkRef<'a>> + Clone,
+        mapping: &crate::storage::reclaim::Mapping,
+    ) -> Result<()> {
+        let crate::storage::reclaim::Mapping { target, kept } = mapping;
+        let source = self
+            .sources
+            .get(&old)
+            .ok_or_else(|| error("unknown reclaim source"))?;
+        if !matches!(source.kind, SourceKind::Immutable(_))
+            || self.pending_deletes.contains_key(&old)
+        {
+            return Err(error("reclaim source has uncommitted state"));
+        }
+        if self.global.sources[&old].len != target.len() || new.is_some() == kept.is_empty() {
+            return Err(error("reclaim mapping is incomplete"));
+        }
+        if new.is_some_and(|id| self.sources.contains_key(&id)) {
+            return Err(error("reclaim target source already exists"));
+        }
+        for ((row, pk), _) in rows
+            .clone()
+            .enumerate()
+            .zip(target.iter())
+            .filter(|(_, target)| target.is_none())
+        {
+            let here = |at: &RowLocation| at.source == old && at.row == row;
+            if self.extra.get_ref(pk).is_none() {
+                // 该主键只有这一个位置：已被已提交删除隐藏，没有有效位，也没有与其他分区的遮蔽关系。
+                if self.data.get_ref(pk).is_some_and(here) {
+                    self.data.remove_ref(pk);
+                    if let Some(source) = self.sources.get_mut(&old) {
+                        source.candidates -= 1;
+                    }
+                }
+                continue;
+            }
+            let pk = pk.to_pk();
+            let before = self.data_rows(&pk);
+            let mut after = before.clone();
+            after.retain(|candidate| !here(&candidate.location));
+            if after.len() != before.len() {
+                let delete = self.deleted(&pk);
+                self.update(&pk, before, after, delete)?;
+            }
+        }
+        let bits = &self.global.sources[&old];
+        let picked = bits.pick(kept);
+        if picked.count_live() != bits.count_live() {
+            return Err(error("reclaim omits a live row"));
+        }
+        let mut renamed = 0;
+        if let Some(id) = new {
+            for ((row, pk), target) in rows.enumerate().zip(target.iter()) {
+                let Some(target) = target else {
+                    continue;
+                };
+                let here = |at: &&mut RowLocation| at.source == old && at.row == row;
+                let at = match self.data.get_mut_ref(pk).filter(here) {
+                    Some(at) => Some(at),
+                    None => self
+                        .extra
+                        .get_mut_ref(pk)
+                        .and_then(|rows| rows.iter_mut().find(here)),
+                };
+                if let Some(at) = at {
+                    at.source = id;
+                    at.row = target;
+                    renamed += 1;
+                }
+            }
+        }
+        let source = self
+            .sources
+            .remove(&old)
+            .ok_or_else(|| error("unknown reclaim source"))?;
+        if renamed != source.candidates {
+            return Err(error("reclaim misses candidate primary keys"));
+        }
+        self.global.sources.remove(&old);
+        let locals: Vec<_> = self
+            .local
+            .range((old, 0)..=(old, PartitionId::MAX))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in locals {
+            let Some(local) = self.local.remove(&key) else {
+                continue;
+            };
+            let bitmap = local.bitmap.pick(kept);
+            if bitmap.count_live() != local.live {
+                return Err(error("reclaim omits a partition-live row"));
+            }
+            if let Some(id) = new {
+                let live = local.live;
+                self.local.insert((id, key.1), LocalBits { bitmap, live });
+            }
+        }
+        let shadows: Vec<_> = self
+            .shadows
+            .range((old, 0)..=(old, PartitionId::MAX))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in shadows {
+            let Some(words) = self.shadows.remove(&key) else {
+                continue;
+            };
+            let mut moved = SparseWords::new();
+            for (&word, &bits) in words.iter() {
+                let mut rest = bits;
+                while rest != 0 {
+                    let row = word * 64 + rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    let target = target
+                        .get(row)
+                        .ok_or_else(|| error("reclaim drops a shadowed row"))?;
+                    *moved.entry(target / 64).or_default() |= 1 << (target % 64);
+                }
+            }
+            if let Some(id) = new {
+                self.shadows.insert((id, key.1), Arc::new(moved));
+            }
+        }
+        if let Some(id) = new {
+            self.sources.insert(id, source);
+            self.global.sources.insert(id, picked);
+        }
+        super::replace_in_order(&mut self.global.source_order, old, new);
+        for (rank, id) in self.global.source_order.iter().enumerate() {
+            self.sources
+                .get_mut(id)
+                .ok_or_else(|| error("replacement source missing"))?
+                .rank = rank;
+        }
+        Ok(())
+    }
+
     pub fn gc_committed_before(&mut self, minimum: Option<u64>) -> Result<()> {
         let removed: Vec<_> = self
             .committed_deletes
@@ -823,6 +965,11 @@ impl PartitionVisibility {
             }
         }
         for (pk, _) in removed {
+            // 已没有任何数据行的主键不影响有效位：回收之后它们占多数，逐个走更新只会拉长发布写锁。
+            if self.data.get(&pk).is_none() {
+                self.committed_deletes.remove(&pk);
+                continue;
+            }
             let old = self.data_rows(&pk);
             let old_delete = self.deleted(&pk);
             self.committed_deletes.remove(&pk);

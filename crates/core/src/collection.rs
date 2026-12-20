@@ -3106,6 +3106,14 @@ impl Chunk {
     fn global_live(&self) -> &SourceBits {
         self.global_live.as_ref().unwrap_or(&self.live)
     }
+
+    pub(crate) fn is_live(&self, row: usize) -> bool {
+        self.live.get(row)
+    }
+
+    pub(crate) fn live_rows(&self) -> usize {
+        self.live.count_live()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3293,6 +3301,27 @@ fn piece_rows(pieces: &[Piece]) -> Result<usize> {
 /// 源内行号所在的块片与片内行号；块片须已经 [`piece_rows`] 核对。
 fn piece_of(row: usize) -> (usize, usize) {
     (row / CHUNK_ROWS, row % CHUNK_ROWS)
+}
+
+/// 回收输出的各块：位次即输出内的行号；存活位与来源号依赖最新状态，由发布填入。
+pub(crate) fn reclaim_pieces(
+    prepared: &mut crate::storage::compaction::Prepared,
+    placeholder: SourceId,
+) -> Vec<Chunk> {
+    let mut start = 0;
+    prepared
+        .outputs
+        .iter_mut()
+        .flat_map(|output| std::mem::take(&mut output.pieces))
+        .map(|piece| {
+            let end = start + piece.rows();
+            let orders = (start as u64..end as u64).collect();
+            let live = SourceBits::new(piece.rows());
+            let chunk = committed_chunk(piece, orders, live, placeholder, start);
+            start = end;
+            chunk
+        })
+        .collect()
 }
 
 /// 由块片建一个已提交块；`orders` 与 `live` 为片内各行的。
@@ -5826,6 +5855,250 @@ impl Collection {
         for (pk, at) in refs {
             self.pk_index.insert(pk, at);
         }
+        Ok(())
+    }
+
+    /// 回收（0056）是否适用：BM25 与稀疏检索的统计、坏行报错都按文件的物理行定义；存在 3.x 无法构建的索引
+    /// 定义时，重写会删掉 3.x 的索引文件，使原本能 load 的集合报错。
+    fn reclaim_supported(&self) -> bool {
+        self.bm25.is_empty()
+            && !self
+                .schema
+                .fields
+                .iter()
+                .any(|f| f.data_type.is_sparse_vector())
+            && !self.indexes.iter().any(|spec| {
+                self.schema
+                    .fields
+                    .iter()
+                    .filter(|f| f.name == spec.field_name)
+                    .any(|f| {
+                        crate::index::unbuildable(spec, f).is_some()
+                            || crate::index::unbuildable_metric(spec, f).is_some()
+                    })
+            })
+    }
+
+    /// 回收的粗判：有没有失效行数达到阈值的已提交文件。门闩不满足时为 `None`。
+    pub(crate) fn reclaim_probe(
+        &self,
+        policy: crate::storage::reclaim::Policy,
+    ) -> Result<Option<bool>> {
+        let p = self
+            .persistent
+            .as_ref()
+            .ok_or_else(|| EngineError::Storage("persistent state missing".into()))?;
+        if !self.reclaim_supported() {
+            return Ok(Some(false));
+        }
+        if !p.can_compact().map_err(EngineError::Storage)? {
+            return Ok(None);
+        }
+        let mut counts: HashMap<SourceId, (usize, usize)> =
+            p.data_sources.values().map(|&id| (id, (0, 0))).collect();
+        for chunk in self.chunks.values() {
+            if let Some((dead, rows)) = counts.get_mut(&chunk.source) {
+                let n = chunk.data.seqs.len();
+                *dead += n - chunk.live_rows();
+                *rows += n;
+            }
+        }
+        Ok(Some(
+            counts
+                .values()
+                .any(|&(dead, rows)| policy.reached(dead, rows)),
+        ))
+    }
+
+    /// 回收的读视图；门闩不满足时为 `None`，集合不适用时没有输入。
+    pub(crate) fn reclaim_view(&self) -> Result<Option<crate::storage::compaction::View>> {
+        let mut view = self.compaction_view()?;
+        if let Some(view) = &mut view
+            && !self.reclaim_supported()
+        {
+            view.inputs.clear();
+        }
+        Ok(view)
+    }
+
+    /// 各行是否有序号更大的已提交删除。未提交的删除不算：崩溃后它可能丢失。
+    pub(crate) fn committed_deleted(
+        &self,
+        rows: &[crate::storage::reclaim::Row],
+    ) -> Result<Vec<bool>> {
+        let p = self
+            .persistent
+            .as_ref()
+            .ok_or_else(|| EngineError::Storage("persistent state missing".into()))?;
+        Ok(rows
+            .iter()
+            .map(|(_, pk, seq)| p.committed_deletes.get(pk).is_some_and(|at| at > seq))
+            .collect())
+    }
+
+    /// 提交前重验的一批：输入仍是准备时的那些块，`range` 内去掉的行仍有已提交删除，存活行的主键引用完整。
+    /// 这些条件在发布时不成立会使集合不可用，所以先在替换 manifest 之前查。
+    pub(crate) fn check_reclaim(
+        &self,
+        input: &crate::storage::compaction::Input,
+        mapping: &crate::storage::reclaim::Mapping,
+        range: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let changed = |reason: &str| EngineError::Storage(reason.to_owned());
+        let p = self
+            .persistent
+            .as_ref()
+            .ok_or_else(|| changed("persistent state missing"))?;
+        let current = self.reclaim_chunks(input)?;
+        for (id, chunk) in current {
+            let rows = chunk.row_start..chunk.row_start + chunk.data.seqs.len();
+            for physical in rows.start.max(range.start)..rows.end.min(range.end) {
+                let row = physical - chunk.row_start;
+                let pk = crate::storage::compaction::primary(chunk, self.pk_pos, row)?;
+                if mapping.target.get(physical).is_none() {
+                    if chunk.live.get(row)
+                        || p.committed_deletes
+                            .get(&pk)
+                            .is_none_or(|seq| *seq <= chunk.data.seqs[row])
+                    {
+                        return Err(changed("reclaim drops a row without a committed delete"));
+                    }
+                } else if chunk.live.get(row)
+                    && self
+                        .pk_index
+                        .get(&pk)
+                        .is_none_or(|at| at.chunk != id || at.row != row)
+                {
+                    return Err(changed("reclaim live primary reference missing"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `input` 来源当前的块；与准备时的块不是同一份数据时报错。
+    fn reclaim_chunks(
+        &self,
+        input: &crate::storage::compaction::Input,
+    ) -> Result<Vec<(usize, &Chunk)>> {
+        let current: Vec<_> = self
+            .chunks
+            .iter()
+            .filter(|(_, c)| c.source == input.source)
+            .map(|(id, c)| (*id, c))
+            .collect();
+        if current.len() != input.chunks.len()
+            || current.iter().zip(&input.chunks).any(|((_, now), then)| {
+                now.row_start != then.row_start
+                    || !Arc::ptr_eq(&now.data.decoded, &then.data.decoded)
+            })
+        {
+            return Err(EngineError::Storage("reclaim source blocks changed".into()));
+        }
+        Ok(current)
+    }
+
+    /// 阈值升到 `threshold` 后是否有删除记录要移除。先在读锁内判断，避免每次发布都在写锁内扫描删除表。
+    pub(crate) fn has_deletes_below(&self, threshold: Option<u64>) -> bool {
+        self.persistent.as_ref().is_some_and(|p| {
+            p.committed_deletes
+                .values()
+                .any(|seq| threshold.is_none_or(|t| *seq < t))
+        })
+    }
+
+    /// 发布回收结果。`pieces` 是锁外构造好的输出块（存活位与来源号待填）；写锁内只搬运最新的存活位、
+    /// 分配块号与来源号、原位改主键位置，不复制主键，也不重做与状态无关的校验。
+    pub(crate) fn publish_reclaim(
+        &mut self,
+        prepared: &crate::storage::compaction::Prepared,
+        mapping: &crate::storage::reclaim::Mapping,
+        mut pieces: Vec<Chunk>,
+        manifest: crate::storage::manifest::Manifest,
+        gc: Option<Option<u64>>,
+        durability_error: Option<String>,
+    ) -> Result<()> {
+        let invalid = |reason: &str| EngineError::Storage(reason.to_owned());
+        let [input] = prepared.inputs.as_slice() else {
+            return Err(invalid("reclaim expects one input"));
+        };
+        let p = self
+            .persistent
+            .as_ref()
+            .ok_or_else(|| invalid("persistent state missing"))?;
+        if p.poisoned() {
+            return Err(invalid("collection was poisoned during compaction"));
+        }
+        let new = if pieces.is_empty() {
+            None
+        } else {
+            p.compaction_sources(1)
+                .map_err(EngineError::Storage)?
+                .first()
+                .copied()
+        };
+        let first = self.next_chunk;
+        let end = first
+            .checked_add(pieces.len())
+            .ok_or_else(|| invalid("read block ID exhausted"))?;
+        let old: Vec<(usize, SourceBits)> = self
+            .reclaim_chunks(input)?
+            .into_iter()
+            .map(|(id, chunk)| (id, chunk.live.clone()))
+            .collect();
+        let pk_pos = self.pk_pos;
+        let mut live = 0;
+        let mut kept = mapping.kept.iter().map(|row| *row as usize);
+        let mut block = 0;
+        for (index, piece) in pieces.iter_mut().enumerate() {
+            let keys = &piece.data.columns[pk_pos];
+            let mut bits = vec![false; piece.data.seqs.len()];
+            for (row, bit) in bits.iter_mut().enumerate() {
+                let physical = kept
+                    .next()
+                    .ok_or_else(|| invalid("reclaim mapping is incomplete"))?;
+                while physical >= input.chunks[block].row_start + old[block].1.len {
+                    block += 1;
+                }
+                let from = physical - input.chunks[block].row_start;
+                if !old[block].1.get(from) {
+                    continue;
+                }
+                *bit = true;
+                live += 1;
+                let at = keys
+                    .pk_ref(row)
+                    .and_then(|pk| self.pk_index.get_mut_ref(pk))
+                    .filter(|at| at.chunk == old[block].0 && at.row == from)
+                    .ok_or_else(|| invalid("reclaim live primary reference missing"))?;
+                *at = RowRef {
+                    order: (piece.row_start + row) as u64,
+                    chunk: first + index,
+                    row,
+                };
+            }
+            piece.live = SourceBits::from_live(&bits);
+            piece.source = new.ok_or_else(|| invalid("reclaim target source missing"))?;
+        }
+        if kept.next().is_some()
+            || live != old.iter().map(|(_, bits)| bits.count_live()).sum::<usize>()
+        {
+            return Err(invalid("reclaim drops a live row"));
+        }
+        let rows = input.chunks.iter().flat_map(|chunk| {
+            let keys = &chunk.data.columns[pk_pos];
+            (0..chunk.data.seqs.len()).filter_map(move |row| keys.pk_ref(row))
+        });
+        self.persistent
+            .as_mut()
+            .ok_or_else(|| invalid("persistent state missing"))?
+            .publish_reclaim(prepared, manifest, new, rows, mapping, gc, durability_error)
+            .map_err(EngineError::Storage)?;
+        for (id, _) in &old {
+            self.chunks.remove(id);
+        }
+        self.chunks.extend((first..end).zip(pieces));
+        self.next_chunk = end;
         Ok(())
     }
 

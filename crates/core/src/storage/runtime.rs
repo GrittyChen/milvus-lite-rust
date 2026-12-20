@@ -390,14 +390,65 @@ impl PersistentCollection {
         if let Some(reason) = durability_error {
             self.record_failure(reason);
         } else {
-            self.visibility
-                .gc_deletes(threshold, self.manifest.current_seq)?;
-            self.committed_deletes
-                .retain(|_, seq| threshold.is_some_and(|t| *seq >= t));
-            // 删除重负载后不能让已过期表长期保留峰值桶容量。
-            if self.committed_deletes.len() < self.committed_deletes.capacity() / 4 {
-                self.committed_deletes.shrink_to_fit();
-            }
+            self.gc_deletes(threshold)?;
+        }
+        Ok(())
+    }
+
+    /// 回收（0056）的发布：来源原位替换。`gc` 为 `None` 表示调用方已确认没有低于阈值的删除记录，
+    /// 不必在状态写锁内扫描整张删除表。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_reclaim<'a>(
+        &mut self,
+        prepared: &crate::storage::compaction::Prepared,
+        manifest: Manifest,
+        new: Option<SourceId>,
+        rows: impl Iterator<Item = crate::data::PkRef<'a>> + Clone,
+        mapping: &super::reclaim::Mapping,
+        gc: Option<Option<u64>>,
+        durability_error: Option<String>,
+    ) -> Result<(), String> {
+        let [input] = prepared.inputs.as_slice() else {
+            return Err("reclaim expects one input".into());
+        };
+        let mut sources = self.data_sources.clone();
+        let old = sources
+            .remove(&(input.partition.clone(), input.relative.clone()))
+            .filter(|source| *source == input.source)
+            .ok_or("reclaim source is no longer referenced")?;
+        if let Some(id) = new {
+            let relative = prepared
+                .outputs
+                .first()
+                .and_then(|output| output.relative.clone())
+                .ok_or("reclaim output name missing")?;
+            sources.insert((prepared.partition.clone(), relative), id);
+            self.next_source = self
+                .next_source
+                .checked_add(1)
+                .ok_or("source ID space exhausted")?;
+        }
+        self.visibility.reclaimed(old, new, rows, mapping)?;
+        self.data_sources = sources;
+        self.manifest = manifest;
+        self.inherited_synced = true;
+        self.retry_manifest = durability_error.is_some();
+        if let Some(reason) = durability_error {
+            self.record_failure(reason);
+        } else if let Some(threshold) = gc {
+            self.gc_deletes(threshold)?;
+        }
+        Ok(())
+    }
+
+    fn gc_deletes(&mut self, threshold: Option<u64>) -> Result<(), String> {
+        self.visibility
+            .gc_deletes(threshold, self.manifest.current_seq)?;
+        self.committed_deletes
+            .retain(|_, seq| threshold.is_some_and(|t| *seq >= t));
+        // 删除重负载后不能让已过期表长期保留峰值桶容量。
+        if self.committed_deletes.len() < self.committed_deletes.capacity() / 4 {
+            self.committed_deletes.shrink_to_fit();
         }
         Ok(())
     }

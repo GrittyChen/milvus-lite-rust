@@ -81,6 +81,22 @@ impl SourceBits {
         }
     }
 
+    /// 取 `kept` 各行（升序）的位，依次排成新位图。
+    pub(crate) fn pick(&self, kept: &[u32]) -> Self {
+        let bits = kept
+            .chunks(64)
+            .map(|rows| {
+                rows.iter().enumerate().fold(0_u64, |acc, (bit, &row)| {
+                    acc | (u64::from(self.get(row as usize)) << bit)
+                })
+            })
+            .collect();
+        Self {
+            len: kept.len(),
+            bits: Arc::new(bits),
+        }
+    }
+
     pub(crate) fn words(&self) -> &[u64] {
         &self.bits
     }
@@ -322,6 +338,12 @@ pub enum VisibilityError {
     MissingLiveRow { source_id: SourceId, row: usize },
     #[error("replacement maps two rows to target row {row}")]
     DuplicateTarget { row: usize },
+}
+
+fn replace_in_order(order: &mut Vec<SourceId>, old: SourceId, new: Option<SourceId>) {
+    if let Some(at) = order.iter().position(|id| *id == old) {
+        order.splice(at..=at, new);
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -646,6 +668,56 @@ impl Visibility {
         }
         self.sources.extend(bits);
         self.source_order = order;
+        Ok(())
+    }
+
+    /// 回收（0056）：来源 `old` 只去掉部分失效行、保持行序，原位换成 `new`（没有剩余行时移除）。
+    /// `rows` 按物理行序给出主键。
+    pub(crate) fn reclaimed<'a>(
+        &mut self,
+        old: SourceId,
+        new: Option<SourceId>,
+        rows: impl Iterator<Item = crate::data::PkRef<'a>> + Clone,
+        mapping: &super::reclaim::Mapping,
+    ) -> Result<(), String> {
+        if let Some(parts) = &mut self.partitions {
+            return parts
+                .reclaim_source(old, new, rows, mapping)
+                .map_err(|error| error.to_string());
+        }
+        let bits = self.sources.get(&old).ok_or("reclaim source missing")?;
+        if bits.len != mapping.target.len() || new.is_some() == mapping.kept.is_empty() {
+            return Err("reclaim mapping is incomplete".into());
+        }
+        if new.is_some_and(|id| self.sources.contains_key(&id)) {
+            return Err("reclaim target source already exists".into());
+        }
+        let picked = bits.pick(&mapping.kept);
+        if picked.count_live() != bits.count_live() {
+            return Err("reclaim omits a live row".into());
+        }
+        for ((row, pk), target) in rows.enumerate().zip(mapping.target.iter()) {
+            let Some(at) = self.latest_data.get_mut_ref(pk) else {
+                continue;
+            };
+            if at.source != old || at.row != row {
+                continue;
+            }
+            match (new, target) {
+                (Some(source), Some(row)) => {
+                    at.source = source;
+                    at.row = row;
+                }
+                _ => {
+                    self.latest_data.remove_ref(pk);
+                }
+            }
+        }
+        self.sources.remove(&old);
+        if let Some(id) = new {
+            self.sources.insert(id, picked);
+        }
+        replace_in_order(&mut self.source_order, old, new);
         Ok(())
     }
 

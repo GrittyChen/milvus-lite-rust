@@ -20,6 +20,7 @@ use crate::database_properties::{self, Properties};
 use crate::error::{EngineError, Result, py_repr};
 use crate::filter::ParsedFilter;
 use crate::index::IndexRequest;
+use crate::maintenance::{Reclaimed, Stop};
 use crate::schema::CollectionSchema;
 use crate::storage::fs_commit::{self, guarded_io};
 use crate::storage::rename_intent::{self, RenameIntent};
@@ -768,6 +769,8 @@ pub struct Db {
     /// HNSW 后台构建（0041 第 3 步）；关闭时与维护线程在同一位置停止。
     graphs: Arc<crate::graph_build::GraphBuilder>,
     namespace_waiters: AtomicUsize,
+    /// 与 `Gate::closed` 在同一把锁下置位；回收在准备途中不取闸门锁，靠它放弃（0056）。
+    closing: AtomicBool,
     shutdown_failed: AtomicBool,
     #[cfg(feature = "fault-injection")]
     partition_pause: Mutex<Option<PartitionPause>>,
@@ -797,6 +800,28 @@ impl Drop for InFlight<'_> {
         if gate.in_flight == 0 && gate.closed {
             self.db.idle.notify_all();
         }
+    }
+}
+
+/// [`Db::commit_prepared`] 的固定输入。
+struct CommitInput<'a> {
+    dir: &'a std::path::Path,
+    pins: &'a crate::storage::snapshot::PinnedFiles,
+    manifest: &'a crate::storage::manifest::Manifest,
+    /// 为假时保留全部删除记录与 delta 文件。
+    gc: bool,
+    phase: &'a std::cell::Cell<fs_commit::CommitPhase>,
+    cleanup: &'a std::cell::Cell<bool>,
+    #[cfg(feature = "fault-injection")]
+    fault: Option<crate::CompactionFault>,
+}
+
+/// 门闩不满足，回收检查延后：由之后解除门闩的前台操作补上。调用方持 flush 锁。
+fn owe_reclaim(collection: &Collection) {
+    if let Some(p) = collection.persistent() {
+        p.maintenance_status
+            .reclaim_owed
+            .store(true, Ordering::Release);
     }
 }
 
@@ -898,6 +923,7 @@ impl Db {
             write_gate: RwLock::new(false),
             maintenance: crate::maintenance::Maintenance::new(),
             graphs: crate::graph_build::GraphBuilder::new(),
+            closing: AtomicBool::new(false),
             namespace_waiters: AtomicUsize::new(0),
             shutdown_failed: AtomicBool::new(false),
             flush_budgets,
@@ -938,7 +964,12 @@ impl Db {
 
     /// 宽限结束后只封住公开入场；在途任务、维护和 LOCK 仍由最终 close 收尾。
     pub fn begin_shutdown(&self) {
-        self.gate.lock().closed = true;
+        self.seal(&mut self.gate.lock());
+    }
+
+    fn seal(&self, gate: &mut Gate) {
+        gate.closed = true;
+        self.closing.store(true, Ordering::Release);
     }
 
     pub fn shutdown_failed(&self) -> bool {
@@ -970,7 +1001,7 @@ impl Db {
     /// 关闭引擎：拒绝新任务，等在途任务全部结束（任务有界，不设超时），然后释放 LOCK。可重复调用。
     pub fn close(&self) {
         let mut gate = self.gate.lock();
-        gate.closed = true;
+        self.seal(&mut gate);
         if gate.cleanup_started {
             while gate.data_dir.is_some() {
                 self.idle.wait(&mut gate);
@@ -997,7 +1028,7 @@ impl Db {
     pub fn close_nowait(self: &Arc<Self>) {
         self.maintenance.abort.store(true, Ordering::Release);
         let mut gate = self.gate.lock();
-        gate.closed = true;
+        self.seal(&mut gate);
         if gate.cleanup_started {
             return;
         }
@@ -2502,6 +2533,39 @@ impl Db {
             .ok_or_else(|| storage("persistent state missing"))?
             .flush_lock();
         let _flush = lock.lock();
+        let result = self.flush_generations(handle, include_active, schedule);
+        // 各种错误返回也要经过：重新提交成功而后续步骤失败时，门闩同样已解除（0056）。
+        if schedule {
+            self.settle_owed_reclaim(handle);
+        }
+        result
+    }
+
+    /// 上次回收检查被门闩挡住、现在门闩已解除时补一次检查。调用方持 flush 锁、不持状态锁。
+    fn settle_owed_reclaim(&self, handle: &CollectionHandle) {
+        let owed = {
+            let collection = handle.read();
+            let Some(p) = collection.persistent() else {
+                return;
+            };
+            if !p.maintenance_status.reclaim_owed.load(Ordering::Acquire)
+                || !matches!(p.can_compact(), Ok(true))
+            {
+                return;
+            }
+            Arc::clone(&p.maintenance_status)
+        };
+        owed.reclaim_owed.store(false, Ordering::Release);
+        self.maintenance.mark_reclaim(handle);
+    }
+
+    /// 调用方持 flush 锁。
+    fn flush_generations(
+        &self,
+        handle: &CollectionHandle,
+        include_active: bool,
+        schedule: bool,
+    ) -> Result<()> {
         {
             let mut collection = handle.write();
             if collection.is_deleted() {
@@ -2616,6 +2680,20 @@ impl Db {
     fn maintenance_cancelled(&self) -> bool {
         self.maintenance.abort.load(Ordering::Acquire)
             || self.namespace_waiters.load(Ordering::Acquire) != 0
+    }
+
+    /// 准备途中的取消检查报 `Closed`，原因在这里区分。等待者要到拿到独占许可之后才减去计数，而维护全程持
+    /// 共享许可，所以没有关闭时一定是目录变更。
+    fn cancel_reason(&self) -> Stop {
+        if self.maintenance.abort.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
+            Stop::Closing
+        } else {
+            Stop::Namespace
+        }
+    }
+
+    fn reclaim_cancelled(&self) -> bool {
+        self.maintenance_cancelled() || self.closing.load(Ordering::Acquire)
     }
 
     /// 为已 load 的 collection 中尚无图的已提交段排队构建 HNSW 图（0041 第 3 步）。没有 HNSW 定义或未 load
@@ -2738,20 +2816,243 @@ impl Db {
         Ok(())
     }
 
-    pub(crate) fn compact_handle(&self, handle: &CollectionHandle) -> Result<usize> {
+    pub(crate) fn compact_handle(
+        &self,
+        handle: &CollectionHandle,
+    ) -> std::result::Result<usize, Stop> {
         let phase = std::cell::Cell::new(fs_commit::CommitPhase::BeforeReplace);
         let cleanup = std::cell::Cell::new(false);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.compact_transaction(handle, &phase, &cleanup)
         }))
         .unwrap_or_else(|payload| {
-            Err(storage(format!(
+            Err(Stop::Failed(storage(format!(
                 "compaction panicked ({:?}, cleanup={}): {}",
                 phase.get(),
                 cleanup.get(),
                 crate::error::panic_description(payload.as_ref())
-            )))
+            ))))
         })
+    }
+
+    /// 普通合并或一个文件的回收之后，粗看还有没有候选（失效行数是可回收行数的上界）；确切判定由回收轮做。
+    /// 门闩不满足时记下欠一次检查。关闭期间不再开始回收。
+    pub(crate) fn reclaim_probe(&self, handle: &CollectionHandle) -> Result<bool> {
+        if self.closing.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let policy = *self.maintenance.policy.lock();
+        let lock = handle
+            .read()
+            .persistent()
+            .ok_or_else(|| storage("persistent state missing"))?
+            .flush_lock();
+        let _flush = lock.lock();
+        let collection = handle.read();
+        if collection.is_deleted() {
+            return Ok(false);
+        }
+        let found = collection.reclaim_probe(policy)?;
+        if found.is_none() {
+            owe_reclaim(&collection);
+        }
+        Ok(found.unwrap_or(false))
+    }
+
+    /// 回收一个大量删除的文件（0056）。
+    pub(crate) fn reclaim_handle(
+        &self,
+        handle: &CollectionHandle,
+    ) -> std::result::Result<Reclaimed, Stop> {
+        let phase = std::cell::Cell::new(fs_commit::CommitPhase::BeforeReplace);
+        let cleanup = std::cell::Cell::new(false);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.reclaim_transaction(handle, &phase, &cleanup)
+        }))
+        .unwrap_or_else(|payload| {
+            Err(Stop::Failed(storage(format!(
+                "reclaim panicked ({:?}, cleanup={}): {}",
+                phase.get(),
+                cleanup.get(),
+                crate::error::panic_description(payload.as_ref())
+            ))))
+        })
+    }
+
+    fn reclaim_transaction(
+        &self,
+        handle: &CollectionHandle,
+        phase: &std::cell::Cell<fs_commit::CommitPhase>,
+        cleanup: &std::cell::Cell<bool>,
+    ) -> std::result::Result<Reclaimed, Stop> {
+        use crate::storage::{flush, reclaim};
+        let _task = {
+            let mut gate = self.gate.lock();
+            if gate.data_dir.is_none()
+                || gate.closed
+                || self.maintenance.abort.load(Ordering::Acquire)
+            {
+                return Err(Stop::Closing);
+            }
+            gate.in_flight += 1;
+            InFlight { db: self }
+        };
+        // 先取共享许可再检查取消：被目录变更取消的一轮重新排队后在这里等它做完，不会空转。
+        let blocked = self.write_gate.read();
+        if *blocked {
+            return Err(storage("database directory durability is unconfirmed").into());
+        }
+        if self.reclaim_cancelled() {
+            return Err(self.cancel_reason());
+        }
+        let lock = handle
+            .read()
+            .persistent()
+            .ok_or_else(|| storage("persistent state missing"))?
+            .flush_lock();
+        let (view, status) = {
+            let _flush = lock.lock();
+            let ready = self.prepare_maintenance_boundary(handle, false)?;
+            let collection = handle.read();
+            let view = if ready {
+                collection.reclaim_view()?
+            } else {
+                None
+            };
+            let Some(view) = view else {
+                owe_reclaim(&collection);
+                return Ok(Reclaimed::Nothing);
+            };
+            let status = collection
+                .persistent()
+                .map(|p| Arc::clone(&p.maintenance_status))
+                .ok_or_else(|| storage("persistent state missing"))?;
+            (view, status)
+        };
+        let pk_pos = view
+            .schema
+            .primary_position()
+            .ok_or_else(|| storage("reclaim schema has no primary key"))?;
+        let policy = *self.maintenance.policy.lock();
+        let cancelled = || self.reclaim_cancelled();
+        let mut held = std::time::Duration::ZERO;
+        let mut found = None;
+        for input in &view.inputs {
+            let dropped = reclaim::reclaimable(input, pk_pos, policy, cancelled, |rows| {
+                let collection = handle.read();
+                let start = std::time::Instant::now();
+                let deleted = collection.committed_deleted(rows);
+                held = held.max(start.elapsed());
+                deleted
+            })
+            .map_err(|error| self.cancelled_or(error))?;
+            let Some(dropped) = dropped else {
+                continue;
+            };
+            if !reclaim::name_covers(input) {
+                let key = (input.partition.clone(), input.relative.clone());
+                if status.reclaim_skipped.lock().insert(key) {
+                    eprintln!(
+                        "cannot reclaim deleted rows of {}/{}: filename does not cover its content",
+                        input.partition, input.relative
+                    );
+                }
+                continue;
+            }
+            found = Some((input.clone(), dropped));
+            break;
+        }
+        self.reclaim_diagnostic("selection", held);
+        let Some((input, dropped)) = found else {
+            return Ok(Reclaimed::Nothing);
+        };
+        // 删除记录的 GC 以文件名下界代替内容。存量目录里有文件的下界高于内容时，重写别的文件会抬高阈值，
+        // 使它已删除的行失去删除记录而复活，所以这时不动删除记录。准备期间新 flush 的文件由本实现命名，总是覆盖内容。
+        let gc = view.inputs.iter().all(reclaim::name_covers);
+        {
+            let _flush = lock.lock();
+            if !self.prepare_maintenance_boundary(handle, true)? {
+                owe_reclaim(&handle.read());
+                return Ok(Reclaimed::Nothing);
+            }
+        }
+        #[cfg(feature = "fault-injection")]
+        self.compaction_pause(crate::CompactionPausePoint::BeforePrepare)?;
+        #[cfg(feature = "fault-injection")]
+        let fault = self.arm_compaction_fault();
+        if view.sync_inherited {
+            flush::sync_inherited(&view.dir, &view.manifest).map_err(storage)?;
+        }
+        let (mut prepared, mapping) =
+            reclaim::prepare(&view.dir, &view.schema, input, &dropped, cancelled)
+                .map_err(|error| self.cancelled_or(error))?;
+        #[cfg(feature = "fault-injection")]
+        self.compaction_pause(crate::CompactionPausePoint::BeforeCommit)?;
+        if self.reclaim_cancelled() {
+            return Err(self.cancel_reason());
+        }
+        let _flush = lock.lock();
+        let ready = self.prepare_maintenance_boundary(handle, true)?;
+        let manifest = {
+            let collection = handle.read();
+            let p = collection
+                .persistent()
+                .ok_or_else(|| storage("persistent state missing"))?;
+            if !ready || !p.can_compact().map_err(storage)? {
+                owe_reclaim(&collection);
+                return Ok(Reclaimed::Nothing);
+            }
+            p.manifest.clone()
+        };
+        // flush 锁期间来源块与已提交删除不变，前台写入同时改存活位与主键引用，所以分批取锁仍逐批成立。
+        let mut held = std::time::Duration::ZERO;
+        let rows = mapping.target.len();
+        for start in (0..rows).step_by(reclaim::CHECK_ROWS) {
+            let collection = handle.read();
+            let begin = std::time::Instant::now();
+            collection.check_reclaim(
+                &prepared.inputs[0],
+                &mapping,
+                start..rows.min(start + reclaim::CHECK_ROWS),
+            )?;
+            held = held.max(begin.elapsed());
+        }
+        self.reclaim_diagnostic("recheck", held);
+        if self.reclaim_cancelled() {
+            return Err(self.cancel_reason());
+        }
+        let input_rows = self.commit_prepared(
+            handle,
+            CommitInput {
+                dir: &view.dir,
+                pins: &view.pins,
+                manifest: &manifest,
+                gc,
+                phase,
+                cleanup,
+                #[cfg(feature = "fault-injection")]
+                fault,
+            },
+            &mut prepared,
+            Some(&mapping),
+        )?;
+        Ok(Reclaimed::File { input_rows })
+    }
+
+    fn cancelled_or(&self, error: EngineError) -> Stop {
+        match error {
+            EngineError::Closed => self.cancel_reason(),
+            error => Stop::Failed(error),
+        }
+    }
+
+    fn reclaim_diagnostic(&self, stage: &str, held: std::time::Duration) {
+        if self.maintenance.diagnostics {
+            eprintln!(
+                "reclaim {stage}: max_read_lock_seconds={:.6}",
+                held.as_secs_f64()
+            );
+        }
     }
 
     fn compact_transaction(
@@ -2759,25 +3060,25 @@ impl Db {
         handle: &CollectionHandle,
         phase: &std::cell::Cell<fs_commit::CommitPhase>,
         cleanup: &std::cell::Cell<bool>,
-    ) -> Result<usize> {
+    ) -> std::result::Result<usize, Stop> {
         use crate::storage::{compaction, flush};
         if self.maintenance_cancelled() {
-            return Err(EngineError::Closed);
+            return Err(self.compact_cancel_reason());
         }
         let _task = {
             let mut gate = self.gate.lock();
             if gate.data_dir.is_none() || self.maintenance.abort.load(Ordering::Acquire) {
-                return Err(EngineError::Closed);
+                return Err(Stop::Closing);
             }
             gate.in_flight += 1;
             InFlight { db: self }
         };
         let blocked = self.write_gate.read();
         if *blocked {
-            return Err(storage("database directory durability is unconfirmed"));
+            return Err(storage("database directory durability is unconfirmed").into());
         }
         if self.maintenance_cancelled() {
-            return Err(EngineError::Closed);
+            return Err(self.compact_cancel_reason());
         }
         let lock = handle
             .read()
@@ -2814,8 +3115,76 @@ impl Db {
         #[cfg(feature = "fault-injection")]
         self.compaction_pause(crate::CompactionPausePoint::BeforePrepare)?;
         #[cfg(feature = "fault-injection")]
-        let fault = self.maintenance.fault.lock().take();
+        let fault = self.arm_compaction_fault();
+        let deletes = handle.read().compaction_deletes(&inputs)?;
+        if view.sync_inherited {
+            flush::sync_inherited(&view.dir, &view.manifest).map_err(storage)?;
+        }
+        let mut prepared = compaction::prepare(&view.dir, &view.schema, inputs, &deletes, || {
+            self.maintenance_cancelled()
+        })
+        .map_err(|error| match error {
+            EngineError::Closed => self.compact_cancel_reason(),
+            error => Stop::Failed(error),
+        })?;
         #[cfg(feature = "fault-injection")]
+        self.compaction_pause(crate::CompactionPausePoint::BeforeCommit)?;
+        if self.maintenance_cancelled() {
+            return Err(self.compact_cancel_reason());
+        }
+        let _flush = lock.lock();
+        if !self.prepare_maintenance_boundary(handle, true)? {
+            return Err(storage("compaction deferred until foreground flush retry").into());
+        }
+        let manifest = {
+            let collection = handle.read();
+            if collection.is_deleted() {
+                return Err(Stop::Deleted);
+            }
+            let p = collection
+                .persistent()
+                .ok_or_else(|| storage("persistent state missing"))?;
+            if !p.can_compact().map_err(storage)? {
+                return Err(storage("compaction state changed before commit").into());
+            }
+            collection.validate_compaction(&prepared)?;
+            p.compaction_sources(prepared.outputs.len())
+                .map_err(storage)?;
+            p.manifest.clone()
+        };
+        if self.maintenance_cancelled() {
+            return Err(self.compact_cancel_reason());
+        }
+        self.commit_prepared(
+            handle,
+            CommitInput {
+                dir: &view.dir,
+                pins: &view.pins,
+                manifest: &manifest,
+                gc: true,
+                phase,
+                cleanup,
+                #[cfg(feature = "fault-injection")]
+                fault,
+            },
+            &mut prepared,
+            None,
+        )
+        .map_err(Stop::Failed)
+    }
+
+    /// 普通合并沿用原有语义：关闭期间照常做完，只有 `abort` 才算关闭。
+    fn compact_cancel_reason(&self) -> Stop {
+        if self.maintenance.abort.load(Ordering::Acquire) {
+            Stop::Closing
+        } else {
+            Stop::Namespace
+        }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn arm_compaction_fault(&self) -> Option<crate::CompactionFault> {
+        let fault = self.maintenance.fault.lock().take();
         match fault {
             Some(crate::CompactionFault::PreparePanic) => {
                 panic!("injected compaction preparation panic")
@@ -2837,46 +3206,46 @@ impl Db {
             }
             _ => {}
         }
-        let deletes = handle.read().compaction_deletes(&inputs)?;
-        if view.sync_inherited {
-            flush::sync_inherited(&view.dir, &view.manifest).map_err(storage)?;
-        }
-        let mut prepared = compaction::prepare(&view.dir, &view.schema, inputs, &deletes, || {
-            self.maintenance_cancelled()
-        })?;
+        fault
+    }
+
+    /// 提交已准备好的输出：改名、替换 manifest、在状态写锁内发布、清理旧文件。调用方持共享许可与 flush 锁，
+    /// 已完成提交前的检查。`reclaim` 给出映射时是单个文件的原位回收（0056），否则是普通合并（0010）。
+    fn commit_prepared(
+        &self,
+        handle: &CollectionHandle,
+        input: CommitInput<'_>,
+        prepared: &mut crate::storage::compaction::Prepared,
+        reclaim: Option<&crate::storage::reclaim::Mapping>,
+    ) -> Result<usize> {
+        use crate::storage::compaction;
+        let CommitInput {
+            dir,
+            pins,
+            manifest,
+            gc,
+            phase,
+            cleanup,
+            ..
+        } = input;
         #[cfg(feature = "fault-injection")]
-        self.compaction_pause(crate::CompactionPausePoint::BeforeCommit)?;
-        if self.maintenance_cancelled() {
-            return Err(EngineError::Closed);
-        }
-        let _flush = lock.lock();
-        if !self.prepare_maintenance_boundary(handle, true)? {
-            return Err(storage("compaction deferred until foreground flush retry"));
-        }
-        let manifest = {
-            let collection = handle.read();
-            if collection.is_deleted() {
-                return Err(EngineError::Closed);
-            }
-            let p = collection
-                .persistent()
-                .ok_or_else(|| storage("persistent state missing"))?;
-            if !p.can_compact().map_err(storage)? {
-                return Err(storage("compaction state changed before commit"));
-            }
-            collection.validate_compaction(&prepared)?;
-            p.compaction_sources(prepared.outputs.len())
-                .map_err(storage)?;
-            p.manifest.clone()
-        };
-        if self.maintenance_cancelled() {
-            return Err(EngineError::Closed);
-        }
+        let fault = input.fault;
         let submission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            compaction::promote(&view.dir, &mut prepared, &view.pins)?;
+            compaction::promote(dir, prepared, pins)?;
             let (candidate, threshold, obsolete) =
-                compaction::candidate(&manifest, &prepared, &view.pins)?;
-            let durability_error = match fs_commit::commit_manifest(&view.dir, &candidate) {
+                compaction::candidate(manifest, prepared, pins, gc)?;
+            // 写锁外能做的在替换 manifest 之前做完：替换之后只剩发布，这里失败仍是提交前失败。
+            // 已提交删除只在 flush 锁内变化，所以「有没有低于阈值的删除记录」到发布时仍成立。
+            let staged = reclaim.map(|mapping| {
+                let stale = handle
+                    .read()
+                    .has_deletes_below(threshold)
+                    .then_some(threshold);
+                let placeholder = prepared.inputs[0].source;
+                let pieces = crate::collection::reclaim_pieces(prepared, placeholder);
+                (mapping, pieces, stale)
+            });
+            let durability_error = match fs_commit::commit_manifest(dir, &candidate) {
                 Ok(_) => {
                     phase.set(fs_commit::CommitPhase::AfterReplace);
                     None
@@ -2887,7 +3256,7 @@ impl Db {
                 }
                 Err(error) => return Err(storage(error)),
             };
-            Ok((candidate, threshold, obsolete, durability_error))
+            Ok((candidate, threshold, obsolete, durability_error, staged))
         }))
         .unwrap_or_else(|payload| {
             Err(storage(format!(
@@ -2910,7 +3279,7 @@ impl Db {
                         .map(|name| PathBuf::from(&prepared.partition).join(name))
                 }));
         }
-        let (candidate, threshold, obsolete, durability_error) = submission?;
+        let (candidate, threshold, obsolete, durability_error, staged) = submission?;
         #[cfg(feature = "fault-injection")]
         if let Err(error) = self.compaction_pause(crate::CompactionPausePoint::AfterReplace) {
             if let Some(p) = handle.write().persistent_mut() {
@@ -2928,12 +3297,19 @@ impl Db {
             if matches!(fault, Some(crate::CompactionFault::PublishPanic)) {
                 panic!("injected compaction publication panic");
             }
-            c.publish_compaction(
-                &mut prepared,
-                candidate,
-                threshold,
-                durability_error.clone(),
-            )
+            match staged {
+                Some((mapping, pieces, gc)) => c.publish_reclaim(
+                    prepared,
+                    mapping,
+                    pieces,
+                    candidate,
+                    gc,
+                    durability_error.clone(),
+                ),
+                None => {
+                    c.publish_compaction(prepared, candidate, threshold, durability_error.clone())
+                }
+            }
         });
         if let Err(error) = publication {
             if let Some(p) = collection.persistent_mut() {
@@ -2949,10 +3325,6 @@ impl Db {
         let held = acquired.map(|start| start.elapsed());
         drop(collection);
         let input_rows = prepared.input_rows;
-        // 同步释放 prepared 与 view（两者均持有旧输入段的 Arc<ChunkData>），让维护轮次末尾的
-        // allocator::release_free_memory() 立即回收旧段内存（0052 支柱 1.2）。
-        drop(prepared);
-        drop(view);
         if let (Some(requested), Some(acquired), Some(held)) = (requested, acquired, held) {
             eprintln!(
                 "compaction publication: input_rows={} wait_seconds={:.6} lock_seconds={:.6}",
@@ -3087,6 +3459,29 @@ impl Db {
             .maintenance_status
             .clone();
         status.wait(timeout)
+    }
+
+    /// 等到该集合的维护与回收都做完（队列中没有它，也不在执行），返回累计统计。
+    #[cfg(feature = "fault-injection")]
+    pub fn wait_for_reclaim(
+        &self,
+        database: &str,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<crate::MaintenanceReport> {
+        let handle = self.collection(database, name)?;
+        self.maintenance.wait_idle(&handle, timeout)?;
+        let status = handle
+            .read()
+            .persistent()
+            .map(|p| Arc::clone(&p.maintenance_status))
+            .ok_or_else(|| storage("persistent state missing"))?;
+        Ok(status.report())
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn set_reclaim_policy(&self, percent: usize, min_rows: usize) {
+        *self.maintenance.policy.lock() = crate::storage::reclaim::Policy { percent, min_rows };
     }
 
     #[cfg(feature = "fault-injection")]
@@ -3410,9 +3805,27 @@ impl Db {
             .ok_or_else(|| storage("persistent state missing"))?
             .flush_lock();
         let _flush = lock.lock();
-        self.check_partition_index_intent(&handle)?;
-        if truncate_cleanup_pending(&handle) {
-            self.cleanup_truncated(&handle, &mut blocked)?;
+        let replaced = std::cell::Cell::new(false);
+        let result = self.truncate_handle(&key, &handle, &mut blocked, &replaced);
+        if result.is_err() && !replaced.get() {
+            // 数据仍在，而内部的 flush 可能已解除门闩或提交了新的删除，这条路径又不排维护（0056）。
+            // 状态锁已随内层返回放开：入队要读集合状态，持写锁时会自死锁。
+            self.maintenance.mark_reclaim(&handle);
+        }
+        result
+    }
+
+    /// 清空的第 1–7 步，调用方持独占许可、名字锁与 flush 锁；`replaced` 在 manifest 替换后置真。
+    fn truncate_handle(
+        &self,
+        key: &CollectionKey,
+        handle: &CollectionHandle,
+        blocked: &mut bool,
+        replaced: &std::cell::Cell<bool>,
+    ) -> Result<()> {
+        self.check_partition_index_intent(handle)?;
+        if truncate_cleanup_pending(handle) {
+            self.cleanup_truncated(handle, blocked)?;
         }
 
         let mut collection = handle.write();
@@ -3436,7 +3849,7 @@ impl Db {
         let (intent, candidate) = TruncateIntent::prepare(&dir, old_manifest)
             .map_err(|reason| storage(format!("cannot prepare truncation: {reason}")))?;
         // 第 3 步
-        let staging_wal = self.move_truncated_wal(&mut collection, &dir, &mut blocked)?;
+        let staging_wal = self.move_truncated_wal(&mut collection, &dir, blocked)?;
         // 第 4 步：替换之前的任何失败都使集合保持操作前状态；已迁移的 WAL 全是已提交行，尽力删除。
         let abandon = |reason: String, intent_written: bool| {
             let mut reason = reason;
@@ -3475,7 +3888,7 @@ impl Db {
             }
         }
         // 第 5 步：manifest 替换是提交点。
-        let replaced = guarded_io(|| truncate_fault(TruncateStep::Manifest))
+        let outcome = guarded_io(|| truncate_fault(TruncateStep::Manifest))
             .map_err(|error| error.to_string())
             .and_then(|()| {
                 let mut prepared =
@@ -3493,7 +3906,8 @@ impl Db {
                     Err(error) => Err(error.to_string()),
                 }
             });
-        let durability = replaced.map_err(|reason| abandon(reason, true))?;
+        let durability = outcome.map_err(|reason| abandon(reason, true))?;
+        replaced.set(true);
         let rebuilt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
             truncate_fault(TruncateStep::Rebuild).map_err(storage)?;
             // 此时 `schema.json` 仍是清空开始时的磁盘内容，同一进程内的属性顺序因此与 3.x 相同。
@@ -3515,7 +3929,7 @@ impl Db {
                 if let Some(p) = collection.persistent_mut() {
                     p.poison();
                 }
-                self.collections.write().remove(&key);
+                self.collections.write().remove(key);
                 discard_truncated_wal(staging_wal.as_deref());
                 return Err(storage(format!(
                     "collection was truncated, but its read view cannot be rebuilt: {error}"
@@ -3547,7 +3961,7 @@ impl Db {
             ))
         })?;
         // 第 6、7 步
-        self.cleanup_truncated(&handle, &mut blocked)
+        self.cleanup_truncated(handle, blocked)
     }
 
     /// 清空第 2 步：调用方持 flush 锁与状态写锁。与 `flush_handle` 相同地重新提交、冻结并逐代提交，只是磁盘阶段
@@ -6548,6 +6962,84 @@ mod tests {
         }
     }
 
+    /// 提交前重验独立于选取：映射去掉仍可见的行、没有更大序号的已提交删除的行，或输入块已被换掉时都拒绝，
+    /// 这时 manifest 还没有替换。
+    #[test]
+    fn the_recheck_rejects_rows_without_a_newer_committed_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let db = test_db(root.path());
+        db.create_collection("", "c", basic_schema()).unwrap();
+        let batch = |ids: Vec<i64>| InsertBatch {
+            num_rows: ids.len(),
+            columns: vec![
+                (
+                    "v".into(),
+                    InputValues::FloatVector {
+                        dim: 2,
+                        values: vec![1.0; ids.len() * 2],
+                    },
+                ),
+                ("id".into(), InputValues::Int(ids)),
+            ],
+        };
+        db.insert("", "c", batch((0..6).collect())).unwrap();
+        db.flush_collection("", "c").unwrap();
+        db.delete("", "c", &[Pk::Int64(0), Pk::Int64(1)]).unwrap();
+        db.flush_collection("", "c").unwrap();
+        // 行 2 只被 upsert 覆盖，行 3 只有未提交的删除：都不可回收。
+        db.insert("", "c", batch(vec![2])).unwrap();
+        db.delete("", "c", &[Pk::Int64(3)]).unwrap();
+        let handle = db.collection("", "c").unwrap();
+        let view = handle.read().reclaim_view().unwrap().unwrap();
+        let input = view.inputs[0].clone();
+        let check = |gone: &[usize]| {
+            let dropped: Vec<bool> = (0..6).map(|row| gone.contains(&row)).collect();
+            let (prepared, mapping) = crate::storage::reclaim::prepare(
+                &view.dir,
+                &view.schema,
+                input.clone(),
+                &dropped,
+                || false,
+            )
+            .unwrap();
+            handle
+                .read()
+                .check_reclaim(&prepared.inputs[0], &mapping, 0..6)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(check(&[0, 1]), Ok(()));
+        assert_eq!(check(&[0]), Ok(()));
+        for row in [2, 3, 4] {
+            assert!(
+                check(&[0, row]).unwrap_err().contains("committed delete"),
+                "row {row}"
+            );
+        }
+        // 同一来源号下的块已不是准备时的那些：块数不同，或块数与行数相同但不是同一份数据。
+        db.create_collection("", "d", basic_schema()).unwrap();
+        db.insert("", "d", batch((0..6).collect())).unwrap();
+        db.flush_collection("", "d").unwrap();
+        let other = db.collection("", "d").unwrap();
+        let other = other.read().reclaim_view().unwrap().unwrap();
+        let (_, mapping) = crate::storage::reclaim::prepare(
+            &view.dir,
+            &view.schema,
+            input.clone(),
+            &[true, true, false, false, false, false],
+            || false,
+        )
+        .unwrap();
+        for chunks in [Vec::new(), other.inputs[0].chunks.clone()] {
+            let replaced = crate::storage::compaction::Input {
+                chunks,
+                ..input.clone()
+            };
+            let error = handle.read().check_reclaim(&replaced, &mapping, 0..6);
+            assert!(error.unwrap_err().to_string().contains("blocks changed"));
+        }
+        db.close();
+    }
+
     /// 0041 第 3 步：HNSW 图的后台构建、落盘、重开读入、损坏重建与清理。
     mod graphs {
         use super::*;
@@ -6560,6 +7052,10 @@ mod tests {
         const BUILD_WAIT: Duration = Duration::from_secs(600);
 
         fn hnsw_collection(db: &Db) -> CollectionHandle {
+            hnsw_rows(db, ROWS)
+        }
+
+        fn hnsw_rows(db: &Db, rows: usize) -> CollectionHandle {
             db.create_collection("", "c", basic_schema()).unwrap();
             db.create_index(
                 "",
@@ -6572,15 +7068,15 @@ mod tests {
                 },
             )
             .unwrap();
-            let ids: Vec<i64> = (0..ROWS as i64).collect();
-            let values: Vec<f32> = (0..ROWS)
+            let ids: Vec<i64> = (0..rows as i64).collect();
+            let values: Vec<f32> = (0..rows)
                 .flat_map(|i| [(i as f32 * 0.37) % 7.0, (i as f32 * 1.13) % 5.0])
                 .collect();
             db.insert(
                 "",
                 "c",
                 InsertBatch {
-                    num_rows: ROWS,
+                    num_rows: rows,
                     columns: vec![
                         ("id".into(), InputValues::Int(ids)),
                         ("v".into(), InputValues::FloatVector { dim: 2, values }),
@@ -6760,6 +7256,29 @@ mod tests {
                 inode,
                 "w was rebuilt"
             );
+            db.close();
+        }
+
+        /// 回收重写出的文件自动排队建图，旧文件的图文件随旧文件删除；过滤与检索走新图。
+        #[cfg(feature = "fault-injection")]
+        #[test]
+        fn a_reclaimed_file_gets_its_own_graph_and_the_old_graph_file_is_removed() {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let handle = hnsw_rows(&db, ROWS + ROWS / 2);
+            let old = graph_file(root.path());
+            db.set_reclaim_policy(30, ROWS / 2);
+            let pks: Vec<_> = (0..ROWS as i64 / 2).map(Pk::Int64).collect();
+            db.delete("", "c", &pks).unwrap();
+            db.flush_collection("", "c").unwrap();
+            let report = db.wait_for_reclaim("", "c", BUILD_WAIT).unwrap();
+            assert_eq!(report.reclaimed, 1);
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert_eq!(handle.read().graph_count(), 1);
+            let new = graph_file(root.path());
+            assert_ne!(new, old);
+            assert!(!old.exists());
+            assert_eq!(handle.read().count(), ROWS);
             db.close();
         }
 
