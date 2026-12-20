@@ -10,6 +10,7 @@ import copy
 import ipaddress
 import math
 import os
+import queue
 import shutil
 import signal
 import struct
@@ -57,28 +58,35 @@ def run_server(data_dir, host="0.0.0.0", port=19530, max_workers=10):
     if hasattr(signal, "SIGBREAK"):
         signals.append(signal.SIGBREAK)
     previous = {}
-    stopped = threading.Event()
+    # handler 在主线程上执行，可能打断主线程自己的等待。threading.Event 的 set 与 wait 共用一把不可重入的
+    # 锁，信号落在 wait 持锁的瞬间就会永久死锁；SimpleQueue.put 可重入，是标准库为这种场景提供的。
+    stop_requests = queue.SimpleQueue()
+    stopped = False
     server = None
     primary_error = None
 
-    def request_stop(_signum, _frame):
-        stopped.set()
+    def request_stop(signum, _frame):
+        stop_requests.put(signum)
 
     try:
         for item in signals:
             previous[item] = signal.signal(item, request_stop)
         server = NativeServer.start(data_dir, host, port, __version__, max_workers)
-        if not stopped.is_set():
+        if stop_requests.empty():
             print(f"MilvusLite gRPC server listening on {server.bound_address} (data_dir={data_dir!r})", flush=True)
-        while not stopped.wait(0.2):
-            pass
+        while not stopped:
+            try:
+                stop_requests.get(timeout=0.2)
+                stopped = True
+            except queue.Empty:
+                pass
     except BaseException as error:
         primary_error = error
         raise
     finally:
         try:
             if server is not None:
-                if stopped.is_set():
+                if stopped:
                     print("\nShutting down...", flush=True)
                 # 原生 stop 不运行 Python handler；后续 OS 信号采用默认动作，不重入收尾。
                 for item in previous:

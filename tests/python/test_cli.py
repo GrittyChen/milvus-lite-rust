@@ -86,16 +86,14 @@ def test_real_server_branch_rejects_non_main_thread_before_resources(tmp_path):
 def test_cleanup_preserves_errors_signal_order_and_startup_cancellation(monkeypatch, capsys, primary, close_failure, start_stopped):
     events = []
     states = {}
-    class Event:
-        def set(self):
-            pass
-        def is_set(self):
-            return start_stopped
-        def wait(self, timeout):
+    class Requests(queue.SimpleQueue):
+        def get(self, timeout):
             events.append(("wait", timeout))
             if primary:
                 raise RuntimeError("primary failure")
-            return True
+            if not start_stopped:
+                states[signal.SIGTERM](signal.SIGTERM, None)
+            return super().get(timeout=timeout)
     def signals(item, handler):
         old = states.get(item, signal.SIG_DFL)
         states[item] = handler
@@ -105,13 +103,15 @@ def test_cleanup_preserves_errors_signal_order_and_startup_cancellation(monkeypa
         @staticmethod
         def start(*args):
             events.append(("start", args))
+            if start_stopped:
+                states[signal.SIGTERM](signal.SIGTERM, None)
             return Native()
         def stop(self, grace):
             events.append(("stop", grace))
             assert all(value == signal.SIG_DFL for value in states.values())
             if close_failure:
                 raise RuntimeError("close failure")
-    monkeypatch.setattr(cmdline.threading, "Event", Event)
+    monkeypatch.setattr(cmdline.queue, "SimpleQueue", Requests)
     monkeypatch.setattr(cmdline.signal, "signal", signals)
     monkeypatch.setitem(sys.modules, "milvus_lite._native", SimpleNamespace(NativeServer=Native))
     code = cmdline.main(["server", "--data-dir", "d", "--host", "[::1]", "--port", "0", "--max-workers", "3"])
@@ -123,10 +123,44 @@ def test_cleanup_preserves_errors_signal_order_and_startup_cancellation(monkeypa
     assert events[-1] == ("stop", 5.0)
     assert all(value == signal.SIG_DFL for value in states.values())
     assert ("listening" in output.out) == (not start_stopped)
+    assert output.out.count("Shutting down...") == int(not primary)
     if primary:
         assert "primary failure" in output.err and "shutdown also failed: close failure" in output.err
     elif close_failure:
         assert "server failed: close failure" in output.err
+
+
+SIGNAL_WHILE_WAITING = """
+import signal, sys, threading, types
+class Native:
+    bound_address = "127.0.0.1:1"
+    @staticmethod
+    def start(*args):
+        threading.Timer(1, lambda: fired or signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)).start()
+        armed.append(True)
+        return Native()
+    def stop(self, grace):
+        pass
+from milvus_lite import cmdline
+sys.modules["milvus_lite._native"] = types.SimpleNamespace(NativeServer=Native)
+armed, fired = [], []
+def trace(frame, event, arg):
+    # 等待停止的主线程恰好持有 threading 内部的锁时收到信号；不经过 threading 等待的实现由上面的定时器发信号。
+    lock = getattr(getattr(frame.f_locals.get("self"), "_cond", None), "_lock", None)
+    if armed and not fired and frame.f_code.co_filename == threading.__file__ and lock is not None and lock.locked():
+        fired.append(True)
+        signal.raise_signal(signal.SIGTERM)
+    return trace
+sys.settrace(trace)
+sys.exit(cmdline.main(["server", "--data-dir", "d"]))
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pthread_kill")
+def test_signal_during_the_wait_never_deadlocks():
+    done = subprocess.run([sys.executable, "-c", SIGNAL_WHILE_WAITING], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.count("Shutting down...") == 1
 
 
 class Process:

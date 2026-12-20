@@ -106,7 +106,7 @@ worker=1 的测试放在 grpc crate 的 Rust 层，用 cfg(test) 的受控 RPC �
 
 ### 5. 信号与正常退出
 
-推荐 POSIX 的第一次 SIGINT 或 SIGTERM 请求正常停服。主线程 handler 仅设置停止标志；不调用 stop、操作引擎或抛异常。Windows 若有 SIGBREAK，也接管为正常停止请求，供新进程组的 CTRL_BREAK_EVENT 使用，必须在 Windows 真机/CI 验证。
+推荐 POSIX 的第一次 SIGINT 或 SIGTERM 请求正常停服。主线程 handler 仅提交停止请求；不调用 stop、操作引擎或抛异常。请求经 `queue.SimpleQueue` 提交（2026-12-20 修正）：handler 与等待都在主线程上，原来的 `threading.Event` 两侧共用一把不可重入的锁，信号落在等待持锁的瞬间时主线程永久死锁，进程收到 SIGTERM 后不退出；`SimpleQueue.put` 可重入。长时随机验证中约 7600 次 SIGTERM 停服出现过一次，由 `test_signal_during_the_wait_never_deadlocks` 确定性覆盖。Windows 若有 SIGBREAK，也接管为正常停止请求，供新进程组的 CTRL_BREAK_EVENT 使用，必须在 Windows 真机/CI 验证。
 
 停止输出固定为参照原文 `\nShutting down...`，只输出一次并 flush；SIGTERM 和 SIGBREAK 的这条输出属于新增行为。调用 NativeServer.stop(5.0)：五秒仅是 RPC 宽限，随后等待已有引擎任务、最终 flush 和维护排空，再同步 WAL、释放 LOCK。
 

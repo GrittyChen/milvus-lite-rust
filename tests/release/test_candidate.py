@@ -77,7 +77,7 @@ def test_matrix_shape():
     assert set(scorecard.MATRIX) == {*scorecard.PLATFORMS, "sdist"}
     for platform in scorecard.PLATFORMS:
         stages_ = scorecard.MATRIX[platform]
-        assert stages_["python-3.15-2.6.19"] == {"collected": 784, "executed": 784, "group": 0}
+        assert stages_["python-3.15-2.6.19"] == {"collected": 785, "executed": 785, "group": 0}
         assert stages_["dump-3.10-2.6.19"] == {"collected": 29, "executed": 29, "group": 0}
         assert "dump-3.15-3.0.5" not in stages_
         assert ("pid1" in stages_) == platform.startswith("linux-")
