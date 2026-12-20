@@ -22,8 +22,8 @@ def test_release_list_rule_excludes_pilots():
 
 
 @pytest.mark.parametrize("tags, message", [
-    ([f"v{v}" for v in sc.VERSIONS[:-1]], "missing \\['1.4.0'\\]"),
-    ([f"v{v}" for v in sc.VERSIONS] + ["v1.4.1"], "extra \\['1.4.1'\\]"),
+    ([f"v{v}" for v in sc.VERSIONS[:-1]], "missing \\['1.5.0'\\]"),
+    ([f"v{v}" for v in sc.VERSIONS] + ["v1.5.1"], "extra \\['1.5.1'\\]"),
 ])
 def test_release_list_mismatch_fails(tags, message):
     with pytest.raises(SystemExit, match=message):
