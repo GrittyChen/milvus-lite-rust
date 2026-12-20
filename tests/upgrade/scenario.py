@@ -28,6 +28,9 @@ GRAPH_EF = 12                   # 800 × 12 = 9600 < 12000：图路径（graph_p
 HNSW_ROWS = 12000
 BIG_ROWS = 70000                # 大于 Parquet 行组上限 65536
 BIG_LIMIT = 400000              # 0.5.0rc1 之前等合并出大文件时最多写入的行数
+MASS_ROWS = 30000               # 一次请求写入，各版本都形成一个数据文件（早于 0.5.0rc1 的自动 flush 整批写出）
+MASS_KEEP = 5                   # 每 5 行留 1 行：删除 24000 行，越过回收的比例与行数下限（0056）
+RECLAIMS = "1.5.0"             # 自此版本起后台回收大量删除的文件（0056）
 ROWS_PER_ROUND = 5
 # compacted：第 4 次 flush 后后台合并，关闭时不等待；写 6 轮后再等到合并确实发生才关闭；
 # flushed 不超过 3 次（第 4 次即触发合并）；wal：前两轮 flush，最后一轮留在 WAL
@@ -66,7 +69,7 @@ class Spec:
     db = "default"
     pk = "id"
     autoid = False
-    kind = "rounds"          # rounds | big | hnsw
+    kind = "rounds"          # rounds | big | mass | hnsw
     intro = "0.1.0rc1"
     upsert = True
 
@@ -381,6 +384,7 @@ COLLECTIONS = [
          r_vec),
     Spec("json_edge", "0.1.0rc1", s_json, flat("v"), r_json_edge),
     Spec("big", "0.1.0rc1", s_part, flat("v"), lambda i, var, rnd: {"v": vec(rnd, 4)}, kind="big"),
+    Spec("mass", "0.1.0rc1", s_part, flat("v"), lambda i, var, rnd: {"v": vec(rnd, 4)}, kind="mass"),
     Spec("idx_ivf", "0.1.0rc3", s_index_ivf, i_index_ivf, lambda i, var, rnd: {"v": vec(rnd, 4), "s": f"s{i % 3}",
                                                                                 "n": i * 5 + var}),
     Spec("idx_hnsw_small", "0.1.0rc3", s_vec(), i_hnsw_small, r_vec),
@@ -419,8 +423,10 @@ def specs_for(version):
 
 def kind_for(spec, version, state):
     """该集合在该状态目录中的写入方式；None 表示不放在这个目录。"""
-    if spec.kind == "hnsw":
-        return "hnsw" if state == "flushed" else None
+    if spec.kind == "mass" and at_least(version, RECLAIMS):
+        return None
+    if spec.kind in ("hnsw", "mass"):
+        return spec.kind if state == "flushed" else None
     if spec.kind == "big":
         early = not at_least(version, AUTO_FLUSH_ROWS_UNTIL)
         return "big" if state == ("compacted" if early else "flushed") else None
@@ -561,6 +567,16 @@ def write_big(c, spec, version, model, db_path, plan):
     plan["rows_written"] = len(model)
 
 
+def write_mass(c, spec, model):
+    """一个数据文件，随后删除其中大部分行并提交删除；旧版本不回收，留给新版本。"""
+    rows = [spec.row(i) for i in range(MASS_ROWS)]
+    c.insert(spec.name, rows)
+    c.flush(spec.name)
+    c.delete(spec.name, ids=[r["id"] for r in rows if r["id"] % MASS_KEEP])
+    c.flush(spec.name)
+    model.update((r["id"], spec.expect(r)) for r in rows if r["id"] % MASS_KEEP == 0)
+
+
 def write_hnsw(c, spec, version, model, db_path, plan):
     c.load_collection(spec.name)
     for start in range(0, HNSW_ROWS, 4000):
@@ -620,6 +636,8 @@ def write(args):
             c.drop_partition(spec.name, "p_drop")
         if kind == "big":
             write_big(c, spec, version, model, path, plan)
+        elif kind == "mass":
+            write_mass(c, spec, model)
         elif kind == "hnsw":
             write_hnsw(c, spec, version, model, path, plan)
         else:
@@ -782,6 +800,10 @@ def read(args):
             if at_least(caps_version, CAPS["list_partitions"]):
                 entry["partitions"] = sorted(c.list_partitions(name))
             c.load_collection(name)
+            if args.reclaimed and key == "default/mass":
+                # 回收在打开后由后台执行：等旧文件被替换，再读回收后的内容
+                wait_for(lambda: max(data_file_rows(path, SPECS[("default", "mass")]).values()) < MASS_ROWS,
+                         f"{name} reclaim")
             count = c.query(name, filter="", output_fields=["count(*)"])[0]["count(*)"]
             rows = sorted(fetch_rows(c, name, pk, count), key=lambda r: (str(type(r[pk])), r[pk]))
             if len(rows) != count:
@@ -850,6 +872,7 @@ def main(argv=None):
     r = sub.add_parser("read")
     r.add_argument("--caps", required=True)
     r.add_argument("--graph", choices=("none", "expect-flat", "wait-graph"), default="none")
+    r.add_argument("--reclaimed", action="store_true")
     k = sub.add_parser("continue")
     k.add_argument("--version", required=True, choices=VERSIONS)
     k.add_argument("--present", nargs="*", default=[])

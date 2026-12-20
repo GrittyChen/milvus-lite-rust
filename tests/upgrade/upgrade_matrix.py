@@ -265,6 +265,13 @@ def check_state(cell, db_path, expected):
             if max(rows.values(), default=0) <= 65536:
                 cell.fail(key, f"big: no data file above 65536 rows, files {rows}")
             continue
+        if kind == "mass":
+            rows = sc.data_file_rows(db_path, sc.SPECS[("default", "mass")])
+            deltas = sum(len(v["delta_files"]) for v in manifest["partitions"].values())
+            if list(rows.values()) != [sc.MASS_ROWS] or not deltas:
+                cell.fail(key, f"mass: expected one data file of {sc.MASS_ROWS} rows with committed deletes, "
+                               f"files {rows}, {deltas} delta files")
+            continue
         if kind == "hnsw":
             if total != 1 or info["count"] != sc.HNSW_ROWS:
                 cell.fail(key, f"hnsw: expected one data file of {sc.HNSW_ROWS} rows, manifest has {files}, "
@@ -390,6 +397,29 @@ def compare_reads(cell, a, b, with_graph):
         cell.fail(key, f"new version read differs at {path}")
 
 
+def check_reclaimed(cell, b, baseline, size_before, size_after):
+    """大量删除的文件由新版本回收后，内容与回收前的读取逐项相同，数据文件确实变小。"""
+    key = "default/mass"
+    if key not in b["collections"]:
+        return
+    cell.notes["reclaim_bytes"] = {"before": size_before, "after": size_after}
+    if not 0 < size_after < size_before / 2:
+        cell.fail(key, f"reclaim left {size_after} of {size_before} data file bytes")
+    left, right = (r["collections"].get(key, {}) for r in (b, baseline))
+    for field in ("count", "rows", "search", "indexes"):
+        for path in diff_paths(left.get(field), right.get(field)):
+            cell.fail(key, f"read after reclaim differs at {field}{path}")
+
+
+def data_bytes(db_path, key):
+    """manifest 引用的数据文件的总字节数；集合不在该目录中时为 0。"""
+    root = collection_dir(db_path, key)
+    if not (root / "manifest.json").exists():
+        return 0
+    parts = json.loads((root / "manifest.json").read_text())["partitions"]
+    return sum((root / "partitions" / p / f).stat().st_size for p, v in parts.items() for f in v["data_files"])
+
+
 def graph_files(db_path, key):
     root = collection_dir(db_path, key)
     return {p.relative_to(root).as_posix(): sha256(p) for p in sorted(root.glob("partitions/*/indexes/*.hnsw.mlrs"))}
@@ -502,6 +532,7 @@ def run_cell(env, cell, new_version, graph_state):
     expected = json.loads((d / "e.json").read_text())
     check_state(cell, orig, expected)
     has_hnsw = "default/hnsw" in expected["collections"]
+    mass_bytes = data_bytes(orig, "default/mass")
     shutil.copytree(orig, d / "self.db", symlinks=True)
     need_ref = has_hnsw and not sc.at_least(version, sc.GRAPH_VERSION)
     if need_ref:
@@ -552,9 +583,11 @@ def run_cell(env, cell, new_version, graph_state):
         elif not same:
             cell.notes["graph"] = "graph build differs from the reference; graph results recorded only"
 
-    rc, ok = step(new, ["read", "--caps", new_version, "--graph", "wait-graph", "--db", str(orig)],
+    rc, ok = step(new, ["read", "--caps", new_version, "--graph", "wait-graph", "--reclaimed", "--db", str(orig)],
                   d / "baseline.json", d / "read-baseline.log")
-    check_step(cell, "read-baseline", rc, ok, d / "read-baseline.log", new=True)
+    if check_step(cell, "read-baseline", rc, ok, d / "read-baseline.log", new=True):
+        check_reclaimed(cell, b, json.loads((d / "baseline.json").read_text()), mass_bytes,
+                        data_bytes(orig, "default/mass"))
 
     before = {key: data_files(orig, key) for key in expected["collections"]}
     rc, ok = step(new, ["continue", "--version", version, "--db", str(orig), "--present",

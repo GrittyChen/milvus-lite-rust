@@ -85,9 +85,9 @@ def test_feature_table_is_well_formed():
     assert len(keys) == len(set(keys))
     for spec in sc.COLLECTIONS:
         assert spec.intro in sc.VERSIONS
-        assert spec.kind in ("rounds", "big", "hnsw")
+        assert spec.kind in ("rounds", "big", "mass", "hnsw")
     assert {s.name for s in sc.specs_for("0.1.0rc1")} == {
-        "base", "autoid", "varchar_pk", "autoindex", "json_edge", "big"}
+        "base", "autoid", "varchar_pk", "autoindex", "json_edge", "big", "mass"}
     assert {s.name for s in sc.specs_for("0.1.0rc3")} - {s.name for s in sc.specs_for("0.1.0rc2")} == {
         "idx_ivf", "idx_hnsw_small", "dropped_index", "hnsw"}
     assert {s.name for s in sc.specs_for(sc.VERSIONS[-1])} == {s.name for s in sc.COLLECTIONS}
@@ -102,6 +102,13 @@ def test_state_layout():
     assert [sc.kind_for(hnsw, "0.9.0rc2", s) for s in sc.STATES] == [None, "hnsw", None]
     assert [sc.kind_for(big, "0.4.0rc1", s) for s in sc.STATES] == ["big", None, None]
     assert [sc.kind_for(big, "0.5.0rc1", s) for s in sc.STATES] == [None, "big", None]
+    mass = sc.SPECS[("default", "mass")]
+    assert [sc.kind_for(mass, v, s) for v in ("0.1.0rc1", "1.4.0") for s in sc.STATES] == [None, "mass", None] * 2
+    # 自己会回收的版本写不出稳定的待回收文件
+    assert [sc.kind_for(mass, sc.RECLAIMS, s) for s in sc.STATES] == [None] * 3
+    # 越过 0056 的回收下限：失效行不少于 1 万且不低于三成
+    deleted = sc.MASS_ROWS - sc.MASS_ROWS // sc.MASS_KEEP
+    assert deleted >= 10000 and deleted / sc.MASS_ROWS >= 0.3
     base = sc.SPECS[("default", "base")]
     assert [sc.kind_for(base, "0.1.0rc1", s) for s in sc.STATES] == list(sc.STATES)
     # 0.5.0rc1 之前按 1 万行自动 flush：每个集合两次 flush 之间累计的写入加删除须低于 1 万
@@ -210,11 +217,11 @@ def test_diff_paths():
 
 # ---------------------------------------------------------------- 状态判据
 
-def collection(root, key, partitions, wal=None, names=None):
+def collection(root, key, partitions, wal=None, names=None, deltas=0):
     path = um.collection_dir(root, key)
     path.mkdir(parents=True)
     manifest = {"partitions": {p: {"data_files": names or [f"data/d{i}.parquet" for i in range(n)],
-                                   "delta_files": []} for p, n in partitions.items()}}
+                                   "delta_files": ["delta"] * deltas} for p, n in partitions.items()}}
     (path / "manifest.json").write_text(json.dumps(manifest))
     if wal is not None:
         (path / "wal").mkdir()
@@ -222,12 +229,12 @@ def collection(root, key, partitions, wal=None, names=None):
 
 
 def state_case(tmp_path, kind, partitions, count=10, flushes=None, wal=None):
-    key = {"hnsw": "default/hnsw", "big": "default/big"}.get(kind, "default/c")
-    names = None
-    if kind == "big":
+    key = {"hnsw": "default/hnsw", "big": "default/big", "mass": "default/mass"}.get(kind, "default/c")
+    names, deltas = None, partitions.pop("deltas", 0)
+    if kind in ("big", "mass"):
         names = [f"data/data_{a:06d}_{b:06d}.parquet" for a, b in partitions.pop("ranges")]
         partitions["_default"] = len(names)
-    collection(tmp_path, key, partitions, wal, names)
+    collection(tmp_path, key, partitions, wal, names, deltas)
     plan = {"kind": kind}
     if flushes is not None:
         plan["flushes"] = flushes
@@ -249,11 +256,30 @@ def state_case(tmp_path, kind, partitions, count=10, flushes=None, wal=None):
     ("big", {"ranges": [(1, 40000), (40001, 110000)]}, None, None, 110000, True),
     ("big", {"ranges": [(1, 40000), (40001, 70000)]}, None, None, 70000, False),
     ("big", {"ranges": [(1, 65536)]}, None, None, 65536, False),
+    ("mass", {"ranges": [(1, 30000)], "deltas": 1}, None, None, 6000, True),
+    ("mass", {"ranges": [(1, 30000)]}, None, None, 6000, False),
+    ("mass", {"ranges": [(1, 29996)], "deltas": 1}, None, None, 6000, False),
+    ("mass", {"ranges": [(1, 15000), (15001, 30000)], "deltas": 1}, None, None, 6000, False),
     ("hnsw", {"_default": 1}, None, None, sc.HNSW_ROWS, True),
     ("hnsw", {"_default": 1}, None, None, 9999, False),
 ])
 def test_state_assertions(tmp_path, kind, partitions, flushes, wal, count, ok):
     cell = state_case(tmp_path, kind, partitions, count, flushes, wal)
+    assert (cell.status == "pass") is ok, cell.problems
+
+
+@pytest.mark.parametrize("after, size, ok", [
+    ({"count": 2, "rows": [1, 2], "search": {}, "indexes": {}}, 20, True),
+    ({"count": 2, "rows": [1, 3], "search": {}, "indexes": {}}, 20, False),
+    ({"count": 2, "rows": [1, 2], "search": {"v": [1]}, "indexes": {}}, 20, False),
+    ({"count": 2, "rows": [1, 2], "search": {}, "indexes": {}}, 100, False),
+    ({"count": 2, "rows": [1, 2], "search": {}, "indexes": {}}, 0, False),
+])
+def test_reclaimed_content_and_size(after, size, ok):
+    before = {"count": 2, "rows": [1, 2], "search": {}, "indexes": {}}
+    cell = um.Cell("1.4.0", "flushed")
+    um.check_reclaimed(cell, {"collections": {"default/mass": before}}, {"collections": {"default/mass": after}},
+                       100, size)
     assert (cell.status == "pass") is ok, cell.problems
 
 
