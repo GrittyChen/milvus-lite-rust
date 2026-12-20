@@ -138,6 +138,11 @@ pub struct InsertBatch {
     pub columns: Vec<(String, InputValues)>,
 }
 
+/// 条目是否少于容量的四分之一：值得收缩，且收缩后不会马上再满足。
+pub(crate) fn is_sparse<K, V>(map: &std::collections::HashMap<K, V>) -> bool {
+    map.len() < map.capacity() / 4
+}
+
 /// 按主键类型保存键，避免 Int64 条目承担 String 变体的空间；不改变两类键的区分。
 #[derive(Debug, Clone)]
 pub(crate) struct PkMap<V> {
@@ -203,6 +208,20 @@ impl<V> PkMap<V> {
     }
     pub(crate) fn len(&self) -> usize {
         self.ints.len() + self.strings.len()
+    }
+    pub(crate) fn is_sparse(&self) -> bool {
+        is_sparse(&self.ints) || is_sparse(&self.strings)
+    }
+    /// 空置时收缩到条目数；哈希表移除条目后不会自己归还空间。
+    pub(crate) fn shrink_sparse(&mut self) {
+        if self.is_sparse() {
+            self.ints.shrink_to_fit();
+            self.strings.shrink_to_fit();
+        }
+    }
+    #[cfg(all(test, feature = "fault-injection"))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.ints.capacity() + self.strings.capacity()
     }
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.ints.values().chain(self.strings.values())

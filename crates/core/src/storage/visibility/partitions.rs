@@ -952,6 +952,25 @@ impl PartitionVisibility {
         Ok(())
     }
 
+    pub(super) fn is_sparse(&self) -> bool {
+        self.data.is_sparse()
+            || self.extra.is_sparse()
+            || crate::data::is_sparse(&self.committed_deletes)
+    }
+
+    pub(super) fn shrink_sparse(&mut self) {
+        self.data.shrink_sparse();
+        self.extra.shrink_sparse();
+        if crate::data::is_sparse(&self.committed_deletes) {
+            self.committed_deletes.shrink_to_fit();
+        }
+    }
+
+    #[cfg(all(test, feature = "fault-injection"))]
+    pub(super) fn index_capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
     pub fn gc_committed_before(&mut self, minimum: Option<u64>) -> Result<()> {
         let removed: Vec<_> = self
             .committed_deletes
@@ -959,21 +978,29 @@ impl PartitionVisibility {
             .filter(|(_, seq)| minimum.is_none_or(|min| **seq < min))
             .map(|(pk, seq)| (pk.clone(), *seq))
             .collect();
-        for (pk, seq) in &removed {
+        self.forget_deletes(&removed)
+    }
+
+    /// 移除已提交的删除记录；序号已变的不动。
+    pub fn forget_deletes(&mut self, removed: &[(Pk, u64)]) -> Result<()> {
+        for (pk, seq) in removed {
             if self.locations(pk).any(|row| row.seq < *seq) {
                 return Err(error("delete GC could revive a physical candidate"));
             }
         }
-        for (pk, _) in removed {
-            // 已没有任何数据行的主键不影响有效位：回收之后它们占多数，逐个走更新只会拉长发布写锁。
-            if self.data.get(&pk).is_none() {
-                self.committed_deletes.remove(&pk);
+        for (pk, seq) in removed {
+            if self.committed_deletes.get(pk) != Some(seq) {
                 continue;
             }
-            let old = self.data_rows(&pk);
-            let old_delete = self.deleted(&pk);
-            self.committed_deletes.remove(&pk);
-            self.update(&pk, old.clone(), old, old_delete)?;
+            // 已没有任何数据行的主键不影响有效位，不必逐个走更新。
+            if self.data.get(pk).is_none() {
+                self.committed_deletes.remove(pk);
+                continue;
+            }
+            let old = self.data_rows(pk);
+            let old_delete = self.deleted(pk);
+            self.committed_deletes.remove(pk);
+            self.update(pk, old.clone(), old, old_delete)?;
         }
         Ok(())
     }

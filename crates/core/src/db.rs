@@ -2685,11 +2685,15 @@ impl Db {
     /// 准备途中的取消检查报 `Closed`，原因在这里区分。等待者要到拿到独占许可之后才减去计数，而维护全程持
     /// 共享许可，所以没有关闭时一定是目录变更。
     fn cancel_reason(&self) -> Stop {
-        if self.maintenance.abort.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
+        if self.is_closing() {
             Stop::Closing
         } else {
             Stop::Namespace
         }
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.maintenance.abort.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire)
     }
 
     fn reclaim_cancelled(&self) -> bool {
@@ -3235,15 +3239,10 @@ impl Db {
             let (candidate, threshold, obsolete) =
                 compaction::candidate(manifest, prepared, pins, gc)?;
             // 写锁外能做的在替换 manifest 之前做完：替换之后只剩发布，这里失败仍是提交前失败。
-            // 已提交删除只在 flush 锁内变化，所以「有没有低于阈值的删除记录」到发布时仍成立。
             let staged = reclaim.map(|mapping| {
-                let stale = handle
-                    .read()
-                    .has_deletes_below(threshold)
-                    .then_some(threshold);
                 let placeholder = prepared.inputs[0].source;
                 let pieces = crate::collection::reclaim_pieces(prepared, placeholder);
-                (mapping, pieces, stale)
+                (mapping, pieces)
             });
             let durability_error = match fs_commit::commit_manifest(dir, &candidate) {
                 Ok(_) => {
@@ -3298,12 +3297,11 @@ impl Db {
                 panic!("injected compaction publication panic");
             }
             match staged {
-                Some((mapping, pieces, gc)) => c.publish_reclaim(
+                Some((mapping, pieces)) => c.publish_reclaim(
                     prepared,
                     mapping,
                     pieces,
                     candidate,
-                    gc,
                     durability_error.clone(),
                 ),
                 None => {
@@ -3338,6 +3336,9 @@ impl Db {
                 "compaction manifest replaced but durability unconfirmed: {reason}"
             )));
         }
+        if reclaim.is_some() {
+            self.forget_stale_deletes(handle, threshold)?;
+        }
         cleanup.set(true);
         #[cfg(feature = "fault-injection")]
         if matches!(fault, Some(crate::CompactionFault::CleanupPanic)) {
@@ -3345,6 +3346,60 @@ impl Db {
         }
         self.cleanup_compaction_files(handle)?;
         Ok(input_rows)
+    }
+
+    /// 回收提交之后移除低于 GC 阈值的删除记录。它们已没有可作用的行，晚一点移除不改变任何结果，所以分批取
+    /// 状态写锁：大文件被整个删光时记录有几十万条，放在发布里会让读写长时间等待。调用方持 flush 锁，已提交
+    /// 删除表只在这把锁下修改，取出期间没有别人读写它。
+    fn forget_stale_deletes(
+        &self,
+        handle: &CollectionHandle,
+        threshold: Option<u64>,
+    ) -> Result<()> {
+        let missing = || storage("persistent state missing");
+        let mut deletes = std::mem::take(
+            &mut handle
+                .write()
+                .persistent_mut()
+                .ok_or_else(missing)?
+                .committed_deletes,
+        );
+        let stale: Vec<_> = deletes
+            .extract_if(|_, seq| threshold.is_none_or(|t| *seq < t))
+            .collect();
+        // 删除重负载后不能让已过期表长期保留峰值桶容量。
+        if crate::data::is_sparse(&deletes) {
+            deletes.shrink_to_fit();
+        }
+        handle
+            .write()
+            .persistent_mut()
+            .ok_or_else(missing)?
+            .committed_deletes = deletes;
+        for batch in stale.chunks(crate::storage::reclaim::CHECK_ROWS) {
+            // 剩下的记录只占内存，重开后不再出现。
+            if self.is_closing() {
+                break;
+            }
+            let mut collection = handle.write();
+            let result = state_change(&mut collection, |c| {
+                c.persistent_mut()
+                    .ok_or_else(missing)?
+                    .visibility
+                    .forget_deletes(batch)
+                    .map_err(storage)
+            });
+            if let Err(error) = result {
+                if let Some(p) = collection.persistent_mut() {
+                    p.poison();
+                }
+                return Err(error);
+            }
+            drop(collection);
+            #[cfg(feature = "fault-injection")]
+            self.compaction_pause(crate::CompactionPausePoint::BetweenForgetBatches)?;
+        }
+        Ok(())
     }
 
     fn prepare_maintenance_boundary(
@@ -7038,6 +7093,151 @@ mod tests {
             assert!(error.unwrap_err().to_string().contains("blocks changed"));
         }
         db.close();
+    }
+
+    /// 最后一个候选回收之后，主键表不再按删除前的行数占用空间；之后的写入照常。
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn reclaiming_releases_the_spare_capacity_of_the_primary_key_tables() {
+        for partitioned in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            db.set_reclaim_policy(30, 100);
+            db.create_collection("", "c", basic_schema()).unwrap();
+            if partitioned {
+                db.create_partition("", "c", "p").unwrap();
+            }
+            let insert = |ids: std::ops::Range<i64>| {
+                let n = ids.clone().count();
+                let batch = InsertBatch {
+                    num_rows: n,
+                    columns: vec![
+                        ("id".into(), InputValues::Int(ids.collect())),
+                        (
+                            "v".into(),
+                            InputValues::FloatVector {
+                                dim: 2,
+                                values: vec![1.0; n * 2],
+                            },
+                        ),
+                    ],
+                };
+                db.insert("", "c", batch).unwrap();
+            };
+            insert(0..8000);
+            db.flush_collection("", "c").unwrap();
+            // 另一个文件只有 upsert 的旧版本：粗查一直当它是候选，最后一轮因此没有重写任何文件。
+            insert(8000..8400);
+            db.flush_collection("", "c").unwrap();
+            insert(8000..8300);
+            let handle = db.collection("", "c").unwrap();
+            assert!(handle.read().index_capacities().iter().all(|c| *c >= 8000));
+            let pks: Vec<_> = (0..7500).map(Pk::Int64).collect();
+            db.delete("", "c", &pks).unwrap();
+            db.flush_collection("", "c").unwrap();
+            let report = db
+                .wait_for_reclaim("", "c", std::time::Duration::from_secs(60))
+                .unwrap();
+            assert_eq!(report.reclaimed, 1);
+            let capacities = handle.read().index_capacities();
+            assert!(capacities.iter().all(|c| *c < 2000), "{capacities:?}");
+            insert(7000..7600);
+            assert_eq!(handle.read().count(), 1400);
+            db.close();
+        }
+    }
+
+    /// 删除记录分批移除，批次之间前台照常写入；重新插入的行与更新的删除不受影响，关闭时提前结束也不改变结果。
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn delete_records_are_forgotten_in_batches_that_let_writes_through() {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        const ROWS: i64 = 20_000;
+        let batch = |ids: &[i64]| InsertBatch {
+            num_rows: ids.len(),
+            columns: vec![
+                ("id".into(), InputValues::Int(ids.to_vec())),
+                (
+                    "v".into(),
+                    InputValues::FloatVector {
+                        dim: 2,
+                        values: vec![1.0; ids.len() * 2],
+                    },
+                ),
+            ],
+        };
+        let keys = |ids: &[i64]| ids.iter().copied().map(Pk::Int64).collect::<Vec<_>>();
+        // 哈希次序决定哪些主键在第一批，取遍整个范围才能同时覆盖已移除与未移除的记录。
+        let again: Vec<_> = (0..ROWS).step_by(100).collect();
+        let (gone, kept) = again.split_at(50);
+        for (partitioned, closing) in [(false, false), (true, false), (false, true), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let db = Arc::new(test_db(root.path()));
+            db.set_reclaim_policy(30, 100);
+            db.create_collection("", "c", basic_schema()).unwrap();
+            if partitioned {
+                db.create_partition("", "c", "p").unwrap();
+            }
+            let all: Vec<_> = (0..ROWS).collect();
+            db.insert("", "c", batch(&all)).unwrap();
+            db.flush_collection("", "c").unwrap();
+            let (entered, arrived) = std::sync::mpsc::channel();
+            let (resume, continued) = std::sync::mpsc::channel();
+            db.pause_compaction_once(
+                crate::CompactionPausePoint::BetweenForgetBatches,
+                entered,
+                continued,
+            );
+            db.delete("", "c", &keys(&all)).unwrap();
+            db.flush_collection("", "c").unwrap();
+            arrived.recv_timeout(WAIT).unwrap();
+            let handle = db.collection("", "c").unwrap();
+            let records = || {
+                let collection = handle.read();
+                let p = collection.persistent().unwrap();
+                (p.committed_deletes.len(), p.visibility.delete_snapshot())
+            };
+            let (committed, visible) = records();
+            assert_eq!(
+                (committed, visible.len()),
+                (0, ROWS as usize - crate::storage::reclaim::CHECK_ROWS)
+            );
+            assert!(again.iter().any(|id| visible.contains_key(&Pk::Int64(*id))));
+            assert!(!again.iter().all(|id| visible.contains_key(&Pk::Int64(*id))));
+            db.insert("", "c", batch(&again)).unwrap();
+            db.delete("", "c", &keys(gone)).unwrap();
+            assert_eq!(handle.read().count(), kept.len());
+            if closing {
+                let target = Arc::clone(&db);
+                let closer = std::thread::spawn(move || target.close());
+                let until = std::time::Instant::now() + WAIT;
+                while !db.is_closing() {
+                    assert!(std::time::Instant::now() < until);
+                    std::thread::yield_now();
+                }
+                resume.send(()).unwrap();
+                closer.join().unwrap();
+                assert!(!db.shutdown_failed());
+                // 剩下的批次被放弃，关闭不等它们做完。
+                assert!(records().1.len() > crate::storage::reclaim::CHECK_ROWS);
+            } else {
+                resume.send(()).unwrap();
+                let report = db.wait_for_reclaim("", "c", WAIT).unwrap();
+                assert_eq!((report.reclaimed, report.reclaim_failed), (1, 0));
+                // 只剩前台新写的那些删除。
+                let (_, visible) = records();
+                assert_eq!(visible.len(), gone.len());
+                assert_eq!(handle.read().count(), kept.len());
+                db.close();
+            }
+            drop(handle);
+            drop(db);
+            let db = test_db(root.path());
+            let handle = db.collection("", "c").unwrap();
+            assert_eq!(handle.read().count(), kept.len());
+            drop(handle);
+            db.close();
+        }
     }
 
     /// 0041 第 3 步：HNSW 图的后台构建、落盘、重开读入、损坏重建与清理。

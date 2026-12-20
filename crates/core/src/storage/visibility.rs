@@ -410,6 +410,30 @@ impl Visibility {
         }
         Ok(())
     }
+    pub(crate) fn is_sparse(&self) -> bool {
+        self.latest_data.is_sparse()
+            || crate::data::is_sparse(&self.latest_delete)
+            || self.partitions.as_ref().is_some_and(|p| p.is_sparse())
+    }
+
+    /// 大量主键移除之后归还主键表的空置容量。
+    pub(crate) fn shrink_sparse(&mut self) {
+        self.latest_data.shrink_sparse();
+        if crate::data::is_sparse(&self.latest_delete) {
+            self.latest_delete.shrink_to_fit();
+        }
+        if let Some(partitions) = &mut self.partitions {
+            partitions.shrink_sparse();
+        }
+    }
+
+    #[cfg(all(test, feature = "fault-injection"))]
+    pub(crate) fn index_capacity(&self) -> usize {
+        self.partitions
+            .as_ref()
+            .map_or(self.latest_data.capacity(), |p| p.index_capacity())
+    }
+
     pub(crate) fn release_version_index_for_rebuild(&mut self) -> PkMap<RowLocation> {
         let mut index = std::mem::take(&mut self.latest_data);
         index.clear();
@@ -718,6 +742,21 @@ impl Visibility {
             self.sources.insert(id, picked);
         }
         replace_in_order(&mut self.source_order, old, new);
+        Ok(())
+    }
+
+    /// 移除一批已无作用的删除记录；之后又被更新的不动。
+    pub(crate) fn forget_deletes(&mut self, stale: &[(Pk, u64)]) -> Result<(), String> {
+        if let Some(parts) = self.partitions.as_mut() {
+            return parts
+                .forget_deletes(stale)
+                .map_err(|error| error.to_string());
+        }
+        for (pk, seq) in stale {
+            if self.latest_delete.get(pk) == Some(seq) {
+                self.latest_delete.remove(pk);
+            }
+        }
         Ok(())
     }
 

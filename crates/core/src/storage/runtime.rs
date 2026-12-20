@@ -395,8 +395,7 @@ impl PersistentCollection {
         Ok(())
     }
 
-    /// 回收（0056）的发布：来源原位替换。`gc` 为 `None` 表示调用方已确认没有低于阈值的删除记录，
-    /// 不必在状态写锁内扫描整张删除表。
+    /// 回收（0056）的发布：来源原位替换。低于 GC 阈值的删除记录由调用方在发布之后分批移除。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_reclaim<'a>(
         &mut self,
@@ -405,7 +404,6 @@ impl PersistentCollection {
         new: Option<SourceId>,
         rows: impl Iterator<Item = crate::data::PkRef<'a>> + Clone,
         mapping: &super::reclaim::Mapping,
-        gc: Option<Option<u64>>,
         durability_error: Option<String>,
     ) -> Result<(), String> {
         let [input] = prepared.inputs.as_slice() else {
@@ -435,8 +433,6 @@ impl PersistentCollection {
         self.retry_manifest = durability_error.is_some();
         if let Some(reason) = durability_error {
             self.record_failure(reason);
-        } else if let Some(threshold) = gc {
-            self.gc_deletes(threshold)?;
         }
         Ok(())
     }
@@ -447,7 +443,7 @@ impl PersistentCollection {
         self.committed_deletes
             .retain(|_, seq| threshold.is_some_and(|t| *seq >= t));
         // 删除重负载后不能让已过期表长期保留峰值桶容量。
-        if self.committed_deletes.len() < self.committed_deletes.capacity() / 4 {
+        if crate::data::is_sparse(&self.committed_deletes) {
             self.committed_deletes.shrink_to_fit();
         }
         Ok(())

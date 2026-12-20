@@ -5998,13 +5998,30 @@ impl Collection {
         Ok(current)
     }
 
-    /// 阈值升到 `threshold` 后是否有删除记录要移除。先在读锁内判断，避免每次发布都在写锁内扫描删除表。
-    pub(crate) fn has_deletes_below(&self, threshold: Option<u64>) -> bool {
-        self.persistent.as_ref().is_some_and(|p| {
-            p.committed_deletes
-                .values()
-                .any(|seq| threshold.is_none_or(|t| *seq < t))
-        })
+    pub(crate) fn has_sparse_indexes(&self) -> bool {
+        self.pk_index.is_sparse()
+            || self
+                .persistent
+                .as_ref()
+                .is_some_and(|p| p.visibility.is_sparse())
+    }
+
+    /// 大量行被回收之后归还主键表的空置容量：每张表按曾有过的最多主键数保留桶，百万主键约 70 MiB。
+    pub(crate) fn shrink_sparse_indexes(&mut self) {
+        self.pk_index.shrink_sparse();
+        if let Some(p) = &mut self.persistent {
+            p.visibility.shrink_sparse();
+        }
+    }
+
+    #[cfg(all(test, feature = "fault-injection"))]
+    pub(crate) fn index_capacities(&self) -> [usize; 2] {
+        [
+            self.pk_index.capacity(),
+            self.persistent
+                .as_ref()
+                .map_or(0, |p| p.visibility.index_capacity()),
+        ]
     }
 
     /// 发布回收结果。`pieces` 是锁外构造好的输出块（存活位与来源号待填）；写锁内只搬运最新的存活位、
@@ -6015,7 +6032,6 @@ impl Collection {
         mapping: &crate::storage::reclaim::Mapping,
         mut pieces: Vec<Chunk>,
         manifest: crate::storage::manifest::Manifest,
-        gc: Option<Option<u64>>,
         durability_error: Option<String>,
     ) -> Result<()> {
         let invalid = |reason: &str| EngineError::Storage(reason.to_owned());
@@ -6092,7 +6108,7 @@ impl Collection {
         self.persistent
             .as_mut()
             .ok_or_else(|| invalid("persistent state missing"))?
-            .publish_reclaim(prepared, manifest, new, rows, mapping, gc, durability_error)
+            .publish_reclaim(prepared, manifest, new, rows, mapping, durability_error)
             .map_err(EngineError::Storage)?;
         for (id, _) in &old {
             self.chunks.remove(id);

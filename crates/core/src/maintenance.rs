@@ -19,6 +19,8 @@ pub enum CompactionPausePoint {
     BeforePrepare,
     BeforeCommit,
     AfterReplace,
+    /// 回收发布之后、移除完一批删除记录且已放开状态写锁时。
+    BetweenForgetBatches,
 }
 
 #[cfg(feature = "fault-injection")]
@@ -380,6 +382,24 @@ impl Maintenance {
                                     Err(Stop::Namespace) => Ok(true),
                                     _ => Ok(false),
                                 };
+                                // 全部候选处理完才收缩，避免逐个文件反复重排；最后一轮没有重写文件时也要，粗查会把
+                                // upsert 的旧版本算作候选。与发布分开取锁，不拉长发布写锁；只改内存表的容量，
+                                // 不需要写入闸门。
+                                if matches!(again, Ok(false))
+                                    && !db.is_closing()
+                                    && handle.read().has_sparse_indexes()
+                                {
+                                    let mut collection = handle.write();
+                                    let held = Instant::now();
+                                    collection.shrink_sparse_indexes();
+                                    drop(collection);
+                                    if maintenance.diagnostics {
+                                        eprintln!(
+                                            "reclaim shrink: write_lock_seconds={:.6}",
+                                            held.elapsed().as_secs_f64()
+                                        );
+                                    }
+                                }
                                 let rows = result.map(|outcome| match outcome {
                                     Reclaimed::File { input_rows } => input_rows,
                                     Reclaimed::Nothing => 0,
