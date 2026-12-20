@@ -64,6 +64,7 @@
    - 所以 data 文件名的 seq_min 必须不大于内容中最小的 `_seq`，seq_max 必须不小于最大的 `_seq`；delta 文件的 seq_max 同样必须是上界。
    - 命名固定为 `data_{seq_min:06d}_{seq_max:06d}.parquet` / `delta_..._....parquet`。6 位是最小宽度，数值更大时可以更长。不符合这个格式的文件不参与 GC 计算。
    - 实测：把一个含已删除行的文件改名、使 seq_min 偏大后，compaction 提前回收了 tombstone，已删除的行复活。
+   - 本实现重写大量删除的文件时（[0056](0056-reclaim-deleted-rows.md)）保持原物理行序，文件名取全部行的最小与最大 `_seq`；目录里有文件名不覆盖内容的文件时，这条路径不回收 tombstone。
 3. **WAL delta 的一个 batch 对应一次 delete 调用：只含一个 `_seq`、一个 `_partition`。**
    - 3.x 回放时只读每个 batch 第 0 行的 seq 和 partition（[memtable.py:127](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/milvus_lite/storage/memtable.py#L127)）。实测：依次执行 insert pk 1、delete pk 1、insert pk 2、delete pk 2，再把两次 delete 合并成一个 batch 回放，第二次删除按第一次的 `_seq` 处理，而这个 seq 小于 pk 2 插入时的 seq，于是删除失效，pk 2 复活。只有当两次删除属于同一分区、且其间没有对目标主键的插入时，合并后的结果才碰巧正确；分区不同时，第二次删除会按第一次的分区处理，tombstone 落进错误分区的 delta。当场看不出差别，因为 3.x 按 pk 全局判定删除（见约束 13）；但 drop 掉那个分区并重开后，另一分区中已删除的行会复活。实测：pk 1、pk 2 分别写入 p1、p2 并 flush 落盘后，p1 删 pk 1、p2 删 pk 2，合并回放后两条 tombstone 都进了 p1 的 delta，drop p1 并重开后 pk 2 复活。若被删的行还在同一个 memtable 中，回放时删除会直接清掉插入，不会出现复活。
    - `_partition` 为 `_all` 表示跨分区删除，flush 时复制到每个分区的 delta。

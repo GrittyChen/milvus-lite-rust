@@ -106,11 +106,12 @@ milvus-lite dump --uri http://127.0.0.1:19530 -c docs -p ./dump
 ## 后台维护与内存
 
 - 后台维护（flush 后的合并与删除记录回收）按数据库串行执行，成功时默认不输出诊断；可在启动前设置 `MILVUS_LITE_COMPACTION_DIAGNOSTICS=1` 观察。删除状态有额外的内存成本；历史故障目录可能使维护延后或被拒绝。设计见 [0010](decisions/0010-compaction-and-tombstone-gc.md)。
+- **删除后的内存与磁盘**：删除并 flush 后，已删除行达到 30% 且不少于 1 万行的数据文件会在后台逐个重写，内存与磁盘随之下降，查询结果与次序不变；删除还没 flush 时不会开始。升级后首次打开旧目录也会自动进行。没有重写的情形：达不到上述比例、失效行来自 upsert 覆盖而不是删除、集合含稀疏向量或 BM25。删除记录本身要等更早的数据都被重写或合并后才释放，大量随机删除后会占一部分内存，100 万行删除 90% 时约 65 MiB，删除 99% 时约 145 MiB（[0056](decisions/0056-reclaim-deleted-rows.md)、[验收](testing/0056-reclaim-performance.md)）。
 - **Linux（glibc）**：后台维护每轮结束后、大批（≥ 8192 行）流式 flush 与 compaction 写完 Parquet 后、大批 flush 释放冻结代后以及单段 HNSW 建图完成后调用 `malloc_trim`，把 flush、合并、建图与打开集合释放的空闲内存交还系统，作用于整个进程（[分配器保留内存](testing/allocator-retention.md)、[0051 验收](testing/0051-flush-peak-memory-performance.md)、[0052 验收](testing/0052-hnsw-and-partition-flush-performance.md)）。
 - **macOS**：系统分配器会把已释放的内存块留作缓存，实测 flush 后比重开后多约 300 MiB（10 万与 100 万行），本实现无法在进程内关闭。需要时可在启动 Python 之前设置环境变量 `MallocLargeCache=0`，它作用于整个进程，对其他代码的性能影响未测。
 - **写入峰值**：大批量写入时，进程内存的峰值出现在自动 flush 期间；经 [0051](decisions/0051-flush-peak-memory.md) 与 [0052](decisions/0052-hnsw-and-partition-flush.md) 优化后，Linux 上默认集合百万行自动 flush 峰值降至约 911 MiB（10 轮 910–914 MiB），16 桶 partition key 百万行峰值降至约 918 MiB（5 轮 917.7–918.8 MiB），均低于 2.5.1 的约 937 MiB，10 万行手动 flush 降至约 168 MiB（[0051 验收](testing/0051-flush-peak-memory-performance.md)、[0052 验收](testing/0052-hnsw-and-partition-flush-performance.md)，早期 1229–1309 MiB 基线见[Parquet 行组上限](testing/parquet-row-group-memory.md)）。
 - **HNSW 与 AUTOINDEX**：建了 HNSW 或 AUTOINDEX（快速建表默认，单段达到 1 万行触发）时，图常驻内存；经 [0052](decisions/0052-hnsw-and-partition-flush.md) 与 [0053](decisions/0053-autoindex-hnsw.md) 改用紧凑 CSR 图格式（`.hnsw.mlrs` 版本 2）与建图热路径加速后，百万行（M=16）图结构常驻内存与 `.hnsw.mlrs` 文件各约 92 MiB（较改前 135 MiB 降 32%），百万行后台就绪耗时缩短约 45%（[0052 验收](testing/0052-hnsw-and-partition-flush-performance.md)、[0053 验收](testing/0053-autoindex-hnsw-acceptance.md)、[已知限制](compatibility.md#已知限制)）。
-- 反复 upsert / delete 的负载下，被覆盖的旧版本行要等合并回收，内存随写删次数增长；同样负载下本实现的增长慢于 2.5.1 与 3.x（[测量](decisions/0040-reclaim-superseded-rows.md#搁置理由)）。
+- 反复 upsert 的负载下，被覆盖的旧版本行要等合并回收，内存随写删次数增长；同样负载下本实现的增长慢于 2.5.1 与 3.x（[测量](decisions/0040-reclaim-superseded-rows.md#搁置理由)）。
 - 性能结论只适用于各自记录中的测量场景，不保证任意负载都优于官方 2.5.1。
 
 ## 性能
