@@ -109,6 +109,11 @@ impl GraphTask {
         &self,
         chunks: &[(usize, Arc<ChunkData>)],
     ) -> Result<crate::hnsw::FileKey> {
+        self.file_key_from(Self::seq_digest(chunks)?)
+    }
+
+    /// 段的行数与按行序的 `_seq` 摘要：只依赖内存中的块，可以在锁外计算。
+    pub(crate) fn seq_digest(chunks: &[(usize, Arc<ChunkData>)]) -> Result<(u32, u64)> {
         let rows = Self::rows(chunks)?;
         let mut seqs = 0xcbf2_9ce4_8422_2325u64;
         for (_, chunk) in chunks {
@@ -116,6 +121,11 @@ impl GraphTask {
                 seqs = (seqs.rotate_left(5) ^ seq).wrapping_mul(0x517c_c1b7_2722_0a95);
             }
         }
+        Ok((rows, seqs))
+    }
+
+    /// 由摘要与段文件当前的长度组成图文件的校验键。读段文件，调用方须确认段仍是当前段。
+    pub(crate) fn file_key_from(&self, (rows, seqs): (u32, u64)) -> Result<crate::hnsw::FileKey> {
         let segment_len = std::fs::metadata(&self.segment_path)
             .map_err(|e| EngineError::Storage(format!("segment {:?}: {e}", self.segment_path)))?
             .len();
@@ -131,6 +141,10 @@ impl GraphTask {
         })
     }
 }
+
+/// 测试用：报告失败并排队重试的构建，记下任务的 `indexes_dir`，各用例按自己的目录过滤。
+#[cfg(test)]
+pub(crate) static FAILED_BUILDS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// 本实现的图文件后缀。不以 `.idx` / `.sidx` 结尾，3.x 会跳过它（0002 约束 5）。
 pub(crate) const GRAPH_SUFFIX: &str = ".hnsw.mlrs";
@@ -474,6 +488,11 @@ impl GraphBuilder {
                 Ok(()) | Err(EngineError::Closed) => None,
                 Err(_) if self.stop.load(Ordering::Acquire) || task.cancelled() => None,
                 Err(error) => {
+                    #[cfg(test)]
+                    FAILED_BUILDS
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(task.indexes_dir.clone());
                     eprintln!(
                         "HNSW graph build for {:?} failed, falling back to FLAT until retry: {error}",
                         task.segment_path

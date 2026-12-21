@@ -837,11 +837,24 @@ impl Drop for NamespaceIntent<'_> {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
-/// 测试用：构建线程写完临时文件、取 flush 锁之前暂停（只对 `indexes_dir` 位于给定目录之下的任务生效，
-/// 并行运行的其他测试不受影响）。暂停时发一条消息，收到恢复消息后继续。
+/// 测试用：发布图的暂停点。
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GraphPausePoint {
+    /// 取写入闸门许可与 flush 锁之前。
+    Prepare,
+    /// 锁内复核之后、锁外写临时文件之前。
+    Write,
+    /// 写完临时文件、再取 flush 锁之前。
+    Publish,
+}
+
+/// 测试用：构建线程在发布的给定暂停点暂停（只对 `indexes_dir` 位于给定目录之下的任务生效，并行运行的其他
+/// 测试不受影响）。暂停时发一条消息，收到恢复消息后继续。
 #[cfg(test)]
 type GraphPause = (
     std::path::PathBuf,
+    GraphPausePoint,
     std::sync::mpsc::Sender<()>,
     std::sync::mpsc::Receiver<()>,
 );
@@ -849,15 +862,15 @@ type GraphPause = (
 static GRAPH_PAUSE: std::sync::Mutex<Vec<GraphPause>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn graph_pause(task: &crate::graph_build::GraphTask) {
+fn graph_pause(task: &crate::graph_build::GraphTask, point: GraphPausePoint) {
     let hook = {
         let mut hooks = GRAPH_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
         hooks
             .iter()
-            .position(|(root, _, _)| task.indexes_dir.starts_with(root))
+            .position(|(root, at, _, _)| *at == point && task.indexes_dir.starts_with(root))
             .map(|i| hooks.remove(i))
     };
-    if let Some((_, paused, resume)) = hook {
+    if let Some((_, _, paused, resume)) = hook {
         let _ = paused.send(());
         let _ = resume.recv_timeout(std::time::Duration::from_secs(60));
     }
@@ -2730,8 +2743,14 @@ impl Db {
         self.graphs.wait_idle(timeout)
     }
 
-    /// 构建线程的发布（0041 第 3 步设计第 4 条）：在途计数 → 写入闸门共享许可（写临时文件）→ flush 锁 →
-    /// 状态读锁复核 → 改名与写槽位。取不到许可（整库写入封锁）时不写文件，只把图写入槽位。
+    /// 构建线程的发布（0041 第 3 步设计第 4 条）：在途计数 → 写入闸门共享许可 → flush 锁内复核并准备 →
+    /// 锁外编码、写临时文件 → flush 锁内再复核 → 改名与写槽位。取不到许可（整库写入封锁）时不写文件，只把图
+    /// 写入槽位。
+    ///
+    /// 建图全程不持锁，段随时可能被合并、回收或删分区替换，旧段文件随之删除。读段文件长度与建 `indexes/`
+    /// 都以段仍是当前段为前提，只能在 flush 锁内复核之后做：锁外读到的 ENOENT 区分不了段已被替换与真实的
+    /// 文件丢失；建目录同理，不能给已删的分区建回目录。复核之后段再被替换只删段文件与旧图文件、不删
+    /// `indexes/` 目录，此后写临时文件失败是真实的 I/O 故障，照常报告并重试。
     pub(crate) fn publish_graph(
         &self,
         handle: &CollectionHandle,
@@ -2751,65 +2770,72 @@ impl Db {
             gate.in_flight += 1;
             InFlight { db: self }
         };
+        #[cfg(test)]
+        graph_pause(task, GraphPausePoint::Prepare);
         let blocked = self.write_gate.read();
+        let Some(lock) = handle.read().persistent().map(|p| p.flush_lock()) else {
+            return Ok(());
+        };
+        // 已有图（同一段被重复排队）时不覆盖文件，也不换图。
+        let current = |c: &Collection| {
+            c.graph_publishable(chunks, task.seen) && first.graphs.get(task.field_pos).is_none()
+        };
         let final_path = task.graph_path()?;
-        let tmp = if *blocked {
+        let key = if *blocked {
             None
         } else {
-            let bytes = graph.encode(&task.file_key(chunks)?);
-            std::fs::create_dir_all(&task.indexes_dir).map_err(storage)?;
-            let name = final_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| storage("graph file name is not UTF-8"))?;
-            let tmp = task.indexes_dir.join(format!(
-                "{}{}",
-                name.trim_end_matches(crate::graph_build::GRAPH_SUFFIX),
-                format_args!(
-                    "{}{}",
-                    crate::graph_build::GRAPH_TMP_MARKER,
-                    TMP.fetch_add(1, Ordering::Relaxed)
-                )
-            ));
-            if let Err(error) = std::fs::write(&tmp, bytes) {
-                // 写了一半的临时文件当场删除：失败按退避重试，不清理的话磁盘满时每次重试都留下一个。
-                if let Err(cleanup) = std::fs::remove_file(&tmp)
-                    && cleanup.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("cannot remove graph temp file {tmp:?}: {cleanup}");
-                }
-                return Err(storage(format!("cannot write graph file {tmp:?}: {error}")));
+            // 摘要要遍历段内全部 `_seq`，大段上不放进 flush 锁。
+            let digest = crate::graph_build::GraphTask::seq_digest(chunks)?;
+            let _flush = lock.lock();
+            if !current(&handle.read()) {
+                return Ok(());
             }
-            Some(tmp)
+            let key = task.file_key_from(digest)?;
+            std::fs::create_dir_all(&task.indexes_dir).map_err(storage)?;
+            Some(key)
         };
-        let remove_tmp = |tmp: &Option<std::path::PathBuf>| {
-            if let Some(tmp) = tmp
-                && let Err(error) = std::fs::remove_file(tmp)
+        #[cfg(test)]
+        graph_pause(task, GraphPausePoint::Write);
+        let remove_tmp = |tmp: &std::path::Path| {
+            if let Err(error) = std::fs::remove_file(tmp)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 eprintln!("cannot remove graph temp file {tmp:?}: {error}");
             }
         };
+        let tmp = key
+            .map(|key| -> Result<PathBuf> {
+                let name = final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| storage("graph file name is not UTF-8"))?;
+                let tmp = task.indexes_dir.join(format!(
+                    "{}{}{}",
+                    name.trim_end_matches(crate::graph_build::GRAPH_SUFFIX),
+                    crate::graph_build::GRAPH_TMP_MARKER,
+                    TMP.fetch_add(1, Ordering::Relaxed)
+                ));
+                // 写了一半的临时文件当场删除：失败按退避重试，不清理的话磁盘满时每次重试都留下一个。
+                std::fs::write(&tmp, graph.encode(&key)).map_err(|error| {
+                    remove_tmp(&tmp);
+                    storage(format!("cannot write graph file {tmp:?}: {error}"))
+                })?;
+                Ok(tmp)
+            })
+            .transpose()?;
         #[cfg(test)]
-        graph_pause(task);
-        let lock = match handle.read().persistent() {
-            Some(p) => p.flush_lock(),
-            None => {
-                remove_tmp(&tmp);
-                return Ok(());
-            }
-        };
+        graph_pause(task, GraphPausePoint::Publish);
         let _flush = lock.lock();
-        let c = handle.read();
-        // 已有图（同一段被重复排队）时不覆盖文件，也不换图。
-        if !c.graph_publishable(chunks, task.seen) || first.graphs.get(task.field_pos).is_some() {
-            remove_tmp(&tmp);
+        if !current(&handle.read()) {
+            if let Some(tmp) = &tmp {
+                remove_tmp(tmp);
+            }
             return Ok(());
         }
-        if let Some(tmp) = &tmp
-            && let Err(error) = std::fs::rename(tmp, &final_path)
+        if let Some(tmp) = tmp
+            && let Err(error) = std::fs::rename(&tmp, &final_path)
         {
-            remove_tmp(&Some(tmp.clone()));
+            remove_tmp(&tmp);
             return Err(storage(format!(
                 "cannot publish graph file {final_path:?}: {error}"
             )));
@@ -7783,31 +7809,145 @@ mod tests {
             db.close();
         }
 
-        /// 让下一次构建停在发布前，返回（已暂停的通知，恢复发送端）。
-        fn pause_next_publish(
+        /// 让下一次构建停在发布的给定暂停点，返回（已暂停的通知，恢复发送端）。
+        fn pause_next_publish_at(
             root: &std::path::Path,
+            point: GraphPausePoint,
         ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
             let (paused_tx, paused_rx) = std::sync::mpsc::channel();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel();
             GRAPH_PAUSE
                 .lock()
                 .unwrap()
-                .push((root.to_path_buf(), paused_tx, resume_rx));
+                .push((root.to_path_buf(), point, paused_tx, resume_rx));
             (paused_rx, resume_tx)
         }
 
-        /// 删除图文件后 release + load，使构建重新排队，停在发布前。
+        /// 删除图文件后 release + load，使构建重新排队，停在发布的给定暂停点。
+        fn rebuild_paused_at(
+            db: &Arc<Db>,
+            root: &std::path::Path,
+            handle: &CollectionHandle,
+            point: GraphPausePoint,
+        ) -> std::sync::mpsc::Sender<()> {
+            handle.write().release();
+            std::fs::remove_file(graph_file(root)).unwrap();
+            let (paused, resume) = pause_next_publish_at(root, point);
+            db.load_collection(handle).unwrap();
+            paused.recv_timeout(BUILD_WAIT).unwrap();
+            resume
+        }
+
+        /// 停在写完临时文件、取 flush 锁之前。
         fn rebuild_paused(
             db: &Arc<Db>,
             root: &std::path::Path,
             handle: &CollectionHandle,
         ) -> std::sync::mpsc::Sender<()> {
-            handle.write().release();
-            std::fs::remove_file(graph_file(root)).unwrap();
-            let (paused, resume) = pause_next_publish(root);
-            db.load_collection(handle).unwrap();
+            rebuild_paused_at(db, root, handle, GraphPausePoint::Publish)
+        }
+
+        /// 报告失败并排队重试的、属于本用例目录的构建数。
+        fn failed_builds(root: &std::path::Path) -> usize {
+            crate::graph_build::FAILED_BUILDS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|dir| dir.starts_with(root))
+                .count()
+        }
+
+        /// 构建停在发布的给定暂停点时，再写三批同样大小的段并合并，直到暂停中的段被合并掉、文件已删除；然后
+        /// 放行。这一轮作废，不报失败、不重试，不留临时文件，合并出的新段另建图。
+        fn replaced_while_paused_at(point: GraphPausePoint) {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let handle = hnsw_collection(&db);
+            let resume = rebuild_paused_at(&db, root.path(), &handle, point);
+            let data_dir = root.path().join("collections/c/partitions/_default/data");
+            let before: Vec<_> = std::fs::read_dir(&data_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(before.len(), 1);
+            for round in 1..4 {
+                let start = (round * ROWS) as i64;
+                let ids: Vec<i64> = (start..start + ROWS as i64).collect();
+                let values: Vec<f32> = ids
+                    .iter()
+                    .flat_map(|&i| [(i as f32 * 0.37) % 7.0, (i as f32 * 1.13) % 5.0])
+                    .collect();
+                db.insert(
+                    "",
+                    "c",
+                    InsertBatch {
+                        num_rows: ROWS,
+                        columns: vec![
+                            ("id".into(), InputValues::Int(ids)),
+                            ("v".into(), InputValues::FloatVector { dim: 2, values }),
+                        ],
+                    },
+                )
+                .unwrap();
+                db.flush_collection("", "c").unwrap();
+            }
+            // 合并由维护线程在 flush 后发起，这里同时直接调用；两者都在 flush 锁内提交，谁先做都一样。
+            let deadline = std::time::Instant::now() + BUILD_WAIT;
+            while before[0].exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the paused build's segment was never merged"
+                );
+                let _ = db.compact_handle(&handle);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            resume.send(()).unwrap();
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert_eq!(failed_builds(root.path()), 0, "{point:?}");
+            db.schedule_graphs(&handle);
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            let names = indexes(root.path());
+            assert!(!names.iter().any(|n| n.contains(".tmp-")), "{names:?}");
+            assert_eq!(handle.read().graph_count(), 1);
+            db.close();
+        }
+
+        /// 发布前在锁外读旧段文件长度会读到 ENOENT，曾被当作失败打印并按退避重排。
+        #[test]
+        fn a_segment_replaced_before_publish_is_dropped_without_a_failure() {
+            replaced_while_paused_at(GraphPausePoint::Prepare);
+        }
+
+        /// 第一次复核之后才被替换：目录还在，临时文件照常写出，第二次复核时丢弃并删除。
+        #[test]
+        fn a_segment_replaced_after_the_first_check_is_dropped_without_a_failure() {
+            replaced_while_paused_at(GraphPausePoint::Write);
+        }
+
+        /// 段仍是当前段时写临时文件失败是真故障：照常报告并按退避重试，恢复后重建成功。
+        #[test]
+        fn a_write_failure_of_a_current_segment_is_reported_and_retried() {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let handle = hnsw_collection(&db);
+            let resume = rebuild_paused_at(&db, root.path(), &handle, GraphPausePoint::Write);
+            let dir = root
+                .path()
+                .join("collections/c/partitions/_default/indexes");
+            let aside = root.path().join("indexes-aside");
+            std::fs::rename(&dir, &aside).unwrap();
+            std::fs::write(&dir, b"not a directory").unwrap();
+            let (paused, again) = pause_next_publish_at(root.path(), GraphPausePoint::Prepare);
+            resume.send(()).unwrap();
             paused.recv_timeout(BUILD_WAIT).unwrap();
-            resume
+            assert_eq!(failed_builds(root.path()), 1);
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::rename(&aside, &dir).unwrap();
+            again.send(()).unwrap();
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert_eq!(handle.read().graph_count(), 1);
+            assert!(graph_file(root.path()).exists());
+            db.close();
         }
 
         #[test]
