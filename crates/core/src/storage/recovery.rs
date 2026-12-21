@@ -113,11 +113,23 @@ pub struct RecoveredCollection {
     pub(crate) committed_deletes: HashMap<Pk, u64>,
 }
 
+/// 孤儿清理发生的场景，决定图临时文件（0041）算不算孤儿。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleanupScope {
+    /// 打开集合时：这个集合还没有构建线程，图临时文件都是上次中途退出留下的。
+    Opening,
+    /// 服务运行中：删分区等的孤儿清理有告警没做完时，由前台 flush 与后台维护重试。它们只持写入闸门的共享
+    /// 许可，构建线程在 flush 锁外写临时文件，清理即使持 flush 锁也可能看到在途发布的临时文件（持独占许可的
+    /// 调用方与发布互斥，不会遇到）。发布在每条路径上都删除自己的临时文件，中途退出留下的由下次打开清理。
+    Running,
+}
+
 /// 只在全部引用文件、WAL 与 schema 均验证成功后调用；snapshot 钉住的文件不可删除。
 pub(crate) fn cleanup_unreferenced(
     collection_dir: &Path,
     manifest: &Manifest,
     pinned: &PinnedFiles,
+    scope: CleanupScope,
 ) -> Result<Vec<String>, RecoveryError> {
     super::partition_paths::validate(collection_dir, manifest, pinned, None)
         .map_err(RecoveryError::Unsupported)?;
@@ -242,19 +254,21 @@ pub(crate) fn cleanup_unreferenced(
         }
         for entry in entries(&partition.join("indexes"))? {
             let name = entry.file_name();
-            // 构建线程中途退出留下的图临时文件（0041）：打开时尚无构建在进行，一律清理。
             if name
                 .to_str()
                 .is_some_and(|n| n.contains(crate::graph_build::GRAPH_TMP_MARKER))
-                && entry
-                    .file_type()
-                    .map_err(|source| RecoveryError::Cleanup {
-                        path: entry.path(),
-                        source,
-                    })?
-                    .is_file()
             {
-                remove.push(entry.path());
+                if scope == CleanupScope::Opening
+                    && entry
+                        .file_type()
+                        .map_err(|source| RecoveryError::Cleanup {
+                            path: entry.path(),
+                            source,
+                        })?
+                        .is_file()
+                {
+                    remove.push(entry.path());
+                }
                 continue;
             }
             let Some(stem) = name.to_str().and_then(sidecar_source_stem) else {
@@ -864,9 +878,13 @@ mod tests {
             let later_orphan = dir.join("z-orphan.parquet");
             fs::write(&later_orphan, b"unreferenced").unwrap();
             inject_orphan_cleanup_failure_once(fault);
-            let warnings =
-                cleanup_unreferenced(root.path(), &Manifest::default(), &PinnedFiles::default())
-                    .unwrap();
+            let warnings = cleanup_unreferenced(
+                root.path(),
+                &Manifest::default(),
+                &PinnedFiles::default(),
+                CleanupScope::Opening,
+            )
+            .unwrap();
             assert_eq!(warnings.len(), 1);
             assert!(warnings[0].contains("injected orphan cleanup failure"));
             assert!(
@@ -927,7 +945,7 @@ mod tests {
             .index
             .insert(("_default".to_owned(), format!("indexes/{pinned_index}")));
 
-        cleanup_unreferenced(root.path(), &manifest, &pinned).unwrap();
+        cleanup_unreferenced(root.path(), &manifest, &pinned, CleanupScope::Opening).unwrap();
         for (kind, name) in [
             ("data", keep_data),
             ("data", pinned_data),
@@ -962,7 +980,13 @@ mod tests {
         let link = data_dir.join("orphan.parquet");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        cleanup_unreferenced(root.path(), &Manifest::default(), &PinnedFiles::default()).unwrap();
+        cleanup_unreferenced(
+            root.path(),
+            &Manifest::default(),
+            &PinnedFiles::default(),
+            CleanupScope::Opening,
+        )
+        .unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert_eq!(fs::read(target).unwrap(), b"outside");
     }
@@ -979,8 +1003,13 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("partitions")).unwrap();
 
         assert!(
-            cleanup_unreferenced(root.path(), &Manifest::default(), &PinnedFiles::default())
-                .is_err()
+            cleanup_unreferenced(
+                root.path(),
+                &Manifest::default(),
+                &PinnedFiles::default(),
+                CleanupScope::Opening
+            )
+            .is_err()
         );
         assert_eq!(fs::read(target).unwrap(), b"outside");
     }
@@ -997,8 +1026,12 @@ mod tests {
             fs::write(&victim, b"outside").unwrap();
             std::os::unix::fs::symlink(outside.path(), part.join(kind)).unwrap();
 
-            let result =
-                cleanup_unreferenced(root.path(), &Manifest::default(), &PinnedFiles::default());
+            let result = cleanup_unreferenced(
+                root.path(),
+                &Manifest::default(),
+                &PinnedFiles::default(),
+                CleanupScope::Opening,
+            );
             assert!(
                 matches!(result, Err(RecoveryError::Unsupported(_))),
                 "accepted {kind} symlink: {result:?}"
@@ -1019,8 +1052,12 @@ mod tests {
         fs::write(&orphan, b"preserve").unwrap();
         let original = fs::metadata(&dir).unwrap().permissions();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
-        let result =
-            cleanup_unreferenced(root.path(), &Manifest::default(), &PinnedFiles::default());
+        let result = cleanup_unreferenced(
+            root.path(),
+            &Manifest::default(),
+            &PinnedFiles::default(),
+            CleanupScope::Opening,
+        );
         fs::set_permissions(&dir, original).unwrap();
 
         assert!(
@@ -1046,8 +1083,12 @@ mod tests {
         let indexes = part.join("indexes");
         let original = fs::metadata(&indexes).unwrap().permissions();
         fs::set_permissions(&indexes, fs::Permissions::from_mode(0o000)).unwrap();
-        let result =
-            cleanup_unreferenced(root.path(), &Manifest::default(), &PinnedFiles::default());
+        let result = cleanup_unreferenced(
+            root.path(),
+            &Manifest::default(),
+            &PinnedFiles::default(),
+            CleanupScope::Opening,
+        );
         fs::set_permissions(&indexes, original).unwrap();
 
         assert!(
@@ -1055,6 +1096,33 @@ mod tests {
         );
         assert_eq!(fs::read(&data).unwrap(), b"data");
         assert_eq!(fs::read(&delta).unwrap(), b"delta");
+    }
+
+    /// 打开时图临时文件都是孤儿；运行中的补做清理可能遇到在途发布的临时文件，不删，旁边真正的孤儿照删。
+    #[test]
+    fn graph_temp_files_are_orphans_only_when_opening() {
+        let root = tempfile::tempdir().unwrap();
+        let indexes = root.path().join("partitions/_default/indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        let temp = indexes.join(format!(
+            "data_000001_010000.v{}7",
+            crate::graph_build::GRAPH_TMP_MARKER
+        ));
+        let orphan = indexes.join("data_000999_000999.v.flat.idx");
+        for scope in [CleanupScope::Running, CleanupScope::Opening] {
+            fs::write(&temp, b"graph").unwrap();
+            fs::write(&orphan, b"index").unwrap();
+            let warnings = cleanup_unreferenced(
+                root.path(),
+                &Manifest::default(),
+                &PinnedFiles::default(),
+                scope,
+            )
+            .unwrap();
+            assert!(warnings.is_empty(), "{scope:?}: {warnings:?}");
+            assert_eq!(temp.exists(), scope == CleanupScope::Running, "{scope:?}");
+            assert!(!orphan.exists(), "{scope:?}");
+        }
     }
 
     #[test]
@@ -1068,9 +1136,13 @@ mod tests {
         ] {
             fs::create_dir_all(part.join(kind).join(name)).unwrap();
         }
-        let warnings =
-            cleanup_unreferenced(root.path(), &Manifest::default(), &PinnedFiles::default())
-                .unwrap();
+        let warnings = cleanup_unreferenced(
+            root.path(),
+            &Manifest::default(),
+            &PinnedFiles::default(),
+            CleanupScope::Opening,
+        )
+        .unwrap();
         assert!(
             warnings.is_empty(),
             "directories were treated as unlink candidates: {warnings:?}"

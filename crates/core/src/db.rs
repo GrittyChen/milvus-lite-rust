@@ -2063,8 +2063,13 @@ impl Db {
             }
             (p.dir.clone(), p.manifest.clone(), p.pinned_files.clone())
         };
-        let warnings =
-            recovery::cleanup_unreferenced(&state.0, &state.1, &state.2).map_err(recovery_error)?;
+        let warnings = recovery::cleanup_unreferenced(
+            &state.0,
+            &state.1,
+            &state.2,
+            recovery::CleanupScope::Running,
+        )
+        .map_err(recovery_error)?;
         let complete = warnings.is_empty();
         for warning in warnings {
             eprintln!("{warning}");
@@ -3700,8 +3705,13 @@ impl Db {
             }
             Ok(())
         })?;
-        for warning in recovery::cleanup_unreferenced(&path, &manifest, &pinned_files)
-            .map_err(|error| self.opening_error(key, error))?
+        for warning in recovery::cleanup_unreferenced(
+            &path,
+            &manifest,
+            &pinned_files,
+            recovery::CleanupScope::Opening,
+        )
+        .map_err(|error| self.opening_error(key, error))?
         {
             eprintln!("collection {name:?} orphan cleanup deferred: {warning}");
         }
@@ -4080,8 +4090,13 @@ impl Db {
                 .then(|| (p.dir.clone(), p.manifest.clone(), p.pinned_files.clone()))
         };
         if let Some((dir, manifest, pins)) = partition_cleanup {
-            let warnings =
-                recovery::cleanup_unreferenced(&dir, &manifest, &pins).map_err(recovery_error)?;
+            let warnings = recovery::cleanup_unreferenced(
+                &dir,
+                &manifest,
+                &pins,
+                recovery::CleanupScope::Running,
+            )
+            .map_err(recovery_error)?;
             let complete = warnings.is_empty();
             for warning in warnings {
                 eprintln!("{warning}");
@@ -7922,6 +7937,29 @@ mod tests {
         #[test]
         fn a_segment_replaced_after_the_first_check_is_dropped_without_a_failure() {
             replaced_while_paused_at(GraphPausePoint::Write);
+        }
+
+        /// 孤儿清理有告警没做完时，由持共享许可的前台 flush 或后台维护重试（这里直接调用，不取独占许可）；
+        /// 重试可能落在构建线程写完临时文件、还没取 flush 锁改名之间：它不把在途发布的临时文件当作孤儿删掉，
+        /// 发布照常改名成功，不报失败。
+        #[test]
+        fn pending_partition_cleanup_keeps_the_temp_file_of_a_publish_in_flight() {
+            let root = tempfile::tempdir().unwrap();
+            let db = test_db(root.path());
+            let handle = hnsw_collection(&db);
+            let resume = rebuild_paused(&db, root.path(), &handle);
+            assert!(indexes(root.path()).iter().any(|n| n.contains(".tmp-")));
+            handle.write().persistent_mut().unwrap().partition_cleanup = true;
+            db.cleanup_partition_files(&handle).unwrap();
+            assert!(!handle.read().persistent().unwrap().partition_cleanup);
+            assert!(indexes(root.path()).iter().any(|n| n.contains(".tmp-")));
+            resume.send(()).unwrap();
+            db.wait_graph_builds(BUILD_WAIT).unwrap();
+            assert_eq!(failed_builds(root.path()), 0);
+            assert_eq!(handle.read().graph_count(), 1);
+            assert!(graph_file(root.path()).exists());
+            assert!(!indexes(root.path()).iter().any(|n| n.contains(".tmp-")));
+            db.close();
         }
 
         /// 段仍是当前段时写临时文件失败是真故障：照常报告并按退避重试，恢复后重建成功。
