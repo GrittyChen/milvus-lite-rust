@@ -3380,39 +3380,44 @@ impl Db {
     }
 
     /// 回收提交之后移除低于 GC 阈值的删除记录。它们已没有可作用的行，晚一点移除不改变任何结果，所以分批取
-    /// 状态写锁：大文件被整个删光时记录有几十万条，放在发布里会让读写长时间等待。调用方持 flush 锁，已提交
-    /// 删除表只在这把锁下修改，取出期间没有别人读写它。
+    /// 状态写锁：大文件被整个删光时记录有几十万条，放在发布里会让读写长时间等待。
+    ///
+    /// 已提交删除表归可见性所有，写入路径要读它，不能整个取出；在锁内遍历整张表又会远超读锁关口。所以短暂取
+    /// 读锁复制表的 `Arc`，在锁外挑选，放掉这份引用之后再分批移除（0057）。调用方持 flush 锁，已提交删除表只在
+    /// 这把锁下修改，挑出的就是移除时的内容；移除时仍按序号比对，这一前提被打破也不会误删。
     fn forget_stale_deletes(
         &self,
         handle: &CollectionHandle,
         threshold: Option<u64>,
     ) -> Result<()> {
         let missing = || storage("persistent state missing");
-        let mut deletes = std::mem::take(
-            &mut handle
-                .write()
-                .persistent_mut()
+        let clock = self.maintenance.diagnostics.then(std::time::Instant::now);
+        let collection = handle.read();
+        let read_lock = clock.map(|_| std::time::Instant::now());
+        let committed = Arc::clone(
+            collection
+                .persistent()
                 .ok_or_else(missing)?
-                .committed_deletes,
+                .visibility
+                .committed_deletes(),
         );
-        let stale: Vec<_> = deletes
-            .extract_if(|_, seq| threshold.is_none_or(|t| *seq < t))
-            .collect();
-        // 删除重负载后不能让已过期表长期保留峰值桶容量。
-        if crate::data::is_sparse(&deletes) {
-            deletes.shrink_to_fit();
+        let read_lock = read_lock.map(|at| at.elapsed());
+        drop(collection);
+        let selecting = clock.map(|_| std::time::Instant::now());
+        let stale = committed.select(|seq| threshold.is_none_or(|t| *seq < t));
+        let selecting = selecting.map(|at| at.elapsed());
+        drop(committed);
+        if stale.is_empty() {
+            return Ok(());
         }
-        handle
-            .write()
-            .persistent_mut()
-            .ok_or_else(missing)?
-            .committed_deletes = deletes;
-        for batch in stale.chunks(crate::storage::reclaim::CHECK_ROWS) {
+        let mut max_batch = std::time::Duration::ZERO;
+        for batch in stale.batches(crate::storage::reclaim::CHECK_ROWS) {
             // 剩下的记录只占内存，重开后不再出现。
             if self.is_closing() {
-                break;
+                return Ok(());
             }
             let mut collection = handle.write();
+            let held = clock.map(|_| std::time::Instant::now());
             let result = state_change(&mut collection, |c| {
                 c.persistent_mut()
                     .ok_or_else(missing)?
@@ -3426,9 +3431,31 @@ impl Db {
                 }
                 return Err(error);
             }
+            max_batch = max_batch.max(held.map_or(max_batch, |at| at.elapsed()));
             drop(collection);
             #[cfg(feature = "fault-injection")]
             self.compaction_pause(crate::CompactionPausePoint::BetweenForgetBatches)?;
+        }
+        // 删除重负载后不能让已过期表长期保留峰值桶容量。
+        let mut collection = handle.write();
+        let held = clock.map(|_| std::time::Instant::now());
+        let visibility = &mut collection.persistent_mut().ok_or_else(missing)?.visibility;
+        visibility.shrink_committed_deletes();
+        let shrink = held.map(|at| at.elapsed());
+        let remaining = visibility.committed_deletes().len();
+        drop(collection);
+        if let (Some(read_lock), Some(selecting), Some(shrink)) = (read_lock, selecting, shrink) {
+            eprintln!(
+                "forget deletes: entries={} remaining={remaining} staged_bytes={} \
+                 read_lock_seconds={:.6} select_seconds={:.6} max_batch_lock_seconds={:.6} \
+                 shrink_lock_seconds={:.6}",
+                stale.len(),
+                stale.staged_bytes(),
+                read_lock.as_secs_f64(),
+                selecting.as_secs_f64(),
+                max_batch.as_secs_f64(),
+                shrink.as_secs_f64(),
+            );
         }
         Ok(())
     }
@@ -7233,18 +7260,27 @@ mod tests {
             db.flush_collection("", "c").unwrap();
             arrived.recv_timeout(WAIT).unwrap();
             let handle = db.collection("", "c").unwrap();
+            // （已提交删除的条数，`again` 中仍有已提交删除的个数，`again` 中仍有任一删除的个数）。
             let records = || {
                 let collection = handle.read();
-                let p = collection.persistent().unwrap();
-                (p.committed_deletes.len(), p.visibility.delete_snapshot())
+                let visibility = &collection.persistent().unwrap().visibility;
+                // 锁外挑选时的那份引用已经放掉，批次之间的修改不会复制整张表（0057）。
+                assert_eq!(Arc::strong_count(visibility.committed_deletes()), 1);
+                let count = |deleted: &dyn Fn(&Pk) -> bool| {
+                    again.iter().filter(|id| deleted(&Pk::Int64(**id))).count()
+                };
+                (
+                    visibility.committed_deletes().len(),
+                    count(&|pk| visibility.committed_delete_seq(pk).is_some()),
+                    count(&|pk| visibility.latest_delete(pk).is_some()),
+                )
             };
-            let (committed, visible) = records();
+            let (committed, present, _) = records();
             assert_eq!(
-                (committed, visible.len()),
-                (0, ROWS as usize - crate::storage::reclaim::CHECK_ROWS)
+                committed,
+                ROWS as usize - crate::storage::reclaim::CHECK_ROWS
             );
-            assert!(again.iter().any(|id| visible.contains_key(&Pk::Int64(*id))));
-            assert!(!again.iter().all(|id| visible.contains_key(&Pk::Int64(*id))));
+            assert!(present > 0 && present < again.len());
             db.insert("", "c", batch(&again)).unwrap();
             db.delete("", "c", &keys(gone)).unwrap();
             assert_eq!(handle.read().count(), kept.len());
@@ -7260,14 +7296,25 @@ mod tests {
                 closer.join().unwrap();
                 assert!(!db.shutdown_failed());
                 // 剩下的批次被放弃，关闭不等它们做完。
-                assert!(records().1.len() > crate::storage::reclaim::CHECK_ROWS);
+                assert!(records().0 > crate::storage::reclaim::CHECK_ROWS);
             } else {
                 resume.send(()).unwrap();
                 let report = db.wait_for_reclaim("", "c", WAIT).unwrap();
                 assert_eq!((report.reclaimed, report.reclaim_failed), (1, 0));
                 // 只剩前台新写的那些删除。
-                let (_, visible) = records();
-                assert_eq!(visible.len(), gone.len());
+                let (committed, _, deleted) = records();
+                assert_eq!((committed, deleted), (0, gone.len()));
+                // 移除结束后收缩，已提交表不保留峰值容量。
+                assert_eq!(
+                    handle
+                        .read()
+                        .persistent()
+                        .unwrap()
+                        .visibility
+                        .delete_table_stats()
+                        .committed_bytes,
+                    0
+                );
                 assert_eq!(handle.read().count(), kept.len());
                 db.close();
             }
@@ -7279,6 +7326,206 @@ mod tests {
             drop(handle);
             db.close();
         }
+    }
+
+    /// 0057：已提交删除表与可见结果逐步对照一个独立的参照模型。模型不取自实现：已提交删除取自每次 flush 时这一代
+    /// 留下的 tombstone（同一代内被后来的插入覆盖的删除不留），与 delta 文件同源；可见判定取所有删除的最大序号。
+    /// 合并与回收的 GC 只会让表变小，有害的移除由逐键的可见判定（包括重开之后）发现。
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn committed_deletes_follow_a_reference_model() {
+        use std::collections::HashMap;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        const KEYS: i64 = 64;
+        const STEPS: usize = 220;
+        let mut reclaimed = 0;
+        let mut compacted = 0;
+        // （初始即有分区，主键为 VARCHAR）的四种组合；不带初始分区的两种在中途首次启用分区。
+        for (partitioned, varchar) in [(false, false), (true, false), (false, true), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let schema = {
+                let mut schema = basic_schema();
+                if varchar {
+                    schema.fields[0] = FieldSchema::new("id", DataType::VarChar);
+                    schema.fields[0].is_primary = true;
+                    schema.fields[0].max_length = Some(32);
+                }
+                schema
+            };
+            let pk = |id: i64| {
+                if varchar {
+                    Pk::VarChar(format!("doc-{id:04}"))
+                } else {
+                    Pk::Int64(id)
+                }
+            };
+            let batch = |ids: &[i64]| InsertBatch {
+                num_rows: ids.len(),
+                columns: vec![
+                    (
+                        "id".into(),
+                        if varchar {
+                            InputValues::Str(ids.iter().map(|id| format!("doc-{id:04}")).collect())
+                        } else {
+                            InputValues::Int(ids.to_vec())
+                        },
+                    ),
+                    (
+                        "v".into(),
+                        InputValues::FloatVector {
+                            dim: 2,
+                            values: vec![1.0; ids.len() * 2],
+                        },
+                    ),
+                ],
+            };
+            let mut db = test_db(root.path());
+            db.set_reclaim_policy(30, 4);
+            db.create_collection("", "c", schema).unwrap();
+            // 后一半主键只写进分区 p，前一半只写进 _default：同一主键不跨分区，模型无需分区语义。
+            let mut has_partition = partitioned;
+            if partitioned {
+                db.create_partition("", "c", "p").unwrap();
+            }
+            let mut rng = 0x5eed_u64 ^ u64::from(partitioned) << 1 ^ u64::from(varchar);
+            let mut next = |bound: u64| {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (rng >> 33) % bound
+            };
+            // 模型：主键 → 最后一次插入的序号；所有删除的最大序号；这一代的 tombstone；已提交删除。
+            let mut inserted: HashMap<i64, u64> = HashMap::new();
+            let mut deleted: HashMap<i64, u64> = HashMap::new();
+            let mut generation: HashMap<i64, u64> = HashMap::new();
+            let mut committed: HashMap<i64, u64> = HashMap::new();
+            let mut handle = db.collection("", "c").unwrap();
+            for step in 0..STEPS {
+                let choice = next(100);
+                let ids: Vec<i64> = {
+                    let n = 1 + next(8) as usize;
+                    let mut ids: Vec<i64> = (0..n).map(|_| next(KEYS as u64) as i64).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids
+                };
+                let latest = |handle: &CollectionHandle, id: i64| {
+                    handle
+                        .read()
+                        .persistent()
+                        .unwrap()
+                        .visibility
+                        .latest_delete(&pk(id))
+                };
+                if choice < 40 {
+                    let (low, high): (Vec<_>, Vec<_>) =
+                        ids.into_iter().partition(|id| *id < KEYS / 2);
+                    let high: Vec<_> = if has_partition { high } else { Vec::new() };
+                    for (ids, partition) in [(low, "_default"), (high, "p")] {
+                        if ids.is_empty() {
+                            continue;
+                        }
+                        db.insert_partition_with_pk_type("", "c", batch(&ids), partition)
+                            .unwrap();
+                        let seq = handle.read().persistent().unwrap().active.max_seq();
+                        for id in ids {
+                            inserted.insert(id, seq);
+                            generation.remove(&id);
+                        }
+                    }
+                } else if choice < 75 {
+                    let pks: Vec<_> = ids.iter().map(|id| pk(*id)).collect();
+                    db.delete("", "c", &pks).unwrap();
+                    for id in ids {
+                        // 插入与删除都在同一代、序号更大时 tombstone 才会出现；从实现读出这次删除的序号。
+                        let seq = latest(&handle, id).unwrap();
+                        if inserted.get(&id).is_none_or(|at| *at < seq) {
+                            deleted.insert(id, seq);
+                            generation.insert(id, seq);
+                        }
+                    }
+                } else if choice < 90 {
+                    db.flush_collection("", "c").unwrap();
+                    for (id, seq) in generation.drain() {
+                        let at = committed.entry(id).or_insert(seq);
+                        *at = (*at).max(seq);
+                    }
+                    let report = db.wait_for_reclaim("", "c", WAIT).unwrap();
+                    assert_eq!((report.failed, report.reclaim_failed), (0, 0));
+                } else if choice < 96 {
+                    let report = db.wait_for_reclaim("", "c", WAIT).unwrap();
+                    reclaimed += report.reclaimed;
+                    compacted += report.completed;
+                    drop(handle);
+                    // 正常关闭先 flush，这一代的 tombstone 同样成为已提交删除；关闭时崩溃则只同步 WAL，重开时回放，
+                    // 这一代的删除仍未提交。
+                    let crash = next(2) == 0;
+                    if crash {
+                        inject_close_finish_panic_once();
+                    }
+                    db.close();
+                    if !crash {
+                        for (id, seq) in generation.drain() {
+                            let at = committed.entry(id).or_insert(seq);
+                            *at = (*at).max(seq);
+                        }
+                    }
+                    drop(db);
+                    db = test_db(root.path());
+                    db.set_reclaim_policy(30, 4);
+                    handle = db.collection("", "c").unwrap();
+                    // 打开会调度维护；等它做完，下面才能断言没有别的已提交表引用。
+                    db.wait_for_reclaim("", "c", WAIT).unwrap();
+                } else if !has_partition {
+                    // 首次启用分区：已提交、冻结代与活跃代的删除都要原样移交。
+                    db.create_partition("", "c", "p").unwrap();
+                    has_partition = true;
+                }
+                let collection = handle.read();
+                let p = collection.persistent().unwrap();
+                let table = p.visibility.committed_deletes();
+                assert_eq!(Arc::strong_count(table), 1, "step {step}");
+                for id in 0..KEYS {
+                    let key = pk(id);
+                    let live = inserted
+                        .get(&id)
+                        .is_some_and(|at| deleted.get(&id).is_none_or(|d| d < at));
+                    assert_eq!(
+                        p.visibility.visible_data(&key, None).is_some(),
+                        live,
+                        "step {step} key {id}"
+                    );
+                    // 实现的已提交表是模型的子集，序号相同；缺的只能是 GC 移除的。
+                    if let Some(seq) = p.visibility.committed_delete_seq(&key) {
+                        assert_eq!(committed.get(&id), Some(&seq), "step {step} key {id}");
+                    }
+                }
+                let expected = (0..KEYS)
+                    .filter(|id| {
+                        inserted
+                            .get(id)
+                            .is_some_and(|at| deleted.get(id).is_none_or(|d| d < at))
+                    })
+                    .count();
+                assert_eq!(p.visibility.live_count(), expected, "step {step}");
+                assert_eq!(
+                    collection.count(),
+                    (0..KEYS)
+                        .filter(|id| inserted
+                            .get(id)
+                            .is_some_and(|at| deleted.get(id).is_none_or(|d| d < at)))
+                        .count(),
+                    "step {step}"
+                );
+            }
+            let report = db.wait_for_reclaim("", "c", WAIT).unwrap();
+            reclaimed += report.reclaimed;
+            compacted += report.completed;
+            drop(handle);
+            db.close();
+        }
+        // 随机序列确实走到了合并与回收（以及它们的 GC 与分批移除）。
+        assert!(reclaimed > 0 && compacted > 0, "{reclaimed} {compacted}");
     }
 
     /// 0041 第 3 步：HNSW 图的后台构建、落盘、重开读入、损坏重建与清理。

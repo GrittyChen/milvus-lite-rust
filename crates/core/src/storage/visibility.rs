@@ -1,6 +1,6 @@
 //! 跨 segment / memtable 的按主键有效位图；查询只读位，不做逐行版本判定。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::data::{Pk, PkMap};
@@ -318,6 +318,8 @@ pub enum VisibilityError {
     DuplicateSource(SourceId),
     #[error("source {0:?} does not exist")]
     UnknownSource(SourceId),
+    #[error("source {0:?} still has uncommitted deletes")]
+    UncommittedSource(SourceId),
     #[error("row {row} is outside source {source_id:?}")]
     RowOutOfRange { source_id: SourceId, row: usize },
     #[error("source {source_id:?} cannot shrink from {old} to {new}")]
@@ -353,9 +355,30 @@ pub struct Visibility {
     source_order: Vec<SourceId>,
     /// 最新的数据行；即使已被 tombstone 隐藏，仍保留它的 `_seq` 以处理乱序回放。
     latest_data: PkMap<RowLocation>,
-    /// 已提交或活跃的删除中的最大 `_seq`。
-    latest_delete: HashMap<Pk, u64>,
+    /// 每个主键已提交的最大删除序号，与 delta 文件同源，是已提交删除在内存中唯一的一份（0057）。
+    committed: Arc<PkMap<u64>>,
+    /// 活跃代与冻结代尚未提交的删除，按来源分开；插入覆盖删除后旧删除仍留在这里，它比新行序号小，不影响判定。
+    pending: BTreeMap<SourceId, PkMap<u64>>,
     live_count: usize,
+}
+
+/// 修改已提交删除表的唯一入口。分批移除过期记录时锁外持有的引用必须在修改之前释放，否则整张表会被复制。
+pub(crate) fn committed_mut(table: &mut Arc<PkMap<u64>>) -> &mut PkMap<u64> {
+    debug_assert_eq!(
+        Arc::strong_count(table),
+        1,
+        "committed delete table is shared while being modified"
+    );
+    Arc::make_mut(table)
+}
+
+/// 删除表的容量与字节（0057 的组件测量）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeleteTableStats {
+    pub committed_entries: usize,
+    pub committed_bytes: usize,
+    pub pending_entries: usize,
+    pub pending_bytes: usize,
 }
 
 impl Visibility {
@@ -392,7 +415,6 @@ impl Visibility {
             .partitions
             .as_mut()
             .ok_or(VisibilityError::PartitionModeRequired(0))?;
-        parts.commit_deletes(old)?;
         parts.replace_sources(
             &[partitions::SourceReplacement {
                 source: old,
@@ -412,15 +434,15 @@ impl Visibility {
     }
     pub(crate) fn is_sparse(&self) -> bool {
         self.latest_data.is_sparse()
-            || crate::data::is_sparse(&self.latest_delete)
+            || self.committed.is_sparse()
             || self.partitions.as_ref().is_some_and(|p| p.is_sparse())
     }
 
     /// 大量主键移除之后归还主键表的空置容量。
     pub(crate) fn shrink_sparse(&mut self) {
         self.latest_data.shrink_sparse();
-        if crate::data::is_sparse(&self.latest_delete) {
-            self.latest_delete.shrink_to_fit();
+        if self.committed.is_sparse() {
+            committed_mut(&mut self.committed).shrink_sparse();
         }
         if let Some(partitions) = &mut self.partitions {
             partitions.shrink_sparse();
@@ -434,11 +456,15 @@ impl Visibility {
             .map_or(self.latest_data.capacity(), |p| p.index_capacity())
     }
 
-    pub(crate) fn release_version_index_for_rebuild(&mut self) -> PkMap<RowLocation> {
+    /// 首次启用分区：交出主键位置表（清空后复用其容量）与整张已提交删除表；未提交的删除由调用方从各代
+    /// memtable 重新载入。
+    pub(crate) fn release_for_partition_rebuild(
+        &mut self,
+    ) -> (PkMap<RowLocation>, Arc<PkMap<u64>>) {
         let mut index = std::mem::take(&mut self.latest_data);
         index.clear();
-        self.latest_delete = HashMap::new();
-        index
+        self.pending.clear();
+        (index, std::mem::take(&mut self.committed))
     }
     pub fn is_partitioned(&self) -> bool {
         self.partitions.is_some()
@@ -448,7 +474,8 @@ impl Visibility {
         self.sources.clear();
         self.source_order.clear();
         self.latest_data = PkMap::default();
-        self.latest_delete = HashMap::new();
+        self.committed = Arc::default();
+        self.pending.clear();
         self.live_count = 0;
         self.partitions = Some(Box::new(partitions));
     }
@@ -501,7 +528,7 @@ impl Visibility {
         if let Some(parts) = self.partitions.as_mut() {
             return parts.delete(source, pk, seq).map_err(Into::into);
         }
-        self.apply_delete(pk, seq)
+        self.apply_pending_delete(source, pk, seq)
     }
 
     pub fn apply_partition_row(
@@ -536,11 +563,95 @@ impl Visibility {
         &self.source_order
     }
 
-    pub(crate) fn delete_snapshot(&self) -> HashMap<Pk, u64> {
-        if let Some(parts) = &self.partitions {
-            return parts.delete_snapshot();
+    /// 已提交删除表；分批移除过期记录时在锁外遍历它的一份引用。
+    pub(crate) fn committed_deletes(&self) -> &Arc<PkMap<u64>> {
+        match &self.partitions {
+            Some(parts) => parts.committed_deletes(),
+            None => &self.committed,
         }
-        self.latest_delete.clone()
+    }
+
+    /// 主键已提交的最大删除序号；未提交的删除不算，崩溃后它可能丢失（0011）。
+    pub(crate) fn committed_delete_seq(&self, pk: &Pk) -> Option<u64> {
+        self.committed_deletes().get(pk).copied()
+    }
+
+    pub fn delete_table_stats(&self) -> DeleteTableStats {
+        let (committed, pending) = match &self.partitions {
+            Some(parts) => (parts.committed_deletes(), parts.pending_deletes()),
+            None => (&self.committed, &self.pending),
+        };
+        DeleteTableStats {
+            committed_entries: committed.len(),
+            committed_bytes: committed.table_bytes(),
+            pending_entries: pending.values().map(PkMap::len).sum(),
+            pending_bytes: pending.values().map(PkMap::table_bytes).sum(),
+        }
+    }
+
+    /// flush 发布中 manifest 提交之后、替换来源之前调用：该来源的未提交删除作废，已提交表按这一代的
+    /// tombstone 并入（与 delta 文件同源）。插入覆盖删除时 memtable 会摘除 tombstone，未提交表却仍留着，
+    /// 所以不能直接把未提交表并进去。
+    pub fn commit_deletes<'a>(
+        &mut self,
+        source: SourceId,
+        tombstones: impl Iterator<Item = (&'a Pk, u64)> + Clone,
+    ) -> Result<(), VisibilityError> {
+        if let Some(parts) = self.partitions.as_mut() {
+            return parts.commit_deletes(source, tombstones).map_err(Into::into);
+        }
+        let pending = self.pending.remove(&source).unwrap_or_default();
+        let mut matched = 0;
+        let mut extra = Vec::new();
+        for (pk, seq) in tombstones.clone() {
+            if pending.get(pk) == Some(&seq) {
+                matched += 1;
+            } else {
+                extra.push((pk.clone(), seq));
+            }
+        }
+        let committed = committed_mut(&mut self.committed);
+        // tombstone 来自 memtable 按主键的映射，主键互不重复，matched 因此不会重复计数。
+        // 两者通常一致。未提交表的每一条都与 tombstone 相同时，它就是 tombstone 的子集，整表移入，其余
+        // tombstone 逐条并入；否则逐条并入全部 tombstone。不一致的主键按新的最大删除序号重新判定最新行，
+        // 不依赖「两者相同」的推理。
+        let mut changed: Vec<Pk> = if matched == pending.len() {
+            committed.merge_max(pending);
+            for (pk, seq) in &extra {
+                committed.insert_max(pk, *seq);
+            }
+            Vec::new()
+        } else {
+            for (pk, seq) in tombstones {
+                committed.insert_max(pk, seq);
+            }
+            pending.into_entries().map(|(pk, _)| pk).collect()
+        };
+        changed.extend(extra.into_iter().map(|(pk, _)| pk));
+        for pk in &changed {
+            self.refresh_latest(pk)?;
+        }
+        Ok(())
+    }
+
+    /// 最新行存活当且仅当没有序号更大的删除。
+    fn refresh_latest(&mut self, pk: &Pk) -> Result<(), VisibilityError> {
+        let Some(at) = self.latest_data.get(pk).copied() else {
+            return Ok(());
+        };
+        let live = self
+            .latest_delete(pk)
+            .is_none_or(|deleted| deleted <= at.seq);
+        let bits = self.source_mut(at.source)?;
+        if bits.get(at.row) != live {
+            bits.set(at.row, live);
+            if live {
+                self.live_count += 1;
+            } else {
+                self.live_count -= 1;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn drop_partition_sources(
@@ -745,33 +856,48 @@ impl Visibility {
         Ok(())
     }
 
-    /// 移除一批已无作用的删除记录；之后又被更新的不动。
-    pub(crate) fn forget_deletes(&mut self, stale: &[(Pk, u64)]) -> Result<(), String> {
+    /// 移除一批已无作用的已提交删除记录；之后又被更新的不动。
+    pub(crate) fn forget_deletes(
+        &mut self,
+        stale: crate::data::PkEntriesBatch<'_, u64>,
+    ) -> Result<(), String> {
         if let Some(parts) = self.partitions.as_mut() {
             return parts
                 .forget_deletes(stale)
                 .map_err(|error| error.to_string());
         }
-        for (pk, seq) in stale {
-            if self.latest_delete.get(pk) == Some(seq) {
-                self.latest_delete.remove(pk);
+        let committed = committed_mut(&mut self.committed);
+        for (pk, seq) in stale.iter() {
+            if committed.get_ref(pk) == Some(&seq) {
+                committed.remove_ref(pk);
             }
         }
         Ok(())
     }
 
-    pub(crate) fn gc_deletes(
-        &mut self,
-        threshold: Option<u64>,
-        committed: u64,
-    ) -> Result<(), String> {
+    /// 稀疏时收缩已提交删除表；分批移除结束后调用。
+    pub(crate) fn shrink_committed_deletes(&mut self) {
+        let table = match self.partitions.as_mut() {
+            Some(parts) => parts.committed_deletes_mut(),
+            None => &mut self.committed,
+        };
+        if table.is_sparse() {
+            committed_mut(table).shrink_sparse();
+        }
+    }
+
+    /// tombstone GC 只作用于已提交表。只在 `can_compact` 成立时执行（0010），此时尚未提交的删除序号都大于
+    /// `current_seq`、都在未提交表中，本来就不在 GC 范围内。
+    pub(crate) fn gc_deletes(&mut self, threshold: Option<u64>) -> Result<(), String> {
         if let Some(parts) = self.partitions.as_mut() {
             return parts
                 .gc_committed_before(threshold)
                 .map_err(|error| error.to_string());
         }
-        self.latest_delete
-            .retain(|_, seq| *seq > committed || threshold.is_some_and(|t| *seq >= t));
+        let committed = committed_mut(&mut self.committed);
+        committed.retain(|seq| threshold.is_some_and(|t| *seq >= t));
+        // 删除重负载后不能让已过期表长期保留峰值桶容量。
+        committed.shrink_sparse();
         Ok(())
     }
 
@@ -852,11 +978,17 @@ impl Visibility {
         self.latest_data.get(pk).copied()
     }
 
+    /// 已提交与各未提交删除中的最大序号。
     pub fn latest_delete(&self, pk: &Pk) -> Option<u64> {
         if let Some(parts) = &self.partitions {
             return parts.latest_delete(pk);
         }
-        self.latest_delete.get(pk).copied()
+        self.committed
+            .get(pk)
+            .copied()
+            .into_iter()
+            .chain(self.pending.values().filter_map(|map| map.get(pk).copied()))
+            .max()
     }
 
     pub fn is_live(&self, source: SourceId, row: usize) -> Option<bool> {
@@ -921,7 +1053,6 @@ impl Visibility {
                 .iter()
                 .map(|&id| if id == old { new } else { id })
                 .collect();
-            parts.commit_deletes(old)?;
             return parts
                 .replace_sources(
                     &inputs,
@@ -933,6 +1064,10 @@ impl Visibility {
         }
         if self.sources.contains_key(&new) {
             return Err(VisibilityError::DuplicateSource(new));
+        }
+        // 调用方须先经 commit_deletes 提交这一来源的删除，否则它们会随来源一起丢失。
+        if self.pending.contains_key(&old) {
+            return Err(VisibilityError::UncommittedSource(old));
         }
         let old_bits = self.source(old)?;
         if mapping.len() != old_bits.len {
@@ -1029,7 +1164,7 @@ impl Visibility {
             self.source_mut(old.source)?.set(old.row, false);
             self.live_count -= 1;
         }
-        let deleted_after = self.latest_delete.get(&pk).is_some_and(|t| *t > seq);
+        let deleted_after = self.latest_delete(&pk).is_some_and(|t| t > seq);
         if !deleted_after {
             self.source_mut(source)?.set(row, true);
             self.live_count += 1;
@@ -1039,17 +1174,39 @@ impl Visibility {
         Ok(())
     }
 
+    /// 载入一条已提交的删除（恢复时来自 delta 文件）。
     /// 已提交 delta 与数据行同 seq 时数据可见（3.x DeltaIndex.is_deleted 用严格大于）；
     /// 同一 MemTable 内的平局由 MemTable 先按操作顺序拦截。
     pub fn apply_delete(&mut self, pk: Pk, seq: u64) -> Result<(), VisibilityError> {
         if let Some(parts) = self.partitions.as_mut() {
             return parts.committed_delete(pk, seq).map_err(Into::into);
         }
-        if self.latest_delete.get(&pk).is_some_and(|old| *old >= seq) {
+        if self.committed.get(&pk).is_some_and(|old| *old >= seq) {
             return Ok(());
         }
-        self.latest_delete.insert(pk.clone(), seq);
-        if let Some(row) = self.latest_data.get(&pk).copied()
+        committed_mut(&mut self.committed).insert(pk.clone(), seq);
+        self.hide_latest(&pk, seq)
+    }
+
+    /// 来源 `source`（活跃代）上的一条未提交删除。
+    fn apply_pending_delete(
+        &mut self,
+        source: SourceId,
+        pk: Pk,
+        seq: u64,
+    ) -> Result<(), VisibilityError> {
+        if self.latest_delete(&pk).is_some_and(|old| old >= seq) {
+            return Ok(());
+        }
+        self.pending
+            .entry(source)
+            .or_default()
+            .insert(pk.clone(), seq);
+        self.hide_latest(&pk, seq)
+    }
+
+    fn hide_latest(&mut self, pk: &Pk, seq: u64) -> Result<(), VisibilityError> {
+        if let Some(row) = self.latest_data.get(pk).copied()
             && seq > row.seq
             && self.source(row.source)?.get(row.row)
         {
@@ -1520,5 +1677,116 @@ mod tests {
             let mut empty = SourceBits::new(len);
             empty.filter_live_in_place(|_| panic!("empty bitmap must not invoke predicate"));
         }
+    }
+
+    /// 提交时以 tombstone 为准：未提交表多出的删除作废，tombstone 多出的删除生效，两种情况下最新行都按新的最大
+    /// 删除序号重新判定；未提交的删除从不进入已提交表。
+    #[test]
+    fn commit_takes_tombstones_and_rejudges_rows_where_pending_differs() {
+        for partitioned in [false, true] {
+            let mut vis = if partitioned {
+                Visibility::new_partitioned()
+            } else {
+                Visibility::default()
+            };
+            vis.add_source(SourceId(1), 2).unwrap();
+            vis.apply_row(Pk::Int64(1), 1, SourceId(1), 0).unwrap();
+            vis.apply_row(Pk::Int64(2), 2, SourceId(1), 1).unwrap();
+            vis.add_source(SourceId(2), 0).unwrap();
+            vis.apply_local_delete(SourceId(2), Pk::Int64(1), 3)
+                .unwrap();
+            assert_eq!(vis.live_count(), 1);
+            assert_eq!(vis.committed_delete_seq(&Pk::Int64(1)), None);
+            assert_eq!(vis.delete_table_stats().pending_entries, 1);
+            vis.freeze_source(SourceId(2)).unwrap();
+            // 主键 1 的删除不在 tombstone 中，主键 2 的删除只在 tombstone 中。
+            let two = Pk::Int64(2);
+            vis.commit_deletes(SourceId(2), std::iter::once((&two, 4)))
+                .unwrap();
+            let stats = vis.delete_table_stats();
+            assert_eq!((stats.committed_entries, stats.pending_entries), (1, 0));
+            assert_eq!(vis.committed_delete_seq(&two), Some(4));
+            assert_eq!(vis.latest_delete(&Pk::Int64(1)), None);
+            assert_eq!(vis.is_live(SourceId(1), 0), Some(true), "{partitioned}");
+            assert_eq!(vis.is_live(SourceId(1), 1), Some(false), "{partitioned}");
+            assert_eq!(vis.live_count(), 1);
+        }
+    }
+
+    /// 未提交表是 tombstone 的子集时整表移入，已提交表原有的条目保留，多出的 tombstone 逐条并入并重新判定。
+    #[test]
+    fn commit_moves_pending_when_it_is_a_subset_of_tombstones() {
+        for partitioned in [false, true] {
+            let mut vis = if partitioned {
+                Visibility::new_partitioned()
+            } else {
+                Visibility::default()
+            };
+            vis.add_source(SourceId(1), 2).unwrap();
+            vis.apply_row(Pk::Int64(1), 1, SourceId(1), 0).unwrap();
+            vis.apply_row(Pk::Int64(2), 2, SourceId(1), 1).unwrap();
+            vis.apply_delete(Pk::Int64(9), 1).unwrap();
+            vis.add_source(SourceId(2), 0).unwrap();
+            vis.apply_local_delete(SourceId(2), Pk::Int64(1), 3)
+                .unwrap();
+            vis.freeze_source(SourceId(2)).unwrap();
+            let tombstones = [(Pk::Int64(1), 3), (Pk::Int64(2), 4)];
+            vis.commit_deletes(SourceId(2), tombstones.iter().map(|(pk, seq)| (pk, *seq)))
+                .unwrap();
+            let stats = vis.delete_table_stats();
+            assert_eq!((stats.committed_entries, stats.pending_entries), (3, 0));
+            for (pk, seq) in [(9, 1), (1, 3), (2, 4)] {
+                assert_eq!(vis.committed_delete_seq(&Pk::Int64(pk)), Some(seq));
+            }
+            assert_eq!(vis.is_live(SourceId(1), 0), Some(false), "{partitioned}");
+            assert_eq!(vis.is_live(SourceId(1), 1), Some(false), "{partitioned}");
+            assert_eq!(vis.live_count(), 0);
+        }
+    }
+
+    /// 首次启用分区时整张已提交表原样移交，不复制；分批移除只动序号仍相同的条目。
+    #[test]
+    fn committed_table_moves_to_partitions_and_forgets_only_unchanged_entries() {
+        let mut vis = Visibility::default();
+        vis.add_source(SourceId(1), 1).unwrap();
+        vis.apply_row(Pk::Int64(1), 1, SourceId(1), 0).unwrap();
+        vis.apply_delete(Pk::Int64(1), 2).unwrap();
+        vis.apply_delete(Pk::Int64(7), 5).unwrap();
+        let table = Arc::as_ptr(vis.committed_deletes());
+        let (index, committed) = vis.release_for_partition_rebuild();
+        assert_eq!(Arc::as_ptr(&committed), table);
+        let mut parts = partitions::PartitionVisibility::with_reused_index(index, committed);
+        parts
+            .register_source(SourceId(1), 1, partitions::SourceKind::Immutable(0))
+            .unwrap();
+        parts
+            .load_candidate(
+                Pk::Int64(1),
+                partitions::PartitionRow {
+                    partition: 0,
+                    location: RowLocation {
+                        source: SourceId(1),
+                        row: 0,
+                        seq: 1,
+                    },
+                },
+            )
+            .unwrap();
+        vis.enable_partitions(parts);
+        assert_eq!(Arc::as_ptr(vis.committed_deletes()), table);
+        assert_eq!(vis.live_count(), 0);
+        // 挑选之后序号变了的（这里是 4 对 5）不动，主键已不在表中的跳过。
+        let stale = crate::data::PkEntries {
+            ints: vec![(7, 4), (8, 9), (7, 5)],
+            strings: Vec::new(),
+        };
+        let mut batches = stale.batches(2);
+        vis.forget_deletes(batches.next().unwrap()).unwrap();
+        assert_eq!(vis.committed_delete_seq(&Pk::Int64(7)), Some(5));
+        vis.forget_deletes(batches.next().unwrap()).unwrap();
+        assert!(batches.next().is_none());
+        assert_eq!(vis.committed_delete_seq(&Pk::Int64(7)), None);
+        assert_eq!(vis.committed_delete_seq(&Pk::Int64(1)), Some(2));
+        assert_eq!(vis.delete_table_stats().committed_entries, 1);
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{RowLocation, SourceBits, SourceId, VisibilitySnapshot};
+use super::{RowLocation, SourceBits, SourceId, VisibilitySnapshot, committed_mut};
 use crate::data::{Pk, PkMap, PkRef};
 use crate::schema::DataType;
 
@@ -67,7 +67,7 @@ pub struct PartitionVisibility {
     extra: PkMap<Vec<RowLocation>>,
     active: Option<SourceId>,
     pending_deletes: BTreeMap<SourceId, PkMap<u64>>,
-    committed_deletes: HashMap<Pk, u64>,
+    committed_deletes: Arc<PkMap<u64>>,
     local: BTreeMap<(SourceId, PartitionId), LocalBits>,
     shadows: BTreeMap<(SourceId, PartitionId), Arc<SparseWords>>,
     stats: PartitionVisibilityStats,
@@ -102,9 +102,15 @@ impl PartitionVisibility {
             Err(error("source is not active"))
         }
     }
-    pub(crate) fn with_reused_index(index: PkMap<RowLocation>) -> Self {
+    /// 首次启用分区：复用非分区可见性的位置表容量，并整体接过已提交删除表。已提交删除先于候选行就位，
+    /// 载入候选行时的判定就已包含它们。
+    pub(crate) fn with_reused_index(
+        index: PkMap<RowLocation>,
+        committed_deletes: Arc<PkMap<u64>>,
+    ) -> Self {
         Self {
             data: index,
+            committed_deletes,
             ..Self::default()
         }
     }
@@ -115,6 +121,14 @@ impl PartitionVisibility {
             .copied()
             .into_iter()
             .chain(self.extra.get(pk).into_iter().flatten().copied())
+    }
+
+    fn locations_ref<'a>(&'a self, pk: PkRef<'a>) -> impl Iterator<Item = RowLocation> + 'a {
+        self.data
+            .get_ref(pk)
+            .copied()
+            .into_iter()
+            .chain(self.extra.get_ref(pk).into_iter().flatten().copied())
     }
     pub(super) fn source_partition(&self, id: SourceId) -> Option<PartitionId> {
         match self.sources.get(&id)?.kind {
@@ -133,17 +147,16 @@ impl PartitionVisibility {
         self.deleted(pk)
     }
 
-    pub(super) fn delete_snapshot(&self) -> HashMap<Pk, u64> {
-        let mut result = self.committed_deletes.clone();
-        for map in self.pending_deletes.values().cloned() {
-            for (pk, seq) in map.into_entries() {
-                result
-                    .entry(pk)
-                    .and_modify(|old| *old = (*old).max(seq))
-                    .or_insert(seq);
-            }
-        }
-        result
+    pub(super) fn committed_deletes(&self) -> &Arc<PkMap<u64>> {
+        &self.committed_deletes
+    }
+
+    pub(super) fn committed_deletes_mut(&mut self) -> &mut Arc<PkMap<u64>> {
+        &mut self.committed_deletes
+    }
+
+    pub(super) fn pending_deletes(&self) -> &BTreeMap<SourceId, PkMap<u64>> {
+        &self.pending_deletes
     }
 
     pub(crate) fn load_pending_delete(&mut self, source: SourceId, pk: Pk, seq: u64) -> Result<()> {
@@ -584,7 +597,7 @@ impl PartitionVisibility {
         }
         let old = self.data_rows(&pk);
         let old_delete = self.deleted(&pk);
-        self.committed_deletes.insert(pk.clone(), seq);
+        committed_mut(&mut self.committed_deletes).insert(pk.clone(), seq);
         self.update(&pk, old.clone(), old, old_delete)
     }
 
@@ -600,7 +613,12 @@ impl PartitionVisibility {
         Ok(())
     }
 
-    pub fn commit_deletes(&mut self, source: SourceId) -> Result<()> {
+    /// 见 [`super::Visibility::commit_deletes`]：未提交表作废，已提交表按这一代的 tombstone 并入。
+    pub fn commit_deletes<'a>(
+        &mut self,
+        source: SourceId,
+        tombstones: impl Iterator<Item = (&'a Pk, u64)> + Clone,
+    ) -> Result<()> {
         if self
             .sources
             .get(&source)
@@ -608,12 +626,53 @@ impl PartitionVisibility {
         {
             return Err(error("commit source is not frozen"));
         }
-        if let Some(deletes) = self.pending_deletes.remove(&source) {
-            for (pk, seq) in deletes.into_entries() {
-                self.committed_deletes
-                    .entry(pk)
-                    .and_modify(|old| *old = (*old).max(seq))
-                    .or_insert(seq);
+        let pending = self.pending_deletes.get(&source);
+        let mut matched = 0;
+        let mut same = true;
+        for (pk, seq) in tombstones.clone() {
+            if pending.and_then(|map| map.get(pk)) == Some(&seq) {
+                matched += 1;
+            } else {
+                same = false;
+            }
+        }
+        same &= matched == pending.map_or(0, PkMap::len);
+        // 两者通常一致：并入不改变任何主键的最大删除序号。不一致时先记下各主键并入前的判定输入，改完再逐个
+        // 经 update 重新判定（不同主键互相独立），不依赖「两者一致」的推理。
+        let affected: Vec<_> = if same {
+            Vec::new()
+        } else {
+            let keys: HashSet<Pk> = tombstones
+                .clone()
+                .map(|(pk, _)| pk.clone())
+                .chain(
+                    pending
+                        .into_iter()
+                        .flat_map(|map| map.iter().map(|(pk, _)| pk.to_pk())),
+                )
+                .collect();
+            keys.into_iter()
+                .map(|pk| {
+                    let rows = self.data_rows(&pk);
+                    let deleted = self.deleted(&pk);
+                    (pk, rows, deleted)
+                })
+                .collect()
+        };
+        let pending = self.pending_deletes.remove(&source);
+        let committed = committed_mut(&mut self.committed_deletes);
+        // 一致时未提交表与 tombstone 是同一组条目，整表移入，不逐条复制主键。
+        match pending {
+            Some(pending) if same => committed.merge_max(pending),
+            _ => {
+                for (pk, seq) in tombstones {
+                    committed.insert_max(pk, seq);
+                }
+            }
+        }
+        for (pk, rows, old_delete) in affected {
+            if self.deleted(&pk) != old_delete {
+                self.update(&pk, rows.clone(), rows, old_delete)?;
             }
         }
         Ok(())
@@ -953,16 +1012,14 @@ impl PartitionVisibility {
     }
 
     pub(super) fn is_sparse(&self) -> bool {
-        self.data.is_sparse()
-            || self.extra.is_sparse()
-            || crate::data::is_sparse(&self.committed_deletes)
+        self.data.is_sparse() || self.extra.is_sparse() || self.committed_deletes.is_sparse()
     }
 
     pub(super) fn shrink_sparse(&mut self) {
         self.data.shrink_sparse();
         self.extra.shrink_sparse();
-        if crate::data::is_sparse(&self.committed_deletes) {
-            self.committed_deletes.shrink_to_fit();
+        if self.committed_deletes.is_sparse() {
+            committed_mut(&mut self.committed_deletes).shrink_sparse();
         }
     }
 
@@ -972,35 +1029,43 @@ impl PartitionVisibility {
     }
 
     pub fn gc_committed_before(&mut self, minimum: Option<u64>) -> Result<()> {
-        let removed: Vec<_> = self
+        let removed = self
             .committed_deletes
-            .iter()
-            .filter(|(_, seq)| minimum.is_none_or(|min| **seq < min))
-            .map(|(pk, seq)| (pk.clone(), *seq))
-            .collect();
-        self.forget_deletes(&removed)
+            .select(|seq| minimum.is_none_or(|min| *seq < min));
+        for batch in removed.batches(usize::MAX) {
+            self.forget_deletes(batch)?;
+        }
+        // 删除重负载后不能让已过期表长期保留峰值桶容量。
+        if self.committed_deletes.is_sparse() {
+            committed_mut(&mut self.committed_deletes).shrink_sparse();
+        }
+        Ok(())
     }
 
     /// 移除已提交的删除记录；序号已变的不动。
-    pub fn forget_deletes(&mut self, removed: &[(Pk, u64)]) -> Result<()> {
-        for (pk, seq) in removed {
-            if self.locations(pk).any(|row| row.seq < *seq) {
+    pub(crate) fn forget_deletes(
+        &mut self,
+        removed: crate::data::PkEntriesBatch<'_, u64>,
+    ) -> Result<()> {
+        for (pk, seq) in removed.iter() {
+            if self.locations_ref(pk).any(|row| row.seq < seq) {
                 return Err(error("delete GC could revive a physical candidate"));
             }
         }
-        for (pk, seq) in removed {
-            if self.committed_deletes.get(pk) != Some(seq) {
+        for (pk, seq) in removed.iter() {
+            if self.committed_deletes.get_ref(pk) != Some(&seq) {
                 continue;
             }
             // 已没有任何数据行的主键不影响有效位，不必逐个走更新。
-            if self.data.get(pk).is_none() {
-                self.committed_deletes.remove(pk);
+            if self.data.get_ref(pk).is_none() {
+                committed_mut(&mut self.committed_deletes).remove_ref(pk);
                 continue;
             }
-            let old = self.data_rows(pk);
-            let old_delete = self.deleted(pk);
-            self.committed_deletes.remove(pk);
-            self.update(pk, old.clone(), old, old_delete)?;
+            let pk = pk.to_pk();
+            let old = self.data_rows(&pk);
+            let old_delete = self.deleted(&pk);
+            committed_mut(&mut self.committed_deletes).remove(&pk);
+            self.update(&pk, old.clone(), old, old_delete)?;
         }
         Ok(())
     }

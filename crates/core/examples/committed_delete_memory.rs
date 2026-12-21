@@ -1,4 +1,5 @@
-//! 独立删除表的组件 RSS 诊断；使用与 runtime 相同的 HashMap<Pk,u64>，不代表整库 RSS。
+//! 0011 时独立删除表的组件 RSS 诊断；使用 1.5.0 及以前 runtime 的 HashMap<Pk,u64>（0057 已改为由可见性的
+//! 已提交表承担，现在的测量见 delete_table_memory），不代表整库 RSS。
 use milvus_lite_core::Pk;
 use std::collections::HashMap;
 use std::io::{self, Write};

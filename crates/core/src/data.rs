@@ -244,6 +244,151 @@ impl<V> PkMap<V> {
             _ => unreachable!("validated primary key is Int64 or VarChar"),
         }
     }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (PkRef<'_>, &V)> {
+        self.ints
+            .iter()
+            .map(|(key, value)| (PkRef::Int64(*key), value))
+            .chain(
+                self.strings
+                    .iter()
+                    .map(|(key, value)| (PkRef::VarChar(key.as_str()), value)),
+            )
+    }
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
+        self.ints.retain(|_, value| keep(value));
+        self.strings.retain(|_, value| keep(value));
+    }
+    /// 满足条件的条目按主键类型分别复制出来；Int64 条目 16 字节，不按 `Pk` 的 24 字节占位。
+    pub(crate) fn select(&self, pick: impl Fn(&V) -> bool) -> PkEntries<V>
+    where
+        V: Copy,
+    {
+        PkEntries {
+            ints: self
+                .ints
+                .iter()
+                .filter(|(_, value)| pick(value))
+                .map(|(key, value)| (*key, *value))
+                .collect(),
+            strings: self
+                .strings
+                .iter()
+                .filter(|(_, value)| pick(value))
+                .map(|(key, value)| (key.clone(), *value))
+                .collect(),
+        }
+    }
+    /// 两张哈希表自身的字节数（桶数组与控制字节）加上键字符串的堆空间，不含分配器的取整。
+    pub fn table_bytes(&self) -> usize {
+        hash_table_bytes::<i64, V>(self.ints.capacity())
+            + hash_table_bytes::<String, V>(self.strings.capacity())
+            + self.strings.keys().map(String::capacity).sum::<usize>()
+    }
+}
+
+impl PkMap<u64> {
+    /// 按序号取大并入一条。
+    pub(crate) fn insert_max(&mut self, key: &Pk, seq: u64) {
+        let slot = match key {
+            Pk::Int64(k) => self.ints.entry(*k).or_insert(seq),
+            Pk::VarChar(k) => match self.strings.get_mut(k.as_str()) {
+                Some(slot) => slot,
+                None => {
+                    self.strings.insert(k.clone(), seq);
+                    return;
+                }
+            },
+        };
+        *slot = (*slot).max(seq);
+    }
+
+    /// 按序号取大并入整张表，键按值移入、不复制；本表为空时直接接过对方的表。
+    pub(crate) fn merge_max(&mut self, other: PkMap<u64>) {
+        if self.len() == 0 {
+            *self = other;
+            return;
+        }
+        self.ints.reserve(other.ints.len());
+        self.strings.reserve(other.strings.len());
+        for (key, seq) in other.ints {
+            let slot = self.ints.entry(key).or_insert(seq);
+            *slot = (*slot).max(seq);
+        }
+        for (key, seq) in other.strings {
+            let slot = self.strings.entry(key).or_insert(seq);
+            *slot = (*slot).max(seq);
+        }
+    }
+}
+
+/// 标准库哈希表（hashbrown）在给定容量下申请的字节数：桶数是 2 的幂，桶数不少于 8 时装载上限为 7/8，
+/// 每个桶一个条目加一个控制字节，另有一组尾部控制字节（按 SSE2 的 16 字节计，其他平台为 8，相差可忽略）。
+pub fn hash_table_bytes<K, V>(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = if capacity < 8 {
+        (capacity + 1).next_power_of_two()
+    } else {
+        (capacity * 8 / 7).next_power_of_two()
+    };
+    buckets * std::mem::size_of::<(K, V)>() + buckets + 16
+}
+
+/// [`PkMap::select`] 的结果：按主键类型分开存放，分批处理时逐批取用。
+#[derive(Debug, Default)]
+pub(crate) struct PkEntries<V> {
+    pub(crate) ints: Vec<(i64, V)>,
+    pub(crate) strings: Vec<(String, V)>,
+}
+
+/// [`PkEntries`] 的一批。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PkEntriesBatch<'a, V> {
+    Ints(&'a [(i64, V)]),
+    Strings(&'a [(String, V)]),
+}
+
+impl<V> PkEntries<V> {
+    pub(crate) fn len(&self) -> usize {
+        self.ints.len() + self.strings.len()
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ints.is_empty() && self.strings.is_empty()
+    }
+    /// 暂存占用的字节（向量容量加主键字符串的堆空间），用于诊断挑选阶段的瞬时内存。
+    pub(crate) fn staged_bytes(&self) -> usize {
+        self.ints.capacity() * std::mem::size_of::<(i64, V)>()
+            + self.strings.capacity() * std::mem::size_of::<(String, V)>()
+            + self
+                .strings
+                .iter()
+                .map(|(key, _)| key.capacity())
+                .sum::<usize>()
+    }
+    pub(crate) fn batches(&self, size: usize) -> impl Iterator<Item = PkEntriesBatch<'_, V>> {
+        self.ints
+            .chunks(size)
+            .map(PkEntriesBatch::Ints)
+            .chain(self.strings.chunks(size).map(PkEntriesBatch::Strings))
+    }
+}
+
+impl<V: Copy> PkEntriesBatch<'_, V> {
+    pub(crate) fn iter(&self) -> Box<dyn Iterator<Item = (PkRef<'_>, V)> + '_> {
+        match self {
+            Self::Ints(entries) => Box::new(
+                entries
+                    .iter()
+                    .map(|(key, value)| (PkRef::Int64(*key), *value)),
+            ),
+            Self::Strings(entries) => Box::new(
+                entries
+                    .iter()
+                    .map(|(key, value)| (PkRef::VarChar(key.as_str()), *value)),
+            ),
+        }
+    }
 }
 
 /// 按字段类型存储的一列。
@@ -698,6 +843,36 @@ pub fn check_column_len(name: &str, values: &InputValues, n: usize) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_max_keeps_the_larger_seq_per_key() {
+        let s = |k: &str| Pk::VarChar(k.to_string());
+        let mut other = PkMap::default();
+        other.insert(Pk::Int64(1), 5);
+        other.insert(s("a"), 7);
+        let mut empty = PkMap::default();
+        empty.merge_max(other);
+        assert_eq!(empty.get(&Pk::Int64(1)), Some(&5));
+        assert_eq!(empty.get(&s("a")), Some(&7));
+
+        let mut other = PkMap::default();
+        other.insert(Pk::Int64(1), 3);
+        other.insert(Pk::Int64(2), 9);
+        other.insert(s("a"), 8);
+        other.insert(s("b"), 1);
+        empty.merge_max(other);
+        let mut got: Vec<_> = empty.into_entries().collect();
+        got.sort_by_key(|(pk, _)| format!("{pk:?}"));
+        assert_eq!(
+            got,
+            vec![
+                (Pk::Int64(1), 5),
+                (Pk::Int64(2), 9),
+                (s("a"), 8),
+                (s("b"), 1)
+            ]
+        );
+    }
 
     #[test]
     fn array_child_validity_is_checked_before_conversion() {

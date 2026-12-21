@@ -1,6 +1,6 @@
 //! collection 的只读恢复阶段：先验证全部引用文件，再把行与 tombstone 纳入有效位图。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -110,7 +110,6 @@ pub struct RecoveredCollection {
     pub wal_warnings: Vec<String>,
     pub(crate) retained_old_wal: bool,
     pub(crate) recovered_wal_bytes: u64,
-    pub(crate) committed_deletes: HashMap<Pk, u64>,
 }
 
 /// 孤儿清理发生的场景，决定图临时文件（0041）算不算孤儿。
@@ -612,13 +611,12 @@ pub fn load_committed(collection_dir: &Path) -> Result<RecoveredCollection, Reco
             manifest.current_seq
         )));
     }
-    // WAL 会覆盖全局最大删除；先保留真正已提交的删除，不复制数据主键表。
-    let committed_deletes = visibility.delete_snapshot();
     let mut wal_warnings = Vec::new();
     let mut retained_old_wal = false;
     let mut recovered_wal_bytes = 0u64;
     let wal_paths = scan_wal(&collection_dir.join("wal"))?;
-    // 无 WAL 文件就不会回放，不需要复制提交态的全量主键判定表。
+    // 无 WAL 文件就不会回放，不需要复制提交态的全量主键判定表。已提交删除表在 `Arc` 中，这里只增加引用
+    // 计数；回放只写未提交表，不会触发复制，回放结束后这份视图随即释放（0057）。
     let committed = (!wal_paths.is_empty()).then(|| visibility.clone());
     let max_wal_number = wal_paths.keys().next_back().copied().unwrap_or(0);
     let active_source = SourceId(segments.len() as u64 + 1);
@@ -762,7 +760,6 @@ pub fn load_committed(collection_dir: &Path) -> Result<RecoveredCollection, Reco
         wal_warnings,
         retained_old_wal,
         recovered_wal_bytes,
-        committed_deletes,
     })
 }
 

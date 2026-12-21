@@ -67,7 +67,7 @@
 | [0054](decisions/0054-filter-expression-templates.md) | 过滤表达式模板（`filter_params` / `expr_template_values`）的替换规则、报错与先后；对照基线升级到 `b9de7db` | 见决策「验收」 |
 | [0055](decisions/0055-partition-scoped-delete.md) | 指定分区的删除只删该分区的行：修订 0017，与 3.x 的差异，跨分区同主键的限制 | 见决策「验收」 |
 | [0056](decisions/0056-reclaim-deleted-rows.md) | 回收大量删除的数据文件：失效比例达到阈值的单个文件原位重写、判定与提交前重验、调度与关闭、主键表收缩与删除记录分批移除、排除的集合；与搁置的 0040 的关系 | [0056 验收](testing/0056-reclaim-performance.md) |
-| [0057](decisions/0057-delete-record-memory.md) | 删除记录的内存占用（设计已确认，尚未实施）：已提交删除只由可见性持有一份，Int64 主键用 i64 作键；语义剪除与压缩表示列为放弃方案 | 尚未实施 |
+| [0057](decisions/0057-delete-record-memory.md) | 删除记录的内存占用：已提交删除只由可见性持有一份，Int64 主键用 i64 作键，分批移除在锁外挑选；语义剪除与压缩表示列为放弃方案 | [0057 验收](testing/0057-delete-record-memory.md) |
 
 不依附某个决策的记录：[恢复内存与冷启动](testing/recovery-performance.md)、[批量检索性能](testing/batch-search-performance.md)、[大 limit 检索](testing/large-limit-search-performance.md)（top-k 的范围随 limit 放大、按段打分与代码布局）、[过滤表达式性能](testing/filter-performance.md)（Query limit 取前 k、按块求值、类型化内核与动态字段单遍收集，三方对照；0045 过滤并行与 0046 Python 后端过滤的三方对照与并发关口；0047 块粒度统一后过滤、稀疏与 BM25 的同场对照）、[未 flush 数据与大量删除后的性能](testing/unflushed-and-deleted-data-performance.md)（三方对照；0056 之前大量删除的大文件不被回收，低维批量检索慢于 2.5.1）、[低维批量检索](testing/low-dim-batch-search-performance.md)（转置打分、按工作量分波，三方对照与公平性）、[分配器保留内存](testing/allocator-retention.md)（Linux 上维护轮次后的 `malloc_trim`）、[Parquet 行组上限与写入峰值](testing/parquet-row-group-memory.md)、[关闭时显式解锁](testing/explicit-unlock.md)、[存量 FAISS 定义的 load 度量检查](testing/index-load-metric-investigation.md)（rc2 的 load 修复合同）、[子进程与关闭重开用例的隔离](testing/process-test-isolation.md)、[JSON 数字私有键修复](testing/json-private-number-key-fix.md)（`json_text` 唯一入口的来由）。
 

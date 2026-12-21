@@ -518,7 +518,7 @@ S1 不实施过滤索引或表达式缓存；初始化切片本身不声明性�
 - 每 Db 一个维护线程、按实例计数，一次触发一轮；成功 create/懒打开及每个有效发布代调度。正常关闭完成最后一次 flush 并排空，生命周期口径同步到 0003。
 - 合并准备使用内存中不可变输入；data 目录内临时输出在准备阶段 fsync。提交只持 flush_lock 做改名、目录同步和 manifest 提交，状态锁用于短预检与按最新状态的完整发布。
 - 读取顺序以 visibility 的来源序为准，compaction 输出追加到 committed 尾部，不再由稳定 ChunkId 的数值大小推导。旧快照仍钉住旧列/位图。
-- committed_deletes 只从已提交 delta 恢复并在冻结代发布后更新；visibility.latest_delete 仍包含活跃/冻结删除。合并不以活跃最大删除倒推已提交状态；两表按安全阈值 GC，历史旧 WAL 与持久化未确认保护保持。
+- committed_deletes 只从已提交 delta 恢复并在冻结代发布后更新；visibility.latest_delete 仍包含活跃/冻结删除。合并不以活跃最大删除倒推已提交状态；两表按安全阈值 GC，历史旧 WAL 与持久化未确认保护保持。自 [0057](0057-delete-record-memory.md) 起两表合一：可见性分开存放已提交与未提交的删除，前者就是这里的 committed_deletes，后者在冻结代发布时作废、按这一代的 tombstone 并入前者。
 - 后台维护不抢先消耗前台 recommit 或绕过失败节流；无合并候选时不顺手清理已提交 WAL。维护的提交点前后、panic、清理、取消与等待按 0010 分类。
 
 共享格式与既有 WAL 同步/发布保证不变。完整验收结果应按正式 wheel / 隔离测试 wheel 分开记录，不以默认测试绿灯替代新增矩阵。

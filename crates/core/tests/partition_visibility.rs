@@ -29,7 +29,8 @@ fn active_delete_clears_but_frozen_and_committed_deletes_survive_new_active_inse
         let deleted = vis.snapshot(Some(&[0]));
         if committed {
             vis.freeze(SourceId(2)).unwrap();
-            vis.commit_deletes(SourceId(2)).unwrap();
+            vis.commit_deletes(SourceId(2), std::iter::once((&pk, 2)))
+                .unwrap();
             vis.register_source(SourceId(3), 1, SourceKind::Active)
                 .unwrap();
         }
@@ -52,7 +53,8 @@ fn active_delete_clears_but_frozen_and_committed_deletes_survive_new_active_inse
         .unwrap();
     vis.insert(Pk::Int64(1), row(1, 3, 0, 3)).unwrap();
     assert_eq!(vis.snapshot(Some(&[0])).live_count, 0);
-    vis.commit_deletes(SourceId(2)).unwrap();
+    vis.commit_deletes(SourceId(2), std::iter::once((&Pk::Int64(1), 2)))
+        .unwrap();
     assert_eq!(vis.snapshot(Some(&[0])).live_count, 0);
 }
 
@@ -184,7 +186,8 @@ fn invalid_append_and_uncommitted_source_replacement_keep_the_original_state() {
         vis.replace_sources(&input, &[], &[], Removal::Replace)
             .is_err()
     );
-    vis.commit_deletes(SourceId(1)).unwrap();
+    vis.commit_deletes(SourceId(1), std::iter::once((&Pk::Int64(1), 2)))
+        .unwrap();
     vis.replace_sources(&input, &[], &[], Removal::Replace)
         .unwrap();
     assert_eq!(vis.snapshot(None).live_count, 0);

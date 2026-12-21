@@ -1,7 +1,7 @@
-//! collection 写路径的持久化状态：按逻辑批次冻结并一次提交的多分区输出、WAL 代与同步、独立的已提交删除表
-//! （0011）与故障状态；读视图由 collection 的列式块维护。
+//! collection 写路径的持久化状态：按逻辑批次冻结并一次提交的多分区输出、WAL 代与同步、可见性（含已提交删除表，
+//! 0011 / 0057）与故障状态；读视图由 collection 的列式块维护。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -190,7 +190,6 @@ pub struct PersistentCollection {
     pub(crate) maintenance_status: Arc<crate::maintenance::Status>,
     pub(crate) compaction_cleanup: Vec<PathBuf>,
     pub(crate) partition_cleanup: bool,
-    pub(crate) committed_deletes: HashMap<Pk, u64>,
     next_source: u64,
     data_wal: Option<WalWriter>,
     delta_wal: Option<WalWriter>,
@@ -246,7 +245,6 @@ impl PersistentCollection {
             maintenance_status: Arc::new(Default::default()),
             compaction_cleanup: Vec::new(),
             partition_cleanup: false,
-            committed_deletes: HashMap::new(),
             next_source: 2,
             data_wal: None,
             delta_wal: None,
@@ -283,7 +281,6 @@ impl PersistentCollection {
             maintenance_status: Arc::new(Default::default()),
             compaction_cleanup: Vec::new(),
             partition_cleanup: false,
-            committed_deletes: recovered.committed_deletes,
             next_source,
             data_wal: None,
             delta_wal: None,
@@ -438,15 +435,7 @@ impl PersistentCollection {
     }
 
     fn gc_deletes(&mut self, threshold: Option<u64>) -> Result<(), String> {
-        self.visibility
-            .gc_deletes(threshold, self.manifest.current_seq)?;
-        self.committed_deletes
-            .retain(|_, seq| threshold.is_some_and(|t| *seq >= t));
-        // 删除重负载后不能让已过期表长期保留峰值桶容量。
-        if crate::data::is_sparse(&self.committed_deletes) {
-            self.committed_deletes.shrink_to_fit();
-        }
-        Ok(())
+        self.visibility.gc_deletes(threshold)
     }
 
     pub fn needs_retry(&self) -> bool {
@@ -496,9 +485,11 @@ impl PersistentCollection {
         }
         // 重建全程持状态写锁；先封锁失败/展开路径，避免同时保留两份全库主键表。
         self.poisoned = true;
-        let index = self.visibility.release_version_index_for_rebuild();
+        let (index, committed) = self.visibility.release_for_partition_rebuild();
         let visibility =
-            crate::storage::visibility::partitions::PartitionVisibility::with_reused_index(index);
+            crate::storage::visibility::partitions::PartitionVisibility::with_reused_index(
+                index, committed,
+            );
         let visibility = build(self, visibility)?;
         self.visibility.enable_partitions(visibility);
         self.poisoned = false;
@@ -1020,6 +1011,15 @@ impl PersistentCollection {
             .next_source
             .checked_add(1)
             .ok_or("source ID space exhausted")?;
+        // manifest 已提交：先把这一代的删除并入已提交表，再替换来源（0057）。之后的失败使集合不可用，
+        // 先并入与后并入在外部没有可观察的差别。
+        if let Err(error) = self
+            .visibility
+            .commit_deletes(generation.table.source(), generation.table.delete_entries())
+        {
+            self.poisoned = true;
+            return Err(error.to_string());
+        }
         if let Err(error) = self.visibility.replace_source_known_rows(
             generation.table.source(),
             segment_source,
@@ -1037,12 +1037,6 @@ impl PersistentCollection {
         self.manifest = manifest;
         self.pending.pop_front();
         self.last_published_generation = Some(generation.number);
-        for (pk, seq) in generation.table.delete_entries() {
-            self.committed_deletes
-                .entry(pk.clone())
-                .and_modify(|old| *old = (*old).max(seq))
-                .or_insert(seq);
-        }
         // 此代编号大于打开时扫描到的所有 WAL；维护入场还须确认这些 WAL 清理成功。
         self.retained_old_wal = false;
         self.inherited_synced = true;
@@ -1150,18 +1144,15 @@ impl PersistentCollection {
             }
         }
         self.visibility
+            .commit_deletes(generation.table.source(), generation.table.delete_entries())
+            .map_err(err)?;
+        self.visibility
             .replace_partition_source(generation.table.source(), mapping, &sources, &order)
             .map_err(err)?;
         self.data_sources.extend(names);
         self.manifest = manifest;
         self.pending.pop_front();
         self.last_published_generation = Some(generation.number);
-        for (pk, seq) in generation.table.delete_entries() {
-            self.committed_deletes
-                .entry(pk.clone())
-                .and_modify(|old| *old = (*old).max(seq))
-                .or_insert(seq);
-        }
         self.retained_old_wal = false;
         self.inherited_synced = true;
         self.failed_flush = false;
@@ -1835,6 +1826,94 @@ mod retained_wal_tests {
         }
         assert!(!HOLD_RETRY_WINDOW.with(|cell| cell.get()));
         assert!(persistent.throttled_failure().is_none());
+    }
+
+    /// 0057：删除只在提交点（manifest 替换）之后进入已提交表。提交点前失败时它留在冻结代的未提交表中，重试成功
+    /// 后才并入；提交点后的失败（manifest 目录同步未确认）已并入。非分区与分区两条发布路径相同。
+    #[test]
+    fn deletes_enter_the_committed_table_only_after_the_commit_point() {
+        use crate::{
+            CollectionSchema, Compute, DataDir, DataType, Db, FieldSchema, InputValues,
+            InsertBatch, Pk,
+        };
+        for partitioned in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let db = Db::new(
+                DataDir::open(root.path()).unwrap(),
+                Compute::for_host().unwrap(),
+            )
+            .unwrap();
+            let mut pk = FieldSchema::new("id", DataType::Int64);
+            pk.is_primary = true;
+            let mut vector = FieldSchema::new("v", DataType::FloatVector);
+            vector.dim = Some(2);
+            let mut fields = vec![pk, vector];
+            if partitioned {
+                let mut key = FieldSchema::new("pk_key", DataType::VarChar);
+                key.is_partition_key = true;
+                fields.push(key);
+            }
+            db.create_collection(
+                "",
+                "c",
+                CollectionSchema {
+                    fields,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut columns = vec![
+                ("id".into(), InputValues::Int(vec![1, 2, 3])),
+                (
+                    "v".into(),
+                    InputValues::FloatVector {
+                        dim: 2,
+                        values: vec![1.0; 6],
+                    },
+                ),
+            ];
+            if partitioned {
+                columns.push(("pk_key".into(), InputValues::Str(vec!["k".into(); 3])));
+            }
+            db.insert(
+                "",
+                "c",
+                InsertBatch {
+                    num_rows: 3,
+                    columns,
+                },
+            )
+            .unwrap();
+            db.flush_collection("", "c").unwrap();
+            let handle = db.collection("", "c").unwrap();
+            // （已提交的删除序号，未提交的删除条数，可见的行数）
+            let state = |id: i64| {
+                let collection = handle.read();
+                let p = collection.persistent().unwrap();
+                assert!(!p.poisoned());
+                (
+                    p.visibility.committed_delete_seq(&Pk::Int64(id)),
+                    p.visibility.delete_table_stats().pending_entries,
+                    collection.count(),
+                )
+            };
+            db.delete("", "c", &[Pk::Int64(1)]).unwrap();
+            flush::inject_flush_worker_panic_once(CommitPhase::BeforeReplace);
+            assert!(db.flush_collection("", "c").is_err());
+            assert_eq!(state(1), (None, 1, 2));
+            db.flush_collection("", "c").unwrap();
+            let (seq, pending, count) = state(1);
+            assert!(seq.is_some());
+            assert_eq!((pending, count), (0, 2));
+
+            db.delete("", "c", &[Pk::Int64(2)]).unwrap();
+            fs_commit::inject_manifest_dir_sync_failure_once();
+            assert!(db.flush_collection("", "c").is_err());
+            let (seq, pending, count) = state(2);
+            assert!(seq.is_some());
+            assert_eq!((pending, count), (0, 1));
+            db.close();
+        }
     }
 
     #[test]

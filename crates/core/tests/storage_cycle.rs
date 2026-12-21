@@ -118,6 +118,11 @@ fn wal_memtable_flush_bitmap_and_reopen_keep_dict_order() {
         materialized.delta.as_ref(),
     )
     .unwrap();
+    // 发布顺序：manifest 提交后先提交这一代的删除，再替换来源。主键 2 的删除已被随后的插入覆盖，没有 tombstone。
+    visibility
+        .commit_deletes(SourceId(1), std::iter::empty())
+        .unwrap();
+    assert_eq!(visibility.latest_delete(&Pk::Int64(2)), None);
     visibility
         .replace_source_known_rows(
             SourceId(1),

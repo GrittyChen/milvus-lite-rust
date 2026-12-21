@@ -146,7 +146,7 @@ impl FrozenMemTable {
     pub(crate) fn position(&self, pk: &Pk, row: usize) -> Option<u64> {
         self.memtable.position(pk, row)
     }
-    pub(crate) fn delete_entries(&self) -> impl Iterator<Item = (&Pk, u64)> {
+    pub(crate) fn delete_entries(&self) -> impl Iterator<Item = (&Pk, u64)> + Clone {
         self.memtable
             .tombstones
             .iter()
@@ -348,7 +348,7 @@ impl FrozenMemTable {
 }
 
 impl MemTable {
-    pub(crate) fn delete_entries(&self) -> impl Iterator<Item = (&Pk, u64)> {
+    pub(crate) fn delete_entries(&self) -> impl Iterator<Item = (&Pk, u64)> + Clone {
         self.tombstones
             .iter()
             .map(|(pk, tombstone)| (pk, tombstone.seq))

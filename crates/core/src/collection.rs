@@ -4825,11 +4825,6 @@ impl Collection {
                     }
                 }
             }
-            for (pk, &seq) in &p.committed_deletes {
-                visibility
-                    .committed_delete(pk.clone(), seq)
-                    .map_err(|error| error.to_string())?;
-            }
             for (pk, seq) in p.active.delete_entries() {
                 visibility
                     .load_pending_delete(p.active.source, pk.clone(), seq)
@@ -5670,7 +5665,7 @@ impl Collection {
             for chunk in &input.chunks {
                 for row in 0..chunk.seqs.len() {
                     let pk = crate::storage::compaction::primary(chunk, self.pk_pos, row)?;
-                    if let Some(&seq) = p.committed_deletes.get(&pk) {
+                    if let Some(seq) = p.visibility.committed_delete_seq(&pk) {
                         deletes.insert(pk, seq);
                     }
                 }
@@ -5949,7 +5944,11 @@ impl Collection {
             .ok_or_else(|| EngineError::Storage("persistent state missing".into()))?;
         Ok(rows
             .iter()
-            .map(|(_, pk, seq)| p.committed_deletes.get(pk).is_some_and(|at| at > seq))
+            .map(|(_, pk, seq)| {
+                p.visibility
+                    .committed_delete_seq(pk)
+                    .is_some_and(|at| at > *seq)
+            })
             .collect())
     }
 
@@ -5974,9 +5973,9 @@ impl Collection {
                 let pk = crate::storage::compaction::primary(chunk, self.pk_pos, row)?;
                 if mapping.target.get(physical).is_none() {
                     if chunk.live.get(row)
-                        || p.committed_deletes
-                            .get(&pk)
-                            .is_none_or(|seq| *seq <= chunk.data.seqs[row])
+                        || p.visibility
+                            .committed_delete_seq(&pk)
+                            .is_none_or(|seq| seq <= chunk.data.seqs[row])
                     {
                         return Err(changed("reclaim drops a row without a committed delete"));
                     }

@@ -1,6 +1,6 @@
 # 0057：删除记录的内存占用
 
-- 状态：设计已确认，尚未实施。负责人于 2026-12-21 同意立项，验收关口按下文执行；RSS 的绝对上限在实施步骤 1 量出基线后另行确认。
+- 状态：已实施，验收见[验收记录](../testing/0057-delete-record-memory.md)。负责人于 2026-12-21 同意立项，验收关口按下文执行；RSS 的绝对上限在量出基线后确认为重开后 Int64 删除 90% 不超过 70 MiB、删除 99% 不超过 80 MiB、VARCHAR 删除 90% 不超过 130 MiB，运行期稳定后的 RSS 只记录。
 - 日期：2026-12-21。
 - 参照：milvus-lite `b9de7db`。
 - 依据：[0011 已提交删除状态的独立保留](0011-committed-delete-state.md)、[0010 合并与 tombstone GC](0010-compaction-and-tombstone-gc.md)、[0017 分区](0017-partitions.md)、[0055 按分区删除](0055-partition-scoped-delete.md)、[0056 回收大量删除的数据文件](0056-reclaim-deleted-rows.md)及其[验收记录](../testing/0056-reclaim-performance.md#后续建议)。
