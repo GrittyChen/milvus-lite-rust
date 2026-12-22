@@ -58,7 +58,7 @@
      - PyPI JSON API 列出的该版本恰为这五个文件，`digests.sha256` 与 Release 的 `SHA256SUMS` 一致；
      - 在干净环境中按冻结 README 的 PyPI 命令安装，pip report 的 wheel 哈希与 `SHA256SUMS` 一致。下载地址不固定，按哈希判定。
    - `testpypi` 一路不对照 README，由工具生成固定命令 `--index-url https://test.pypi.org/simple/ --no-deps --only-binary :all: milvus-lite-rust==<版本>`，其余核对同 `pypi` 一路。
-   - 刚上传后，JSON API 与 simple 索引可能因 CDN 缓存暂时看不到新文件。工具在固定上限内（10 分钟）轮询可见性，这只是等待，不是重试判定；到达上限即失败。判定本身只执行一次。这是 0021 第 11 条之外新增的一类等待，随本决策修订该条。
+   - 刚上传后，JSON API 与 simple 索引可能因 CDN 缓存暂时看不到新文件。工具在固定上限内（10 分钟）轮询可见性，两者都列出这五个文件才算可见（simple 索引按 pip 的请求头读取，两者分别缓存），这只是等待，不是重试判定；到达上限即失败。判定本身只执行一次。这是 0021 第 11 条之外新增的一类等待，随本决策修订该条。
 6. **README 与检查器**（随首个 PyPI 版本的候选冻结）：
    - README 的主安装命令改为 `python -m pip install --only-binary milvus-lite-rust milvus-lite-rust==<版本>`。`--only-binary` 只作用于本包。
    - 原 Release 安装命令保留，作为第二种安装方式，供 `github` 一路使用；下载核对 `SHA256SUMS` 与 `gh attestation verify` 的段落也保留，PyPI 上的文件与 Release 附件相同，同样适用。

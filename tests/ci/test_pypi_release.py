@@ -3,6 +3,7 @@
 恢复入口的上传 job 按 verify job 的摘要核对文件、wheel 在前 sdist 最后、可见性等待的上限与立即失败条件、
 恢复入口工作流的身份与权限约束。"""
 
+import gzip
 import hashlib
 import io
 import json
@@ -62,8 +63,19 @@ def release_dir(tmp_path, commit="0" * 40, version=VERSION):
     return root, sums
 
 
+class Body(io.BytesIO):
+    def __init__(self, data, headers=()):
+        super().__init__(data)
+        self.headers = dict(headers)
+
+
+def simple_body(files, compress=True):
+    data = json.dumps({"files": [{"filename": n, "hashes": {"sha256": d}} for n, d in files.items()]}).encode()
+    return Body(gzip.compress(data), {"Content-Encoding": "gzip"}) if compress else Body(data)
+
+
 class Index:
-    """假的索引 JSON API：files 为 None 时返回 404。"""
+    """假的索引 JSON API 与 simple 索引：files 为 None 时返回 404。"""
 
     def __init__(self, target, files=None, status=None):
         self.target, self.files, self.status, self.urls = target, files, status, []
@@ -74,6 +86,8 @@ class Index:
             raise urllib.error.HTTPError(request.full_url, self.status, "x", {}, None)
         if self.files is None:
             raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
+        if request.full_url.startswith(pp.INDEXES[self.target]["simple"]):
+            return simple_body(self.files)
         host = pp.INDEXES[self.target]["files"]
         urls = [{"filename": n, "digests": {"sha256": d}, "url": f"{host}packages/aa/bb/{n}"}
                 for n, d in self.files.items()]
@@ -296,12 +310,19 @@ def wait_args(tmp_path, target="pypi", timeout=60, interval=15):
 
 
 class Sequence:
-    """依次返回给定的索引状态；None 表示 404，"down" 表示连接失败。"""
+    """JSON API 依次返回给定的索引状态；None 表示 404，"down" 表示连接失败。simple 索引另给状态，默认与末项相同。"""
 
-    def __init__(self, target, states):
+    def __init__(self, target, states, simple=None):
         self.target, self.states, self.calls = target, list(states), 0
+        self.simple = list(simple or [self.states[-1]])
 
     def __call__(self, request, timeout):
+        if "/simple/" in request.full_url:
+            assert request.get_header("Accept").startswith("application/vnd.pypi.simple.v1+json")
+            state = self.simple.pop(0) if len(self.simple) > 1 else self.simple[0]
+            if state == "down":
+                raise urllib.error.URLError("timed out")
+            return Index(self.target, state)(request, timeout)
         state = self.states[min(self.calls, len(self.states) - 1)]
         self.calls += 1
         if state == "down":
@@ -315,6 +336,32 @@ def test_wait_visible_waits_until_exactly_the_five_files(tmp_path):
     opener = Sequence("pypi", [None, "down", {NAMES[0]: sums[NAMES[0]]}, sums])
     pp.wait_visible(args, opener, clock, clock.sleep)
     assert opener.calls == 4 and clock.now == 45
+
+
+def test_wait_visible_also_waits_for_the_index_pip_reads(tmp_path):
+    """JSON API 已列出、pip 所读的 simple 索引仍是旧缓存时继续等待。"""
+    args, sums = wait_args(tmp_path)
+    old = {"milvus_lite_rust-0.1.0.tar.gz": "e" * 64}
+    clock = Clock()
+    pp.wait_visible(args, Sequence("pypi", [sums], [None, old, "down", {**old, **sums}]), clock, clock.sleep)
+    assert clock.now == 45
+    clock = Clock()
+    with pytest.raises(pp.PublishError, match="after 60 s: simple index does not list yet"):
+        pp.wait_visible(args, Sequence("pypi", [sums], [old]), clock, clock.sleep)
+    clock = Clock()
+    with pytest.raises(pp.PublishError, match="simple index has .* with sha256"):
+        pp.wait_visible(args, Sequence("pypi", [sums], [{**sums, NAMES[0]: "d" * 64}]), clock, clock.sleep)
+    assert clock.now == 0
+
+
+def test_simple_index_responses():
+    expected = {NAMES[0]: "a" * 64}
+    assert pp.simple_missing("pypi", expected, lambda *_, **__: simple_body(expected, compress=False)) == []
+    for body in (b"<html>", b"[]", b'{"files": [{"filename": "x"}]}'):
+        with pytest.raises(pp.PublishError, match="malformed index"):
+            pp.simple_missing("pypi", expected, lambda *_, body=body, **__: Body(body))
+    with pytest.raises(pp.PublishError, match="HTTP 503"):
+        pp.simple_missing("pypi", expected, Index("pypi", status=503))
 
 
 def test_wait_visible_gives_up_at_the_deadline(tmp_path):
@@ -400,7 +447,7 @@ def test_wait_visible_keeps_waiting_through_read_timeouts(tmp_path):
             raise TimeoutError("read timed out")
         return Index("pypi", sums)(request, timeout)
     pp.wait_visible(args, opener, clock, clock.sleep)
-    assert len(calls) == 2
+    assert len(calls) == 3 and clock.now == 15
 
 
 # ---- 工作流约束 ----

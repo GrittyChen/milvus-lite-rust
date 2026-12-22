@@ -10,6 +10,7 @@ Release 的读取、匿名下载与 tag 提交的判据取自 public_release.py�
 """
 
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
@@ -29,11 +30,18 @@ import public_release  # noqa: E402
 PACKAGE = "milvus-lite-rust"
 USER_AGENT = "milvus-lite-rust-pypi-publish"
 INDEXES = {
-    "pypi": {"json": "https://pypi.org/pypi", "files": "https://files.pythonhosted.org/"},
-    "testpypi": {"json": "https://test.pypi.org/pypi", "files": "https://test-files.pythonhosted.org/"},
+    "pypi": {"json": "https://pypi.org/pypi", "simple": "https://pypi.org/simple", "files": "https://files.pythonhosted.org/"},
+    "testpypi": {"json": "https://test.pypi.org/pypi", "simple": "https://test.pypi.org/simple",
+                 "files": "https://test-files.pythonhosted.org/"},
 }
 # 0.0.* 是发行流程的测试版本：只能上传 TestPyPI（0044「迁移」第 4 阶段）。
 FLOW_TEST_PREFIX = "0.0."
+# pip 读取 simple 索引时的请求头。索引按 Accept 与 Accept-Encoding 分别缓存，用别的值查到的不是 pip 看到的那一份。
+SIMPLE_HEADERS = {
+    "Accept": "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01",
+    "Accept-Encoding": "gzip, deflate",
+    "User-Agent": USER_AGENT,
+}
 
 
 class PublishError(Exception):
@@ -132,8 +140,30 @@ def files(args):
         print(Path(args.dir) / name)
 
 
+def simple_missing(target, expected, urlopen=urllib.request.urlopen):
+    """pip 所读的 simple 索引中还没有的文件；已列出的文件哈希必须相同。"""
+    url = f"{INDEXES[target]['simple']}/{PACKAGE}/"
+    try:
+        with urlopen(urllib.request.Request(url, headers=SIMPLE_HEADERS), timeout=60) as response:
+            body = response.read()
+            if response.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+        listed = {item["filename"]: item["hashes"].get("sha256") for item in json.loads(body)["files"]}
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return sorted(expected)
+        raise PublishError(f"GET {url} returned HTTP {error.code}") from error
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise PublishError(f"GET {url} returned a malformed index: {error!r}") from error
+    for name in expected.keys() & listed.keys():
+        require(listed[name] == expected[name],
+                f"simple index has {name} with sha256 {listed[name]}, release has {expected[name]}")
+    return sorted(expected.keys() - listed.keys())
+
+
 def wait_visible(args, urlopen=urllib.request.urlopen, clock=time.monotonic, sleep=time.sleep):
     """固定上限内等待索引恰好列出这五个文件（0042 决策 5）：这是等待可见，不是重试判定。
+    JSON API 与 pip 所读的 simple 索引各自缓存，前者可见时后者仍可能是旧的，两者都列出才算可见。
 
     索引上出现本组以外的文件或哈希不同，立即失败，不再等待；只有“还没看到”与连接失败会继续等待。"""
     expected = formal_sums(read_sums(args.sums, args.sums_sha256), args.version)
@@ -142,6 +172,9 @@ def wait_visible(args, urlopen=urllib.request.urlopen, clock=time.monotonic, sle
         try:
             pending = check_existing(index_files(args.target, args.version, urlopen), expected)
             reason = f"not yet listed: {pending}"
+            if pending == []:
+                pending = simple_missing(args.target, expected, urlopen)
+                reason = f"simple index does not list yet: {pending}"
         except OSError as error:
             # 连接失败、读取响应体时超时或被重置（URLError、TimeoutError、ConnectionError 都是 OSError）；
             # 非 404 的 HTTP 错误已在 index_files 中转成 PublishError，不在这里继续等。

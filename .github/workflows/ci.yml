@@ -214,7 +214,7 @@ jobs:
         if: matrix.sdk == '3.0.5'
         run: |
           . .github/ci/crash_capture.sh
-          for suite in packaging:221 platform:15 benchmarks:70 release:424 ci:332 upgrade:82 compatibility_audit/selfcheck.py:22; do
+          for suite in packaging:221 platform:15 benchmarks:70 release:424 ci:334 upgrade:82 compatibility_audit/selfcheck.py:22; do
             name=${suite%%:*}; name=${name%%/*}
             .venv/bin/python tests/sharding/shard.py plan --python .venv/bin/python --suite "tests/${suite%:*}" \
               --out "$RUNNER_TEMP/$name-plan" --shards 1 --order round-robin --expect "${suite##*:}" --expect-group 0
