@@ -879,7 +879,6 @@ mod tests {
     #[test]
     fn old_snapshot_survives_bucket_write_while_close_and_new_reads_wait_for_permission() {
         use std::sync::mpsc::channel;
-        use std::time::Duration;
         let spawn_guard = crate::data_dir::SUBPROCESS_SPAWN.read();
         let root = tempfile::tempdir().unwrap();
         let db = db(root.path());
@@ -894,7 +893,9 @@ mod tests {
             crate::storage::wal::pause_append_after_io_after(1, entered, wait);
             writer_db.insert("", "c", batch(&[0, 1, 0], None))
         });
-        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        reached
+            .recv_timeout(crate::data_dir::CLOSE_HANG_LIMIT)
+            .unwrap();
         assert!(!handle.available());
         assert_eq!(snapshot.count_filtered("id >= 0").unwrap(), 1);
         assert!(DataDir::open(root.path()).is_err());
@@ -910,7 +911,8 @@ mod tests {
             writer.join().unwrap().unwrap(),
             vec![Pk::Int64(2), Pk::Int64(4), Pk::Int64(3)]
         );
-        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        done.recv_timeout(crate::data_dir::CLOSE_HANG_LIMIT)
+            .unwrap();
         close.join().unwrap();
         assert_eq!(snapshot.count_filtered("id >= 0").unwrap(), 1);
         drop(handle);

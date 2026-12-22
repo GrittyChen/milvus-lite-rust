@@ -153,3 +153,29 @@ CI 上的结果以修复提交在最终拓扑上的 10 / 5 计数为准，计数
 - 不加守卫的用例：其余用例经 `Db` 正常关闭或析构，收尾时显式解锁；或末尾只有一次不再重开的裸打开；`drop_without_stop_releases_lock` 本身就在 2 秒内轮询重开。query.rs 与 service.rs 的用例各自只打开一次临时目录。
 - 搜索范围：`Command::new|current_exe|fork(` 于 `crates/grpc` 与 `crates/py` 的全部 `.rs`，除该用例外没有其他派生点；`DataDir::open|Db::new|Server::start` 于 `crates/grpc/src`。
 - 验证（本地 macOS arm64）：grpc 库测试按默认并行，普通构建 44 项与 fault-injection 构建 46 项各连续 20 轮全部通过。
+
+## 后续：两个偶发失败（2026-12-22）
+
+0057 验收期间，Linux x86_64 服务器上的 core 库内单元测试出现两个偶发失败。两者都是测试自身的问题，产品代码未改。
+
+### 裸句柄重开得到 `Locked`
+
+`data_dir::tests::removes_replace_temp_residue_only_after_taking_the_lock` 在析构第一个裸 `DataDir` 后重开时失败。它与[上文的库内窗口](#后续库内单元测试2026-10-23)是同一机制：用例不经 `Db` 关闭，不会显式解锁，却没有持 `SUBPROCESS_SPAWN` 读锁，在上次清扫中漏掉了。现已补上读锁。
+
+重新清扫 `crates` 下全部 `DataDir::open`：库内其余「裸句柄析构后重开同一目录」的用例都已持读锁；其余用例或经 `Db` 关闭或析构（显式解锁），或只打开一次。本次没有随机复现出这个失败，归因依据是失败位置与上文 10/10 的确定性对照。
+
+### 等待关闭超过 10 秒
+
+`old_snapshot_survives_bucket_write_while_close_and_new_reads_wait_for_permission` 等待 `Db::close` 的 10 秒时限到期。同一轮中两份不同 feature 的构建同时失败，当时另有几份构建在写同一块机械盘阵列。
+
+用 LD_PRELOAD 记录该用例每次 fsync 的耗时（探针在仓库外）：
+
+| 条件 | 次数 | 用例耗时 | 单次 fsync 最长 |
+| --- | --- | --- | --- |
+| 空闲 | 10 | 0.03–0.13 s | 0.036 s |
+| 三份库单测并行 | 500 | 最长 1.54 s | 0.89 s |
+| 仅四路持续大文件写入 | 1 | 244.3 s | 38.9 s |
+
+四路写入持续 240 秒，只有一次运行完整落在其中。这一次里，测试主线程的 14 次 fsync 共 244.0 s，几乎就是全部耗时，慢的都在建库与首次写入阶段；从时序看属于关闭线程的另有 33 次 fsync，都不到 0.1 秒。关闭要逐个等待这些 fsync，拥塞若落在关闭阶段就会超过 10 秒。因此推断原失败是磁盘写回拥塞所致：首次失败时没有记录 fsync 耗时，本次也没有直接重现「关闭超时」本身；读代码没有发现关闭路径上的死锁，510 次对照运行中也没有出现挂死。
+
+关闭没有承诺时限（[db.rs](../../crates/core/src/db.rs) 的 `Db::close`：等在途任务全部结束，不设超时），所以时限只应用来发现挂死。该用例等待写入与关闭的时限改为 600 秒；同样等待关闭落盘的 `lazy_open_close_waits_for_registration_before_releasing_lock`（原 5 秒）与 `normal_close_drains_paused_round_and_keeps_lock_until_publication`（原 15 秒）一并修改，连同它们等待到达暂停点的时限。先后顺序、LOCK 与数据的断言都没有变。其他用例仍有 5–15 秒的等待，没有出现过失败，不在本次范围；在写回拥塞的磁盘上仍可能超时。

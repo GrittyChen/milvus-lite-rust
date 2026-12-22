@@ -485,7 +485,9 @@ fn normal_close_drains_paused_round_and_keeps_lock_until_publication() {
         db.insert("", "c", batch(&[id])).unwrap();
         db.flush_collection("", "c").unwrap();
     }
-    arrived.recv_timeout(Duration::from_secs(15)).unwrap();
+    // 两处时限只用来发现挂死：合并输出与关闭都要逐个 fsync，磁盘写回拥塞时单次 fsync 可达数十秒。
+    const HANG_LIMIT: Duration = Duration::from_secs(600);
+    arrived.recv_timeout(HANG_LIMIT).unwrap();
     let (finished, done) = mpsc::channel();
     let closing = Arc::clone(&db);
     let worker = std::thread::spawn(move || {
@@ -500,7 +502,7 @@ fn normal_close_drains_paused_round_and_keeps_lock_until_publication() {
     assert!(DataDir::open(root.path()).is_err());
     assert!(done.try_recv().is_err());
     resume.send(()).unwrap();
-    done.recv_timeout(Duration::from_secs(15)).unwrap();
+    done.recv_timeout(HANG_LIMIT).unwrap();
     worker.join().unwrap();
     assert_eq!(
         manifest(root.path()).partitions["_default"]

@@ -206,6 +206,11 @@ fn cleanup_staging(data_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 测试等待落盘操作（写入、关闭）完成的上限，只用来发现挂死：它们要逐个 fsync，磁盘写回拥塞时单次 fsync
+/// 可达数十秒，时限不能当作性能断言。
+#[cfg(all(test, feature = "fault-injection"))]
+pub(crate) const CLOSE_HANG_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +244,7 @@ mod tests {
 
     #[test]
     fn removes_replace_temp_residue_only_after_taking_the_lock() {
+        let _spawn = SUBPROCESS_SPAWN.read();
         let root = tmp();
         let residue = [
             "aliases.json.tmp.7.1",

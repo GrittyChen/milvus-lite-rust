@@ -6576,7 +6576,9 @@ mod tests {
             pause_open_cleanup_once(entered_tx, resume_rx);
             opener.collection("", "c").unwrap()
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx
+            .recv_timeout(crate::data_dir::CLOSE_HANG_LIMIT)
+            .unwrap();
         let closer = Arc::clone(&db);
         let (closed_tx, closed_rx) = mpsc::channel();
         let closing = std::thread::spawn(move || {
@@ -6593,7 +6595,9 @@ mod tests {
         );
         resume_tx.send(()).unwrap();
         opening.join().unwrap();
-        closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        closed_rx
+            .recv_timeout(crate::data_dir::CLOSE_HANG_LIMIT)
+            .unwrap();
         closing.join().unwrap();
         assert!(waiting);
         assert!(locked);
