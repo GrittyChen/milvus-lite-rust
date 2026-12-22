@@ -33,7 +33,7 @@ python tests/sharding/shard.py verify --plan <plan_dir>/plan.json --out <run_dir
 
 候选门槛除 `passed` 为真外，还须核对 summary 回显的 `expect`、`counts.collected` 与串行基线一致，`expect_group` / `counts.group` 与 `group_fixtures` 符合 0019，`pytest_args` 为空，`plan_file_sha256` 与存档的计划文件一致。
 
-`run` 并发启动全部非空分片：每个分片使用新进程组，SIGINT / SIGQUIT 复位为默认处理并恢复驱动原有的信号屏蔽集，加 `-p no:cacheprovider`。一个分片失败不提前终止其他分片；驱动收到 SIGINT、SIGTERM 或 SIGHUP，或启动中途失败时，终止已启动的全部子进程组并记为失败。
+`run` 并发启动全部非空分片：每个分片使用新进程组，SIGINT / SIGQUIT 复位为默认处理，沿用驱动的信号屏蔽集，加 `-p no:cacheprovider`。一个分片失败不提前终止其他分片；驱动收到 SIGINT、SIGTERM 或 SIGHUP，或启动中途失败时，终止已启动的全部子进程组并记为失败。
 
 ## 残余风险
 

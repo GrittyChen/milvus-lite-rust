@@ -221,7 +221,7 @@ jobs:
             .venv/bin/python tests/sharding/shard.py run --plan "$RUNNER_TEMP/$name-plan/plan.json" --out "$RUNNER_TEMP/$name-run"
           done
           .venv/bin/python -m pytest -q -p no:cacheprovider tests/sharding 2>&1 | tee "$RUNNER_TEMP/sharding.log"
-          .venv/bin/python .github/ci/pytest_summary.py "$RUNNER_TEMP/sharding.log" 52
+          .venv/bin/python .github/ci/pytest_summary.py "$RUNNER_TEMP/sharding.log" 53
           # 该自检以 subtests 组织，分片工具按用例计数时与 JUnit 不符，改由 unittest 输出核对（0020 公共约定 4 的例外）。
           .venv/bin/python benchmarks/json-write/diagnostics/selfcheck.py 2>&1 | tee "$RUNNER_TEMP/diagnostics.log"
           .venv/bin/python .github/ci/unittest_summary.py "$RUNNER_TEMP/diagnostics.log" 8

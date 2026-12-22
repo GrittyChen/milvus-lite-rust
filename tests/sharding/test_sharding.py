@@ -385,6 +385,60 @@ def test_driver_signal_terminates_every_shard_and_records_failure(tmp_path, sig)
     assert not summary["passed"] and any("执行被中断" in p for p in summary["problems"])
 
 
+SIGNAL_INSIDE_POLL = """
+import os, signal, sys
+sys.path.insert(0, {tool!r})
+import shard
+
+class Lock:
+    def __init__(self, real):
+        self.real, self.fired = real, False
+    def acquire(self, blocking=True):
+        got = self.real.acquire(blocking)
+        if got and not self.fired:
+            self.fired = True
+            os.kill(os.getpid(), signal.SIGHUP)
+        return got
+    def release(self):
+        self.real.release()
+    def __enter__(self):
+        self.acquire()
+    def __exit__(self, *_):
+        self.release()
+
+real = shard._launch
+def launch(*args):
+    item = real(*args)
+    if item["index"] == "1":
+        item["process"]._waitpid_lock = Lock(item["process"]._waitpid_lock)
+    return item
+shard._launch = launch
+shard.main(["run", "--plan", {plan!r}, "--out", {out!r}])
+"""
+
+
+def test_signal_while_poll_holds_its_lock_does_not_hang_the_cleanup(tmp_path):
+    """信号恰在 Popen.poll() 持有 _waitpid_lock 时到达：处理函数若抛异常，锁泄漏，清理永久阻塞。"""
+    suite = make_suite(tmp_path)
+    plan_path = plan(tmp_path, suite)
+    out = tmp_path / "run"
+    script = SIGNAL_INSIDE_POLL.format(tool=str(SHARD.parent), plan=str(plan_path), out=str(out))
+    driver = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, "FAKE_MODE": "slow"},
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        _, stderr = driver.communicate(timeout=60)
+    finally:
+        if driver.poll() is None:
+            # 挂死的驱动已结束各分片，只剩它自己。
+            os.killpg(driver.pid, signal.SIGKILL)
+            driver.communicate(timeout=10)
+    assert driver.returncode != 0 and "Interrupted: SIGHUP" in stderr, stderr
+    launched = json.loads((out / "processes.json").read_text())["processes"]
+    assert [row["reason"] for row in launched if row["index"] == "interrupted"] == ["Interrupted('SIGHUP')"]
+    pids = [row["pid"] for row in launched if "pid" in row]
+    assert len(pids) == 3 and all(_gone(pid) for pid in pids)
+
+
 def test_launch_failure_midway_terminates_started_shards(tmp_path, monkeypatch):
     suite = make_suite(tmp_path)
     plan_path = plan(tmp_path, suite)

@@ -149,17 +149,13 @@ def _processes(plan):
 HANDLED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
-def _child_signals(mask):
-    def reset():
-        # 驱动在 run 期间捕获 SIGINT，exec 会把被捕获的信号恢复为默认；SIGQUIT 不被捕获，
-        # 继承的 SIG_IGN 会跨 exec 保留，须显式复位。
-        signal.signal(signal.SIGQUIT, signal.SIG_DFL)
-        # 启动期间驱动临时屏蔽了中断信号，子进程恢复驱动原有的屏蔽集，不继承这次临时屏蔽。
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    return reset
+def _child_signals():
+    # 驱动在 run 期间捕获 SIGINT，exec 会把被捕获的信号恢复为默认；SIGQUIT 不被捕获，
+    # 继承的 SIG_IGN 会跨 exec 保留，须显式复位。
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 
 
-def _launch(plan, plan_path, out, index, env, mask):
+def _launch(plan, plan_path, out, index, env):
     tmpdir = out / f"shard-{index}-tmpdir"
     tmpdir.mkdir()
     argv = [plan["python"], "-m", "pytest", plan["suite"], *plan["pytest_args"], *PLUGIN_ARGS,
@@ -170,7 +166,7 @@ def _launch(plan, plan_path, out, index, env, mask):
     try:
         process = subprocess.Popen(argv, cwd=plan["cwd"], env={**env, "TMPDIR": str(tmpdir)},
                                    stdout=log, stderr=subprocess.STDOUT,
-                                   preexec_fn=_child_signals(mask), start_new_session=True)
+                                   preexec_fn=_child_signals, start_new_session=True)
     except BaseException:
         log.close()
         raise
@@ -183,9 +179,10 @@ def _row(item, **extra):
             "returncode": item["process"].returncode, "started": item["started"], **extra}
 
 
-def _wait(running, rows):
+def _wait(running, rows, check):
     pending = list(running)
     while pending:
+        check()
         for item in list(pending):
             if item["process"].poll() is not None:
                 item["log"].close()
@@ -228,7 +225,6 @@ def command_run(args):
     out.mkdir(parents=True, exist_ok=False)
     env = _env()
     original = {sig: signal.getsignal(sig) for sig in HANDLED}
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
     rows, running = [], []
 
     def record():
@@ -236,16 +232,16 @@ def command_run(args):
             {"driver_signals": {sig.name: _handler_name(h) for sig, h in original.items()}, "processes": rows},
             ensure_ascii=False, indent=1) + "\n")
 
-    def interrupt(signum, frame):
-        raise Interrupted(signal.Signals(signum).name)
+    received = []
 
-    def launch(index):
-        # 信号若落在 Popen 返回与登记之间，新分片会漏出清理范围；启动期间屏蔽，登记后再处理。
-        signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED)
-        try:
-            running.append(_launch(plan, plan_path, out, index, env, mask))
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    def interrupt(signum, frame):
+        # 只记录，不抛异常：异常若落在 Popen.poll() 取得 _waitpid_lock 与进入 try 之间，锁不再释放，
+        # 清理时对该分片的 wait() 会永久阻塞。
+        received.append(signal.Signals(signum).name)
+
+    def check():
+        if received:
+            raise Interrupted(received[0])
 
     # 无论驱动继承了何种处理函数（包括后台启动的 SIG_IGN），中断都必须清理子进程组。
     for sig in HANDLED:
@@ -255,13 +251,15 @@ def command_run(args):
         # 逐个登记已启动的分片，启动中途失败时也能清理它们。
         for index, _ in _processes(plan):
             if index != "serial":
-                launch(index)
-        _wait(running, rows)
+                running.append(_launch(plan, plan_path, out, index, env))
+                check()
+        _wait(running, rows, check)
         if plan["serial"]:
             running = []
-            launch("serial")
-            _wait(running, rows)
+            running.append(_launch(plan, plan_path, out, "serial", env))
+            _wait(running, rows, check)
         running = []
+        check()
     except BaseException as error:
         _terminate(running, rows)
         rows.append({"index": "interrupted", "returncode": None, "reason": repr(error)})
@@ -270,6 +268,7 @@ def command_run(args):
     finally:
         for sig, handler in original.items():
             signal.signal(sig, handler)
+    check()  # 最后一次检查与恢复处理函数之间到达的信号
     record()
     summary = verify(plan_path, out)
     print(json.dumps({k: summary[k] for k in ("passed", "counts", "problems")}, ensure_ascii=False))
