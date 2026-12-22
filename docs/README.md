@@ -97,7 +97,7 @@
 | 1.3.0 | [说明](releases/1.3.0.md) | 发行说明即方案（[0044](decisions/0044-release-and-iteration-process.md)） | Release 正文与候选结果（[0044](decisions/0044-release-and-iteration-process.md)）、[升级矩阵](testing/1.3.0-upgrade-matrix.md) |
 | 1.4.0 | [说明](releases/1.4.0.md) | 发行说明即方案（[0044](decisions/0044-release-and-iteration-process.md)） | Release 正文与候选结果（[0044](decisions/0044-release-and-iteration-process.md)）、[升级矩阵与发布记录](testing/1.4.0-upgrade-matrix.md) |
 | 1.5.0 | [说明](releases/1.5.0.md) | 发行说明即方案（[0044](decisions/0044-release-and-iteration-process.md)） | Release 正文与候选结果（[0044](decisions/0044-release-and-iteration-process.md)）、[升级矩阵](testing/1.5.0-upgrade-matrix.md) |
-| 1.6.0 | [说明](releases/1.6.0.md) | 发行说明即方案（[0044](decisions/0044-release-and-iteration-process.md)） | Release 正文与候选结果（[0044](decisions/0044-release-and-iteration-process.md)） |
+| 1.6.0 | [说明](releases/1.6.0.md) | 发行说明即方案（[0044](decisions/0044-release-and-iteration-process.md)） | Release 正文与候选结果（[0044](decisions/0044-release-and-iteration-process.md)）、[升级矩阵与发布记录](testing/1.6.0-upgrade-matrix.md) |
 
 发行流程的命令（以 [0044](decisions/0044-release-and-iteration-process.md) 为准：触发与前置检查见第 6 条，签发、发布与上传见第 9 条；构建与阶段见 [0021](decisions/0021-release-build-in-ci.md)）：
 
