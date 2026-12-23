@@ -209,6 +209,9 @@ impl<V> PkMap<V> {
     pub(crate) fn len(&self) -> usize {
         self.ints.len() + self.strings.len()
     }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ints.is_empty() && self.strings.is_empty()
+    }
     pub(crate) fn is_sparse(&self) -> bool {
         is_sparse(&self.ints) || is_sparse(&self.strings)
     }
@@ -304,7 +307,7 @@ impl PkMap<u64> {
 
     /// 按序号取大并入整张表，键按值移入、不复制；本表为空时直接接过对方的表。
     pub(crate) fn merge_max(&mut self, other: PkMap<u64>) {
-        if self.len() == 0 {
+        if self.is_empty() {
             *self = other;
             return;
         }

@@ -3436,21 +3436,23 @@ impl Db {
             #[cfg(feature = "fault-injection")]
             self.compaction_pause(crate::CompactionPausePoint::BetweenForgetBatches)?;
         }
-        // 删除重负载后不能让已过期表长期保留峰值桶容量。
+        let entries = stale.len();
+        let staged_bytes = stale.staged_bytes();
+        drop(stale);
+        // 删除重负载后不能让已过期表长期保留峰值桶容量；已清空的表在锁外释放，避免分配器回收阻塞前台。
         let mut collection = handle.write();
         let held = clock.map(|_| std::time::Instant::now());
         let visibility = &mut collection.persistent_mut().ok_or_else(missing)?.visibility;
-        visibility.shrink_committed_deletes();
+        let retired = visibility.shrink_committed_deletes();
         let shrink = held.map(|at| at.elapsed());
         let remaining = visibility.committed_deletes().len();
         drop(collection);
+        drop(retired);
         if let (Some(read_lock), Some(selecting), Some(shrink)) = (read_lock, selecting, shrink) {
             eprintln!(
-                "forget deletes: entries={} remaining={remaining} staged_bytes={} \
+                "forget deletes: entries={entries} remaining={remaining} staged_bytes={staged_bytes} \
                  read_lock_seconds={:.6} select_seconds={:.6} max_batch_lock_seconds={:.6} \
                  shrink_lock_seconds={:.6}",
-                stale.len(),
-                stale.staged_bytes(),
                 read_lock.as_secs_f64(),
                 selecting.as_secs_f64(),
                 max_batch.as_secs_f64(),

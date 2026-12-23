@@ -876,14 +876,29 @@ impl Visibility {
     }
 
     /// 稀疏时收缩已提交删除表；分批移除结束后调用。
-    pub(crate) fn shrink_committed_deletes(&mut self) {
+    ///
+    /// 表已清空时直接换出旧表交由调用方在状态写锁外释放：清空后的大容量哈希表在 Linux glibc 上
+    /// 释放可能触发 `malloc_consolidate` / `systrim`（VARCHAR 分区集合实测约 50 ms），移到锁外
+    /// 释放可避免阻塞前台读写。非空但稀疏时仍在原地收缩。
+    #[must_use]
+    pub(crate) fn shrink_committed_deletes(&mut self) -> Option<Arc<PkMap<u64>>> {
         let table = match self.partitions.as_mut() {
             Some(parts) => parts.committed_deletes_mut(),
             None => &mut self.committed,
         };
-        if table.is_sparse() {
-            committed_mut(table).shrink_sparse();
+        if !table.is_sparse() {
+            return None;
         }
+        if table.is_empty() {
+            debug_assert_eq!(
+                Arc::strong_count(table),
+                1,
+                "committed delete table is shared while being replaced"
+            );
+            return Some(std::mem::take(table));
+        }
+        committed_mut(table).shrink_sparse();
+        None
     }
 
     /// tombstone GC 只作用于已提交表。只在 `can_compact` 成立时执行（0010），此时尚未提交的删除序号都大于
@@ -1788,5 +1803,95 @@ mod tests {
         assert_eq!(vis.committed_delete_seq(&Pk::Int64(7)), None);
         assert_eq!(vis.committed_delete_seq(&Pk::Int64(1)), Some(2));
         assert_eq!(vis.delete_table_stats().committed_entries, 1);
+    }
+
+    #[test]
+    fn shrink_committed_deletes_detaches_empty_sparse_table_and_keeps_nonempty_shrink() {
+        for partitioned in [false, true] {
+            for is_varchar in [false, true] {
+                let mut vis = Visibility::default();
+                if partitioned {
+                    let (index, committed) = vis.release_for_partition_rebuild();
+                    let parts =
+                        partitions::PartitionVisibility::with_reused_index(index, committed);
+                    vis.enable_partitions(parts);
+                }
+                let make_pk = |i: i64| {
+                    if is_varchar {
+                        Pk::VarChar(format!("pk_{i:012}"))
+                    } else {
+                        Pk::Int64(i)
+                    }
+                };
+                // 未稀疏时不换出、不报错。
+                assert!(vis.shrink_committed_deletes().is_none());
+
+                let total = 256_i64;
+                for i in 0..total {
+                    vis.apply_delete(make_pk(i), (i + 1) as u64).unwrap();
+                }
+                // 非空且不稀疏时不换出、不改内容。
+                assert!(!vis.committed_deletes().is_sparse());
+                assert!(vis.shrink_committed_deletes().is_none());
+                assert_eq!(vis.delete_table_stats().committed_entries, total as usize);
+
+                // 保留少量条目时变为非空稀疏，必须在原地收缩且返回 None。
+                let mut stale = crate::data::PkEntries::default();
+                for i in 1..total {
+                    if is_varchar {
+                        stale.strings.push((format!("pk_{i:012}"), (i + 1) as u64));
+                    } else {
+                        stale.ints.push((i, (i + 1) as u64));
+                    }
+                }
+                for batch in stale.batches(usize::MAX) {
+                    vis.forget_deletes(batch).unwrap();
+                }
+                assert!(vis.committed_deletes().is_sparse());
+                let before_ptr = Arc::as_ptr(vis.committed_deletes());
+                assert!(vis.shrink_committed_deletes().is_none());
+                assert_eq!(Arc::as_ptr(vis.committed_deletes()), before_ptr);
+                assert!(!vis.committed_deletes().is_sparse());
+                assert_eq!(vis.committed_delete_seq(&make_pk(0)), Some(1));
+
+                // 再次扩大后全部移除变为“空且稀疏”，应换出旧表交由调用方在锁外释放。
+                for i in 1..total {
+                    vis.apply_delete(make_pk(i), (i + 1000) as u64).unwrap();
+                }
+                let mut stale_all = crate::data::PkEntries::default();
+                if is_varchar {
+                    stale_all.strings.push((format!("pk_{:012}", 0), 1));
+                    for i in 1..total {
+                        stale_all
+                            .strings
+                            .push((format!("pk_{i:012}"), (i + 1000) as u64));
+                    }
+                } else {
+                    stale_all.ints.push((0, 1));
+                    for i in 1..total {
+                        stale_all.ints.push((i, (i + 1000) as u64));
+                    }
+                }
+                for batch in stale_all.batches(usize::MAX) {
+                    vis.forget_deletes(batch).unwrap();
+                }
+                assert!(vis.committed_deletes().is_empty());
+                assert!(vis.committed_deletes().is_sparse());
+                let old_ptr = Arc::as_ptr(vis.committed_deletes());
+                let retired = vis
+                    .shrink_committed_deletes()
+                    .expect("empty sparse table should be detached for off-lock drop");
+                assert_eq!(Arc::as_ptr(&retired), old_ptr);
+                assert!(retired.is_empty());
+                assert!(retired.is_sparse());
+                assert!(vis.committed_deletes().is_empty());
+                assert!(!vis.committed_deletes().is_sparse());
+                assert_ne!(Arc::as_ptr(vis.committed_deletes()), old_ptr);
+                drop(retired);
+                // 换入的新表可继续正常写入与查询。
+                vis.apply_delete(make_pk(42), 9999).unwrap();
+                assert_eq!(vis.committed_delete_seq(&make_pk(42)), Some(9999));
+            }
+        }
     }
 }
