@@ -6,16 +6,16 @@
 
 | 状态 | 含义 | 条数 |
 | --- | --- | --- |
-| 已复制 | 原样复制到本目录 | 334 |
+| 已复制 | 原样复制到本目录 | 335 |
 | 改后复制 | 仅按 0004「验收」第 2 项、0006 第 25 项、0035 决策 D 与 0038 授权的条件替换，逐条说明改动 | 20 |
-| 范围外 | 用到当前切片不支持的功能，或断言 3.x 自身也不满足的上游契约，不复制；未实现能力的代表性入口见「范围外功能的 `UNIMPLEMENTED` 断言」 | 31 |
+| 范围外 | 用到当前切片不支持的功能，或断言 3.x 自身也不满足的上游契约，不复制；未实现能力的代表性入口见「范围外功能的 `UNIMPLEMENTED` 断言」 | 30 |
 | 待复用 | 原功能阻断已解除，尚未复制到本地默认套件；0015 的条目已通过固定外部套件验收 | 53 |
 | 依赖内部模块 | 导入或使用 3.x 的内部模块、内部对象，换成本实现后无法运行 | 48 |
 | 不运行 | 上游被同名定义覆盖，上游自己也不运行 | 1 |
 
 以上是逐条列出的 37 个文件中的 487 条（含 0054 的 9 条、0027 从 `1320d26` 盘点的 3 条、0030 盘点的 18 条、0031 按 `1320d26` 逐条列出的 4 个文件 35 条，0032 从 test_milvus_compat_v2.py 拆出的 4 条，以及 0034 复制的 test_grpc_geometry.py 8 条），其余 15 个文件的 209 条整个文件记一行原因，见「整个文件不复用的文件」（test_milvus_compat_v2.py 拆出 4 条后其余 20 条仍记在那里，所以它在两处都出现）。
 
-「已复制」与「改后复制」共 354 个用例函数，参数化展开后 428 条（0054 新增 9 个函数、9 条：过滤表达式模板，取自 `b9de7db`；`dc96228` / `#385` 在 `test_dynamic_path_and_array_filters_through_grpc` 新增 3 组动态字段字符串断言 × query/search 共 6 条；0038 新增 1 个函数、1 条：nullable 稠密向量上的删除，改后复制；0035 新增 19 个函数、21 条：公共 function chain，全部为改后复制；0034 新增 8 个函数、8 条：GEOMETRY 字段与几何谓词；0032 新增 4 个函数、4 条：过滤中的算术；0031 新增 39 个函数、46 条：BM25 / 全文检索的 4 个文件 30 个函数、HybridSearch 中依赖 BM25 的 9 个函数，均取自 `1320d26`；0030 新增 15 个函数、27 条：稀疏向量的上游 Milvus 场景；0029 新增 4 个函数、4 条：`text_match`；0028 新增 1 个函数、1 条：多向量字段；0027 新增 2 个函数、6 条，取自 `1320d26`：Search 的主键投影与带分区的 count(*)；上游同批新增的 `test_hybrid_search_honors_primary_key_projection` 依赖 BM25，随 0031 复制；0026 第 3 步新增 4 个函数、4 条：HybridSearch 的顶层 decay、TIMESTAMPTZ 时区与 `time_fields`、顶层 boost，以及动态字段 `["*"]` 随 Hybrid 分组返回；0026 第 2 步新增 1 个函数、1 条：Search 的 decay；0026 第 1 步新增 8 个函数、10 条：Search 的 boost 7 个函数 9 条，动态字段 `["*"]` 随 boost 返回 1 条；0025 新增 22 个函数、22 条：TIMESTAMPTZ 的 16 个与数据库 `timezone` 属性的 6 个；0024 新增 6 个函数、6 条：分组检索 5 个与动态字段 `["*"]` 随分组返回 1 个；0023 B 新增 19 个函数、31 条：数据库用例 17 个函数 29 条，加两个按数据库隔离的用例）。S1 恢复 [test_grpc_crud.py](test_grpc_crud.py) 中的原过滤表达式，并纳入除 LIKE 外的全部 19 条；它们在本实现与真实 3.x 上的两条客户端线均作为 S1 验收。随后迁移全部 40 条待复用用例，恢复此前为绕过过滤限制而替换的原表达式；顶层动态字段切片另加入原样的 TestDynamicField 用例。0014 已恢复原 HNSW 定义，并新增创建 HNSW、DropIndex 和 describe 参数的原用例；检索仍按 FLAT 执行。
+「已复制」与「改后复制」共 355 个用例函数，参数化展开后 429 条（补回 `test_grpc_quickstart.py::test_pymilvus_quickstart` 1 条；0054 新增 9 个函数、9 条：过滤表达式模板，取自 `b9de7db`；`dc96228` / `#385` 在 `test_dynamic_path_and_array_filters_through_grpc` 新增 3 组动态字段字符串断言 × query/search 共 6 条；0038 新增 1 个函数、1 条：nullable 稠密向量上的删除，改后复制；0035 新增 19 个函数、21 条：公共 function chain，全部为改后复制；0034 新增 8 个函数、8 条：GEOMETRY 字段与几何谓词；0032 新增 4 个函数、4 条：过滤中的算术；0031 新增 39 个函数、46 条：BM25 / 全文检索的 4 个文件 30 个函数、HybridSearch 中依赖 BM25 的 9 个函数，均取自 `1320d26`；0030 新增 15 个函数、27 条：稀疏向量的上游 Milvus 场景；0029 新增 4 个函数、4 条：`text_match`；0028 新增 1 个函数、1 条：多向量字段；0027 新增 2 个函数、6 条，取自 `1320d26`：Search 的主键投影与带分区的 count(*)；上游同批新增的 `test_hybrid_search_honors_primary_key_projection` 依赖 BM25，随 0031 复制；0026 第 3 步新增 4 个函数、4 条：HybridSearch 的顶层 decay、TIMESTAMPTZ 时区与 `time_fields`、顶层 boost，以及动态字段 `["*"]` 随 Hybrid 分组返回；0026 第 2 步新增 1 个函数、1 条：Search 的 decay；0026 第 1 步新增 8 个函数、10 条：Search 的 boost 7 个函数 9 条，动态字段 `["*"]` 随 boost 返回 1 条；0025 新增 22 个函数、22 条：TIMESTAMPTZ 的 16 个与数据库 `timezone` 属性的 6 个；0024 新增 6 个函数、6 条：分组检索 5 个与动态字段 `["*"]` 随分组返回 1 个；0023 B 新增 19 个函数、31 条：数据库用例 17 个函数 29 条，加两个按数据库隔离的用例）。S1 恢复 [test_grpc_crud.py](test_grpc_crud.py) 中的原过滤表达式，并纳入除 LIKE 外的全部 19 条；它们在本实现与真实 3.x 上的两条客户端线均作为 S1 验收。随后迁移全部 40 条待复用用例，恢复此前为绕过过滤限制而替换的原表达式；顶层动态字段切片另加入原样的 TestDynamicField 用例。0014 已恢复原 HNSW 定义，并新增创建 HNSW、DropIndex 和 describe 参数的原用例；检索仍按 FLAT 执行。
 
 历史的 HNSW→FLAT 授权替换按 0014 恢复原定义；`== N` 换成 `in [N]` 的条件见 0004「验收」第 2 项及 0006 第 25 项。已接通 S1 的 CRUD 副本不再替换表达式或读回方式。其余副本只删去随范围外用例一起不再使用的 import、helper 与空的分节标题；上游用于跳过的 `importorskip` 改为直接导入（本仓不允许因缺依赖静默跳过），上游因 HNSW 需要 faiss 而加的 `skipif` 随 HNSW 一起去掉。起服务的 fixture 与清理见 [conftest.py](conftest.py)。
 
@@ -135,11 +135,11 @@
 
 ### [test_grpc_quickstart.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_quickstart.py)（0004 候选文件）
 
-2 条：已复制 1，范围外 1。
+2 条：已复制 2。
 
 | 用例 | 状态 | 说明 |
 | --- | --- | --- |
-| [`test_pymilvus_quickstart`](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_quickstart.py#L26) | 范围外 | 过滤表达式（`score > 0.5`）、delete、分区、flush、HNSW |
+| [`test_pymilvus_quickstart`](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_quickstart.py#L26) | 已复制 | 过滤、delete、分区、flush、HNSW 均已支持，已恢复原用例 |
 | [`test_quickstart_multi_query_search`](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_quickstart.py#L146) | 已复制 | 恢复 HNSW 原定义（0014，按 FLAT 执行，无需 faiss） |
 
 ### [test_grpc_error_mapping.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/adapter/test_grpc_error_mapping.py)（0004 候选文件）
@@ -818,7 +818,13 @@
 
 ## tests/compatibility
 
-[tests/compatibility/](https://github.com/milvus-io/milvus-lite/tree/v3.2.1/tests/compatibility) 的 9 个文件共 239 条用例，M1 不复用：它们以范围外的功能为主（过滤、分区与 partition key、多数据库、function、delete / upsert），而且每个文件各自用 `start_server_in_thread` 定义起服务的 fixture。某个文件涉及的功能全部进入范围后，替换 fixture 整文件运行（0004「验收」第 2 项）。
+[tests/compatibility/](https://github.com/milvus-io/milvus-lite/tree/v3.2.1/tests/compatibility) 的 9 个文件共 239 条用例（`b9de7db` 未增删）。2026-12-23 已在 Linux x86_64 容器中对 `1.6.0` 完成外部全量缺口审计（`pymilvus 3.0.5` 与 `2.6.19` 双线）：
+
+- 除 `test_database_gaps.py`（全部 2 个函数均为 `strict xfail`，与本仓零跳过门闩冲突）与已迁入的 `test_function_chain_l2.py` 外，其余 7 个文件 **227 / 227 条在双 SDK 线全部通过、零失败**；同轮对 `tests/adapter/` 42 个非纯内部模块文件的审计中，**573 / 573 条走 gRPC 的用例在双 SDK 线全部通过、零产品级失败**（剩余失败仅来自 3.x 内部模块导入或客户端 `scipy` 缺失）。
+- 为控制默认 `tests/python/` 的串行时长（发行工作流在 Intel Mac 上连续执行 4 遍 `--shards 1`），不将已由差分与端到端重复覆盖的用例全量迁入，仅精选填补现有盲区的两份文件迁入 [tests/python/compatibility/](../compatibility/)（不计入上文 `tests/adapter` 的统计）：
+  - [test_partial_update.py](../compatibility/test_partial_update.py)（23 条）：整文件改后复制自 `b9de7db`，覆盖 `partial_update=True` 全矩阵；仅替换 `server` fixture 为本包 `ServerManager` 并在 `client` fixture 补 `client.close()`。
+  - [test_selected_scenarios.py](../compatibility/test_selected_scenarios.py)（15 条）：精选自 `test_milvus_misc.py`（ORM API、并发建集合、深层 JSON 嵌套与过滤、负 INT64 主键）、`test_milvus_advanced.py`（768 维、20 字段 schema、多线程并发读写、空列表写入、大 VARCHAR/JSON、同名集合换 schema 重建）与 `test_milvus_final.py`（BM25+Dense HybridSearch、DOUBLE 精度、JSON 数组字段过滤）；替换 fixture 并补齐线程独立 RNG 与 `join` 退出断言。
+- 注：上文 37 个文件表中的历史 `待复用`（53 条，主要为标量 nullable）与陈旧 `范围外` 条目，以及「整个文件不复用的文件」中的 ARRAY / iterator / range / JSON / partition_key 用例，已在上述外部审计与默认差分套件中全部通过，表内保留历史记录供溯源；离线工具 [tests/compatibility_audit/](../../compatibility_audit/README.md) 的样本基线仍为 `v3.2.1 / 43d1257`。
 
 ### [test_function_chain_l2.py](https://github.com/milvus-io/milvus-lite/blob/v3.2.1/tests/compatibility/test_function_chain_l2.py)
 

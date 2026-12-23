@@ -134,7 +134,7 @@ pymilvus ──server_manager──▶ adapter/grpc ──▶ db（多 collectio
 | 子进程与关闭重开测试的隔离 / 默认并行 30 轮复验 | [进程内测试隔离记录与命令](docs/testing/process-test-isolation.md) |
 | 独立 CLI server | `.venv/bin/milvus-lite server --data-dir <data_dir> --host 127.0.0.1 --port 19530 --max-workers 10`；也可 `python -m milvus_lite server ...`，合同见 0012 |
 | 构建 wheel / sdist | `.venv/bin/maturin build --release -m crates/py/Cargo.toml` / `.venv/bin/maturin sdist -m crates/py/Cargo.toml` |
-| 发行物与安装验收（本地诊断，候选以发行工作流为准；工作目录在仓库外） | `.venv/bin/python tests/packaging/run_acceptance.py --work-dir <work_dir> --constraints <constraints.txt> --suite --suite-expect 785`；约束文件与完整步骤见 [打包验收](tests/packaging/README.md) |
+| 发行物与安装验收（本地诊断，候选以发行工作流为准；工作目录在仓库外） | `.venv/bin/python tests/packaging/run_acceptance.py --work-dir <work_dir> --constraints <constraints.txt> --suite --suite-expect 824`；约束文件与完整步骤见 [打包验收](tests/packaging/README.md) |
 | 工具自检：发行物与平台脚本 / CI 脚本 / 发行工具 / 分片 / 基准脚本 / 升级矩阵 | `.venv/bin/python -m pytest tests/packaging tests/platform`；`tests/ci`；`tests/release`；`tests/sharding`（用法见 [分片 README](tests/sharding/README.md)，合同见 0019）；`tests/benchmarks`；`tests/upgrade` |
 | 升级矩阵：各已发布版本写出的数据目录由新版本打开、核对并继续使用（0043 采纳前事项 1；本地执行，工作目录在仓库外） | `python tests/upgrade/upgrade_matrix.py prepare` / `run` / `container`，用法与判据见 [升级矩阵 README](tests/upgrade/README.md) |
 | 平台验收：Linux PID 1 与命名卷 LOCK、容器 LOCK 与 strace、已安装产物联合冒烟、Windows 准备检查 | [tests/platform/README.md](tests/platform/README.md) |
